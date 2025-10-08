@@ -1,0 +1,579 @@
+---
+uid: pat-api-facade-lakehouse
+name: API Facade over Lakehouse Data
+category: serving
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team, api-team]
+last_updated: 2025-10-08
+tags: [serving, api, rest, graphql, lakehouse, facade, data-products]
+---
+
+# API Facade over Lakehouse Data
+
+## Intent
+Expose lakehouse data through REST/GraphQL APIs, providing application-friendly interfaces with authentication, rate limiting, caching, and SLAs for operational and analytical data products.
+
+## Context
+- Applications need programmatic access to lakehouse data, not just SQL queries
+- BI tools and SQL are not suitable for mobile apps, web services, or microservices
+- Direct lakehouse access violates security boundaries and lacks fine-grained access control
+- Data products need well-defined APIs with versioning and SLAs
+- External partners require regulated API access to data, not database credentials
+- Real-time applications need low-latency access to analytical data
+- Lakehouse query engines (Spark, Trino) are too slow for transactional workloads (<100ms)
+
+## Problem
+How do we provide fast, secure, developer-friendly API access to lakehouse data while maintaining performance, governance, and operational SLAs?
+
+## Forces
+- **Query Latency vs. Freshness**: APIs need <100ms response; lakehouse queries take seconds
+- **Access Control**: Row/column-level security vs. simple table permissions
+- **API Design**: RESTful resources vs. SQL table schemas
+- **Caching vs. Freshness**: Cache for performance but may serve stale data
+- **Rate Limiting**: Protect lakehouse from query storms
+- **Schema Evolution**: API versioning vs. lakehouse schema changes
+- **Cost**: API infrastructure + query costs vs. direct access
+
+## Solution
+Implement a multi-tier API architecture with caching, query optimization, and asynchronous patterns, exposing lakehouse data through well-designed REST/GraphQL endpoints optimized for application workloads.
+
+### API Architecture Patterns
+
+**1. Synchronous API with Caching**
+```yaml
+api_endpoints:
+  # Product catalog API
+  - endpoint: /api/v1/products/{product_id}
+    method: GET
+    description: Retrieve product details by ID
+
+    backend:
+      lakehouse_table: gold.products
+      query_engine: trino
+      query_template: |
+        SELECT *
+        FROM gold.products
+        WHERE product_id = :product_id
+
+    cache:
+      enabled: true
+      backend: redis
+      ttl: 300  # 5 minutes
+      key_pattern: "product:{product_id}"
+
+    performance:
+      sla_p95: 100ms
+      timeout: 500ms
+      fallback: cache_only
+
+    access_control:
+      authentication: oauth2
+      scopes: [read:products]
+      rate_limit: 1000_per_hour
+```
+
+**2. Async Query API for Large Results**
+```yaml
+api_endpoints:
+  # Sales report API (async pattern)
+  - endpoint: /api/v1/reports/sales
+    method: POST
+    description: Generate sales report (async)
+
+    request_body:
+      start_date: "2025-01-01"
+      end_date: "2025-12-31"
+      dimensions: [region, product_category]
+
+    workflow:
+      - step: submit_query
+        action: Create query job
+        response:
+          job_id: "job-abc123"
+          status: "pending"
+          status_url: "/api/v1/jobs/job-abc123"
+
+      - step: execute_query
+        backend: spark_sql
+        query: |
+          SELECT region, product_category,
+                 SUM(revenue) as total_revenue,
+                 COUNT(*) as transaction_count
+          FROM gold.transactions
+          WHERE date BETWEEN :start_date AND :end_date
+          GROUP BY region, product_category
+
+      - step: store_results
+        location: s3://api-results/job-abc123/
+        format: parquet
+        expires_after: 7_days
+
+      - step: notify_completion
+        channels: [webhook, polling]
+
+  # Job status endpoint
+  - endpoint: /api/v1/jobs/{job_id}
+    method: GET
+    response:
+      job_id: "job-abc123"
+      status: "completed"
+      result_url: "/api/v1/jobs/job-abc123/results"
+      created_at: "2025-10-08T10:00:00Z"
+      completed_at: "2025-10-08T10:05:30Z"
+```
+
+**3. GraphQL for Flexible Queries**
+```yaml
+graphql_schema:
+  types:
+    - type: Customer
+      fields:
+        id: ID!
+        name: String!
+        email: String!
+        orders: [Order!]!  # Nested relationship
+
+    - type: Order
+      fields:
+        id: ID!
+        customer_id: ID!
+        order_date: DateTime!
+        total: Float!
+        items: [OrderItem!]!
+
+  queries:
+    - name: customer
+      type: Customer
+      args: {id: ID!}
+      resolver:
+        lakehouse_tables: [gold.customers, gold.orders, gold.order_items]
+        join_strategy: broadcast
+        cache: true
+
+    - name: topProducts
+      type: [Product!]!
+      args:
+        limit: Int = 10
+        category: String
+        timeRange: DateRange!
+      resolver:
+        lakehouse_table: serving.product_rankings
+        pre_aggregated: true
+```
+
+**4. Streaming API (Server-Sent Events)**
+```yaml
+streaming_endpoints:
+  - endpoint: /api/v1/stream/events
+    protocol: sse  # Server-Sent Events
+    description: Real-time event stream
+
+    source:
+      type: kafka
+      topic: events.clickstream
+      consumer_group: api-streaming
+
+    filters:
+      user_id: required  # User can only see their own events
+      event_type: optional
+
+    rate_limit: 100_events_per_second
+
+    authentication: jwt
+```
+
+## Structure
+
+### API Layer Architecture
+```yaml
+components:
+  - API Gateway:
+      responsibilities:
+        - Authentication/authorization (OAuth2, JWT)
+        - Rate limiting (per user, per endpoint)
+        - Request routing
+        - TLS termination
+      technology: Kong, AWS API Gateway, Apigee
+
+  - Query Service:
+      responsibilities:
+        - Translate API requests to lakehouse queries
+        - Query optimization and planning
+        - Result pagination
+        - Timeout handling
+      technology: Custom service (Python/Java/Go)
+
+  - Cache Layer:
+      responsibilities:
+        - Cache hot queries and results
+        - Cache invalidation
+        - TTL management
+      technology: Redis, Memcached, CloudFront
+
+  - Query Engine:
+      responsibilities:
+        - Execute queries on lakehouse
+        - Columnar scans
+        - Predicate pushdown
+      technology: Trino, Presto, Spark SQL, Dremio
+
+  - Async Job Manager:
+      responsibilities:
+        - Long-running query orchestration
+        - Job status tracking
+        - Result storage and retrieval
+      technology: Celery, AWS Step Functions, Airflow
+```
+
+## Consequences
+
+### Benefits
+- **Developer-Friendly**: RESTful/GraphQL APIs vs. SQL queries
+- **Performance**: Caching enables <100ms response times
+- **Security**: Fine-grained authentication, authorization, and rate limiting
+- **Governance**: Centralized access control and audit logging
+- **Versioning**: API versioning decouples from lakehouse schema changes
+- **Flexibility**: Support diverse clients (mobile, web, microservices)
+- **Cost Control**: Rate limiting prevents runaway query costs
+
+### Drawbacks
+- **Complexity**: Additional infrastructure layer to build and maintain
+- **Staleness**: Caching introduces data freshness lag
+- **Cost**: API infrastructure, caching, and query execution costs
+- **Limited Expressiveness**: Pre-defined endpoints less flexible than SQL
+- **Operational Overhead**: Monitoring, alerting, incident response for APIs
+- **Schema Mapping**: API models may not align with lakehouse schemas
+
+## Applicability
+
+### Use When
+- Applications need programmatic access to lakehouse data
+- Mobile or web apps require <100ms query response times
+- External partners need regulated API access
+- Fine-grained access control (row/column-level) required
+- Data products need SLAs and versioning
+- Query patterns are well-defined and predictable
+
+### Avoid When
+- Only internal analysts need access (SQL is sufficient)
+- Query patterns are highly exploratory and unpredictable
+- Real-time transactional consistency required (use OLTP database)
+- API development/maintenance cost exceeds benefits
+- Direct lakehouse access is acceptable for use case
+
+## Required Traits
+- `pat-dimensional-mart` - Optimized data models for API queries
+- `pat-idempotent` - API requests must be safely retryable
+- `pat-access-tiers` - Tiered access control for API consumers
+- `pat-catalog-registration` - API documentation and discovery
+
+## Must-Have Checks
+```yaml
+checks:
+  - id: chk-api-latency-sla
+    type: metric
+    description: API latency must meet SLA
+    severity: error
+    threshold:
+      p95_latency_ms: 100
+      p99_latency_ms: 500
+
+  - id: chk-api-availability
+    type: metric
+    description: API uptime must be >99.9%
+    severity: error
+    threshold:
+      uptime_percent: 99.9
+
+  - id: chk-api-authentication
+    type: configuration
+    description: All API endpoints must require authentication
+    severity: error
+    condition: |
+      endpoint.authentication IS NOT NULL
+
+  - id: chk-rate-limiting-configured
+    type: configuration
+    description: All endpoints must have rate limits
+    severity: error
+    condition: |
+      endpoint.rate_limit IS NOT NULL
+```
+
+## Metrics to Watch
+- `api_request_duration_seconds` (histogram) - By endpoint
+- `api_requests_total` (counter) - By endpoint, status code
+- `api_cache_hit_rate` (gauge) - Cache effectiveness
+- `api_rate_limit_exceeded_total` (counter) - Rate limit violations
+- `api_query_execution_seconds` (histogram) - Backend query time
+- `api_errors_total` (counter) - By endpoint, error type
+- `api_active_connections` (gauge) - Concurrent connections
+
+## Tradeoffs
+
+| Dimension | Cached API | Real-Time API | Direct Lakehouse Access |
+|-----------|-----------|---------------|------------------------|
+| **Latency** | <100ms | 1-10s | 5-60s |
+| **Freshness** | Minutes | Seconds | Real-time |
+| **Cost** | Medium | High | Low |
+| **Security** | Excellent | Excellent | Limited |
+| **Flexibility** | Low | Medium | High |
+
+## Related Patterns
+- uid: pat-dimensional-mart
+  relationship: complements
+
+- uid: pat-near-realtime-bi-aggregates
+  relationship: complements
+
+- uid: pat-cqrs-read-model
+  relationship: alternative
+
+- uid: pat-access-tiers
+  relationship: complements
+
+## Known Uses
+
+**Use Case 1: E-commerce Product API**
+- Context: Mobile app needs product catalog with <100ms latency
+- Implementation: REST API with Redis cache, backed by Delta Lake
+- Outcome: 50ms p95 latency, 95% cache hit rate, 1000 RPS support
+
+**Use Case 2: Customer Analytics GraphQL API**
+- Context: Internal tools need flexible customer data queries
+- Implementation: GraphQL API with Trino backend, 5-minute cache
+- Outcome: Support 50+ client applications with single API
+
+**Use Case 3: Partner Data Access API**
+- Context: External partners need regulated access to sales data
+- Implementation: Async API with job queue, rate limiting, audit logs
+- Outcome: 100% compliance, zero unauthorized access incidents
+
+## Implementation Examples
+
+### FastAPI REST Endpoint
+```python
+from fastapi import FastAPI, Depends, HTTPException
+from pydantic import BaseModel
+from typing import List, Optional
+import redis
+import json
+from trino.dbapi import connect
+
+app = FastAPI()
+cache = redis.Redis(host='localhost', port=6379, decode_responses=True)
+
+class Product(BaseModel):
+    product_id: str
+    name: str
+    category: str
+    price: float
+
+@app.get("/api/v1/products/{product_id}", response_model=Product)
+async def get_product(product_id: str):
+    """Get product by ID with caching"""
+
+    # Check cache
+    cache_key = f"product:{product_id}"
+    cached = cache.get(cache_key)
+    if cached:
+        return json.loads(cached)
+
+    # Query lakehouse
+    conn = connect(host='trino.example.com', port=8080, catalog='lakehouse', schema='gold')
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT product_id, name, category, price FROM products WHERE product_id = ?",
+        (product_id,)
+    )
+    row = cursor.fetchone()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    product = Product(
+        product_id=row[0],
+        name=row[1],
+        category=row[2],
+        price=row[3]
+    )
+
+    # Cache result
+    cache.setex(cache_key, 300, product.json())  # 5 min TTL
+
+    return product
+
+@app.get("/api/v1/products", response_model=List[Product])
+async def list_products(category: Optional[str] = None, limit: int = 100):
+    """List products with optional filters"""
+
+    # Build query
+    query = "SELECT product_id, name, category, price FROM gold.products"
+    params = []
+
+    if category:
+        query += " WHERE category = ?"
+        params.append(category)
+
+    query += f" LIMIT {limit}"
+
+    # Execute query
+    conn = connect(host='trino.example.com', port=8080, catalog='lakehouse', schema='gold')
+    cursor = conn.cursor()
+    cursor.execute(query, params)
+
+    products = [
+        Product(product_id=row[0], name=row[1], category=row[2], price=row[3])
+        for row in cursor.fetchall()
+    ]
+
+    return products
+```
+
+### Async Query API
+```python
+from fastapi import BackgroundTasks
+from uuid import uuid4
+import boto3
+
+class QueryJob(BaseModel):
+    job_id: str
+    status: str  # pending, running, completed, failed
+    created_at: str
+    result_url: Optional[str] = None
+
+jobs_db = {}  # In production, use Redis or DynamoDB
+
+@app.post("/api/v1/reports/sales", response_model=QueryJob)
+async def create_sales_report(
+    start_date: str,
+    end_date: str,
+    background_tasks: BackgroundTasks
+):
+    """Submit async sales report query"""
+
+    job_id = str(uuid4())
+
+    job = QueryJob(
+        job_id=job_id,
+        status="pending",
+        created_at=datetime.utcnow().isoformat()
+    )
+    jobs_db[job_id] = job
+
+    # Submit background task
+    background_tasks.add_task(execute_sales_report, job_id, start_date, end_date)
+
+    return job
+
+def execute_sales_report(job_id: str, start_date: str, end_date: str):
+    """Execute query and store results"""
+
+    try:
+        jobs_db[job_id].status = "running"
+
+        # Execute query on lakehouse
+        conn = connect(host='trino.example.com', port=8080, catalog='lakehouse', schema='gold')
+        cursor = conn.cursor()
+
+        query = """
+            SELECT region, product_category,
+                   SUM(revenue) as total_revenue,
+                   COUNT(*) as transaction_count
+            FROM transactions
+            WHERE date BETWEEN ? AND ?
+            GROUP BY region, product_category
+        """
+        cursor.execute(query, (start_date, end_date))
+
+        # Store results in S3
+        s3 = boto3.client('s3')
+        result_key = f"api-results/{job_id}/results.json"
+
+        results = [
+            {'region': row[0], 'category': row[1], 'revenue': row[2], 'count': row[3]}
+            for row in cursor.fetchall()
+        ]
+
+        s3.put_object(
+            Bucket='api-results',
+            Key=result_key,
+            Body=json.dumps(results)
+        )
+
+        jobs_db[job_id].status = "completed"
+        jobs_db[job_id].result_url = f"/api/v1/jobs/{job_id}/results"
+
+    except Exception as e:
+        jobs_db[job_id].status = "failed"
+        jobs_db[job_id].error = str(e)
+
+@app.get("/api/v1/jobs/{job_id}", response_model=QueryJob)
+async def get_job_status(job_id: str):
+    """Get job status"""
+    if job_id not in jobs_db:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return jobs_db[job_id]
+```
+
+### GraphQL API
+```python
+import strawberry
+from typing import List
+
+@strawberry.type
+class Customer:
+    id: str
+    name: str
+    email: str
+
+    @strawberry.field
+    def orders(self) -> List['Order']:
+        # Query lakehouse for customer orders
+        conn = connect(host='trino.example.com', port=8080, catalog='lakehouse', schema='gold')
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM orders WHERE customer_id = ?", (self.id,))
+        return [Order(id=row[0], total=row[1]) for row in cursor.fetchall()]
+
+@strawberry.type
+class Order:
+    id: str
+    total: float
+
+@strawberry.type
+class Query:
+    @strawberry.field
+    def customer(self, id: str) -> Customer:
+        # Query lakehouse
+        conn = connect(host='trino.example.com', port=8080, catalog='lakehouse', schema='gold')
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, name, email FROM customers WHERE id = ?", (id,))
+        row = cursor.fetchone()
+        return Customer(id=row[0], name=row[1], email=row[2])
+
+schema = strawberry.Schema(query=Query)
+
+from strawberry.fastapi import GraphQLRouter
+graphql_app = GraphQLRouter(schema)
+app.include_router(graphql_app, prefix="/graphql")
+```
+
+## References
+- title: "REST API Design Best Practices"
+  url: "https://www.restapitutorial.com/"
+  relevance: "API design principles"
+
+- title: "GraphQL for Data Access"
+  url: "https://graphql.org/learn/"
+  relevance: "Flexible query interface design"
+
+- title: "Trino (formerly Presto) Documentation"
+  url: "https://trino.io/docs/current/"
+  relevance: "Fast lakehouse query engine for APIs"
+
+- title: "API Gateway Pattern"
+  author: "Chris Richardson"
+  url: "https://microservices.io/patterns/apigateway.html"
+  relevance: "API gateway architecture for data APIs"

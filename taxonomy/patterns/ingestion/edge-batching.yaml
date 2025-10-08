@@ -1,0 +1,254 @@
+---
+uid: pat-edge-batching
+name: Edge Batching
+category: ingestion
+maturity: advanced
+status: stable
+version: 1.0.0
+---
+
+intent: |
+  Aggregate or batch data at edge locations (close to data sources) before transmitting to
+  central processing, reducing network costs, bandwidth usage, and transmission latency while
+  improving reliability for intermittent connectivity scenarios.
+
+context: |
+  IoT devices, mobile applications, and distributed edge systems generate high-volume,
+  high-frequency data streams. Transmitting every event individually to a central cloud platform
+  results in excessive network costs, bandwidth saturation, and battery drain for mobile devices.
+
+problem: |
+  Direct per-event transmission from edge devices to cloud results in:
+  - High cellular/network data costs (especially for IoT devices on metered connections)
+  - Excessive API request overhead (each event = 1 HTTP request)
+  - Battery drain on mobile devices (frequent network activity)
+  - Bandwidth saturation for high-frequency sensors (>1000 events/sec)
+  - Data loss during network outages (no local buffering)
+  - Inefficient use of network resources
+
+forces:
+  - Network data transfer costs money (cellular, satellite, IoT data plans)
+  - Battery life is critical for mobile/IoT devices
+  - Bandwidth is limited in remote/edge locations
+  - Latency requirements vary by use case (real-time vs. near-real-time)
+  - Edge devices have limited storage and compute capacity
+  - Need to balance batch size vs. data freshness
+
+solution: |
+  Implement intelligent batching at the edge before transmitting to cloud:
+
+  1. Local Buffering:
+     - Buffer events in local memory or persistent storage on edge device
+     - Use ring buffers or queues for memory-constrained devices
+     - Persist to local disk/flash for durability (optional)
+
+  2. Batch Triggers (configurable):
+     - **Time-based**: Flush batch every N seconds/minutes (e.g., every 5 minutes)
+     - **Size-based**: Flush when batch reaches N events or M KB (e.g., 1000 events or 100 KB)
+     - **Hybrid**: Flush on whichever comes first (time or size threshold)
+     - **Adaptive**: Adjust batch size based on network conditions
+
+  3. Pre-Processing at Edge (optional):
+     - Aggregate metrics before transmission (sum, count, avg instead of raw events)
+     - Filter out low-value events (debug logs, heartbeats)
+     - Compress batch payload (gzip, zstd)
+     - Deduplicate events within batch
+
+  4. Transmission Strategy:
+     - Send batched payload to cloud via single API call
+     - Implement retry logic with exponential backoff
+     - Use binary formats (Protocol Buffers, Avro) for efficiency
+     - Support offline mode (batch queued until connectivity restored)
+
+  5. Cloud-Side Unbatching:
+     - Decompose batch into individual events for processing
+     - Preserve event timestamps and ordering within batch
+     - Handle duplicate batches (idempotent processing)
+
+structure:
+  components:
+    edge_device:
+      - event_buffer (in-memory ring buffer or disk-backed queue)
+      - batch_aggregator (time/size-based trigger)
+      - compressor (optional gzip/zstd)
+      - transmission_client (HTTP/MQTT with retry)
+      - offline_queue (persistent storage for connectivity loss)
+
+    cloud_ingestion:
+      - batch_receiver_api (accept batched payloads)
+      - unbatcher (decompose batch → individual events)
+      - deduplicator (handle retry duplicates)
+      - event_router (distribute to downstream processing)
+
+  data_flow: |
+    Edge Events → Local Buffer → Batch Aggregator → Compress →
+    Transmit Batch → Cloud API → Unbatch → Individual Events → Processing
+
+consequences:
+  benefits:
+    - 90-95% reduction in network requests (1 batch vs. N events)
+    - 50-70% reduction in data transfer costs (compression + batching overhead savings)
+    - Improved battery life for mobile devices (fewer network wakeups)
+    - Better handling of intermittent connectivity (local buffering)
+    - Reduced API gateway costs (fewer requests)
+    - Opportunity for edge pre-aggregation (reduce payload size)
+
+  drawbacks:
+    - Increased latency (events buffered before transmission)
+    - Requires local storage on edge device (RAM or disk)
+    - Complexity in managing batch state (flush triggers, retries)
+    - Potential data loss if device fails before flush (mitigated by persistence)
+    - More complex debugging (events arrive in batches, not individually)
+    - Clock skew issues (event timestamps may drift from batch timestamps)
+
+applicability:
+  when_to_use:
+    - High-frequency event sources (>100 events/sec per device)
+    - Metered or expensive network connections (cellular, satellite)
+    - Mobile or battery-powered devices (smartphones, IoT sensors)
+    - Intermittent connectivity scenarios (offline-capable edge devices)
+    - High API request costs (per-request pricing models)
+    - Edge devices with sufficient storage (RAM or disk for buffering)
+
+  when_not_to_use:
+    - Real-time requirements (<1 second latency)
+    - Low event volumes (<10 events/min per device)
+    - Unlimited bandwidth and no cost constraints
+    - Edge devices with no local storage (memory-less sensors)
+    - Strict event ordering requirements (batching can complicate sequencing)
+
+tradeoffs:
+  - **Latency vs. Cost**: Accept increased latency (batch interval) for lower costs
+  - **Batch Size vs. Memory**: Larger batches save costs but require more RAM
+  - **Complexity vs. Savings**: Manage batching logic for 90%+ cost savings
+  - **Freshness vs. Efficiency**: Balance data freshness with transmission efficiency
+
+related_patterns:
+  - pat-multi-region-ingest (edge batching feeds regional ingestion)
+  - pat-backpressure-strategies (handle batch transmission backpressure)
+  - pat-file-drop-microbatch (similar batching concept at platform level)
+  - pat-compaction (server-side equivalent for file consolidation)
+
+required_traits:
+  - idempotent (handle batch retransmission)
+  - retryable (retry failed batch transmissions)
+  - timestamped (preserve event-time for each event)
+
+must_have_checks:
+  - batch_transmission_success_rate (target: >99%)
+  - batch_size_distribution (monitor for outliers)
+  - edge_buffer_overflow_rate (alert if events dropped)
+  - latency_vs_target (ensure batch interval meets SLA)
+
+metrics_to_watch:
+  - avg_batch_size_events (optimize batch size for cost/latency balance)
+  - avg_batch_transmission_frequency_seconds (e.g., every 5 minutes)
+  - compression_ratio (measure effectiveness of compression)
+  - edge_buffer_utilization_percent (monitor for memory pressure)
+  - offline_batch_queue_depth (number of batches waiting for connectivity)
+  - network_cost_per_gb_transmitted (cost optimization metric)
+
+known_uses:
+  - IoT sensor networks: Temperature/humidity sensors batch 5 mins of readings before transmitting
+  - Mobile analytics: Mobile apps batch user interactions, flush every 60 seconds or 500 events
+  - Vehicle telemetry: Connected cars batch GPS/diagnostics, transmit every 10 minutes or at ignition off
+  - Smart home devices: Thermostats, cameras batch events during low-activity periods
+  - Wearables: Fitness trackers batch health metrics, sync when connected to phone
+
+implementation_notes:
+  tooling:
+    edge_sdks:
+      - "AWS IoT Device SDK with message batching"
+      - "Google IoT Core with Cloud Pub/Sub batching"
+      - "Azure IoT Hub SDK with batch send"
+      - "Confluent Kafka client with producer batching (linger.ms, batch.size)"
+
+    compression:
+      - "gzip (universal, moderate compression)"
+      - "zstd (faster, better compression for structured data)"
+      - "snappy (fast, lower compression ratio)"
+
+    formats:
+      - "Protocol Buffers (binary, efficient)"
+      - "Avro (schema evolution support)"
+      - "JSON (human-readable, but larger payload)"
+
+  configuration:
+    batch_strategy:
+      - "Time-based: Flush every 60-300 seconds for non-critical data"
+      - "Size-based: Flush at 100-1000 events or 50-500 KB"
+      - "Hybrid: Min 30 seconds, max 5 minutes, or 1000 events (whichever first)"
+
+    retry_logic:
+      - "Exponential backoff: 1s, 2s, 4s, 8s, 16s, 32s (max 6 retries)"
+      - "Jitter: Add random 0-500ms to avoid thundering herd"
+      - "Dead-letter queue: Move batch to offline queue after max retries"
+
+    persistence:
+      - "Critical data: Persist batches to disk before transmission"
+      - "Non-critical: In-memory buffering only (faster, but risk data loss)"
+
+  cloud_side:
+    - Accept batched payloads at ingestion API (HTTP POST with array of events)
+    - Validate batch size limits (e.g., max 10 MB, max 10,000 events)
+    - Unbatch atomically (all events in batch succeed or fail together)
+    - Assign batch metadata (batch_id, batch_timestamp, device_id)
+    - Handle idempotency (use batch_id or device_id + sequence_number to detect duplicates)
+
+example_configuration:
+  yaml: |
+    edge_device:
+      id: iot-sensor-12345
+      batching_config:
+        strategy: hybrid
+        time_window_seconds: 300  # Flush every 5 minutes
+        size_threshold_events: 1000  # Or when batch reaches 1000 events
+        size_threshold_kb: 100  # Or 100 KB
+        compression: gzip
+        format: protobuf
+        offline_mode: true
+        max_offline_batches: 100
+
+      retry_config:
+        max_attempts: 6
+        backoff_strategy: exponential
+        initial_delay_ms: 1000
+        max_delay_ms: 32000
+        jitter_ms: 500
+
+      transmission:
+        endpoint: "https://iot-ingest.example.com/batch"
+        auth: bearer_token
+        timeout_ms: 10000
+
+    cloud_ingestion:
+      endpoint: /batch
+      max_batch_size_events: 10000
+      max_batch_size_mb: 10
+      idempotency_check: true
+      idempotency_key_field: batch_id
+      unbatching:
+        preserve_event_timestamps: true
+        assign_batch_metadata: true
+
+      downstream_routing:
+        - kafka_topic: iot-events-raw
+          partition_key: device_id
+
+tags:
+  - ingestion
+  - edge-computing
+  - iot
+  - mobile
+  - cost-optimization
+  - network-efficiency
+  - offline-capable
+  - batching
+
+references:
+  - title: "AWS IoT Core Message Batching"
+    url: "https://docs.aws.amazon.com/iot/latest/developerguide/message-batching.html"
+  - title: "Kafka Producer Batching"
+    url: "https://kafka.apache.org/documentation/#producerconfigs_linger.ms"
+  - title: "Edge Computing for IoT"
+    url: "https://www.ibm.com/topics/edge-computing"

@@ -1,0 +1,295 @@
+---
+uid: pat-backpressure-strategies
+name: Backpressure Management Strategies
+category: ingestion
+maturity: advanced
+status: stable
+version: 1.0.0
+---
+
+intent: |
+  Implement flow-control mechanisms where downstream consumers signal upstream producers to
+  slow or pause data delivery when processing capacity is exceeded, preventing resource
+  exhaustion, cascading failures, and data loss.
+
+context: |
+  Streaming data pipelines often have mismatches between producer throughput and consumer
+  processing capacity. Spikes in ingestion rate, slow downstream processing, or resource
+  constraints can cause consumer buffers to overflow, leading to OOM errors, dropped events,
+  or cascading failures.
+
+problem: |
+  Without backpressure management:
+  - Consumer buffers overflow causing OOM errors or application crashes
+  - Events are dropped when buffers fill up (data loss)
+  - Downstream systems experience cascading failures
+  - Resource exhaustion (CPU, memory, disk) degrades entire pipeline
+  - No visibility into bottlenecks or capacity limits
+  - Upstream producers continue sending at full rate despite downstream congestion
+
+forces:
+  - Producers and consumers often have different throughput capabilities
+  - Transient spikes in data volume are common (traffic bursts, batch uploads)
+  - Consumer processing time varies (complex transforms, external API calls)
+  - Resource constraints limit concurrent processing (memory, CPU, threads)
+  - Need to balance throughput vs. stability
+  - Different stages may have different capacity limits
+
+solution: |
+  Implement explicit backpressure mechanisms throughout ingestion pipeline:
+
+  1. Reactive Backpressure (Consumer → Producer Signaling):
+     - Consumer monitors buffer utilization, processing queue depth
+     - When threshold exceeded (e.g., 80% buffer full), send signal to slow down
+     - Producer reduces send rate or pauses temporarily
+     - Consumer resumes normal rate when capacity recovered
+
+  2. Backpressure Strategies:
+
+     a) **Pause/Resume** (Push-based):
+        - Consumer pauses Kafka/Kinesis consumption when buffer full
+        - Automatically resumes when buffer drains below threshold
+        - Built-in for reactive streams (RxJava, Reactor)
+
+     b) **Rate Limiting** (Throttling):
+        - Producer enforces max events/second based on consumer feedback
+        - Use token bucket or leaky bucket algorithm
+        - Gradual degradation instead of hard stop
+
+     c) **Bounded Queues** (Explicit Buffer Limits):
+        - Set explicit queue size limits (e.g., 10,000 events max)
+        - Block producer when queue full (backpressure propagates)
+        - Apply timeout to prevent indefinite blocking
+
+     d) **Dynamic Batching** (Adaptive Processing):
+        - Increase batch size when consumer is behind (process more per cycle)
+        - Decrease batch size when consumer is idle (lower latency)
+        - Balances throughput and latency dynamically
+
+     e) **Circuit Breaker** (Failure Isolation):
+        - Detect sustained overload or repeated failures
+        - Open circuit to stop ingestion temporarily
+        - Allow system to recover before resuming
+
+  3. Buffering Layers:
+     - Persistent buffer (Kafka, SQS) between producer and consumer
+     - Consumer lag metric tracks distance between producer and consumer
+     - Auto-scaling based on lag thresholds
+
+  4. Monitoring & Alerting:
+     - Track buffer utilization, queue depth, consumer lag
+     - Alert when sustained backpressure detected
+     - Dashboard showing bottlenecks and capacity headroom
+
+structure:
+  components:
+    producer:
+      - rate_limiter (token bucket, leaky bucket)
+      - backpressure_signal_listener
+      - adaptive_send_rate_controller
+
+    buffer_layer:
+      - bounded_queue (Kafka topic, SQS queue, in-memory buffer)
+      - lag_monitor
+      - utilization_metrics
+
+    consumer:
+      - buffer_monitor (track queue depth, memory usage)
+      - backpressure_signal_emitter
+      - pause_resume_controller
+      - processing_rate_tracker
+
+    auto_scaler:
+      - lag_based_scaling (add consumers when lag exceeds threshold)
+      - resource_based_scaling (add capacity when CPU/memory high)
+
+  data_flow: |
+    Producer → Rate Limiter → Buffer → Consumer (monitors buffer) →
+    Backpressure Signal → Producer adjusts rate
+
+consequences:
+  benefits:
+    - Prevents consumer buffer overflow and OOM errors
+    - Avoids data loss from dropped events
+    - Isolates failures (prevents cascading failures)
+    - Smooth degradation under load (gradual slowdown vs. crash)
+    - Better resource utilization (consumers process at optimal rate)
+    - Clear visibility into bottlenecks (lag metrics, buffer utilization)
+
+  drawbacks:
+    - Increased complexity (backpressure signaling, monitoring)
+    - Potential latency increase (pause/throttling delays)
+    - Coordination overhead (signaling between components)
+    - Risk of upstream buffer buildup (backpressure propagates to original sources)
+    - Debugging complexity (understand why backpressure triggered)
+
+applicability:
+  when_to_use:
+    - Streaming data pipelines with variable throughput
+    - Consumer processing time varies significantly (external API calls, complex transforms)
+    - Producers can generate more data than consumers can handle
+    - Transient traffic spikes are common
+    - High reliability requirements (zero data loss)
+    - Resource-constrained environments (limited memory, CPU)
+
+  when_not_to_use:
+    - Batch processing (bounded datasets, no real-time pressure)
+    - Producer and consumer throughput are well-matched and stable
+    - Infinite capacity buffers (e.g., large Kafka clusters with days of retention)
+    - Acceptable to drop events during overload (non-critical data)
+    - Very low latency requirements (<10ms) where backpressure signaling adds overhead
+
+tradeoffs:
+  - **Throughput vs. Stability**: Accept lower peak throughput for stable processing
+  - **Latency vs. Data Loss**: Add latency (buffering, throttling) to prevent data loss
+  - **Complexity vs. Reliability**: Implement backpressure logic for higher reliability
+  - **Immediate Backpressure vs. Buffering**: React immediately (pause) or buffer (Kafka lag)
+
+related_patterns:
+  - pat-circuit-breaker-data-pipelines (isolate failures during sustained overload)
+  - pat-dlq-pattern (handle poison pills that cause processing slowdowns)
+  - pat-streaming-ingest (applies backpressure in streaming ingestion)
+  - pat-edge-batching (reduce load via batching at edge)
+  - pat-workload-rightsizing (scale resources to match load)
+
+required_traits:
+  - observable (monitor lag, buffer utilization)
+  - scalable (add capacity when backpressure sustained)
+
+must_have_checks:
+  - consumer_lag_threshold (alert if lag >5 minutes for real-time, >1 hour for batch)
+  - buffer_utilization_threshold (alert if >80% full for sustained period)
+  - backpressure_event_frequency (track how often backpressure triggered)
+  - processing_rate_vs_ingestion_rate (ratio should be >=1.0 long-term)
+
+metrics_to_watch:
+  - consumer_lag_seconds (distance between producer and consumer)
+  - buffer_utilization_percent (memory, queue depth)
+  - backpressure_pause_duration_seconds (how long consumer paused)
+  - ingestion_rate_events_per_sec (producer throughput)
+  - processing_rate_events_per_sec (consumer throughput)
+  - backpressure_triggered_count (frequency of backpressure events)
+  - downstream_error_rate (track if backpressure reduces errors)
+
+known_uses:
+  - Kafka consumer: Pauses consumption when processing queue fills up
+  - Flink: Built-in backpressure via credit-based flow control
+  - Spark Streaming: backpressure.enabled config throttles ingestion rate
+  - API ingestion: 429 (Too Many Requests) responses signal backpressure to upstream
+  - Database sinks: Slow inserts cause upstream buffering in ETL pipelines
+
+implementation_notes:
+  tooling:
+    frameworks:
+      - "Reactive Streams (RxJava, Reactor): Built-in backpressure via Subscription.request(n)"
+      - "Akka Streams: Backpressure via buffer bounds and overflow strategies"
+      - "Apache Flink: Credit-based flow control"
+      - "Spark Structured Streaming: backpressure.enabled with PID rate controller"
+
+    messaging:
+      - "Kafka: Consumer lag monitoring, pause()/resume() API"
+      - "SQS: Visibility timeout as implicit backpressure (message not deleted)"
+      - "Kinesis: GetRecords throttling via shard iterator"
+
+    rate_limiting:
+      - "Token Bucket: Guava RateLimiter, Redis with INCR/EXPIRE"
+      - "Leaky Bucket: Fixed processing rate with queue"
+
+  strategies:
+    pause_resume:
+      - Monitor consumer processing queue depth or memory usage
+      - Pause when queue depth >80% capacity
+      - Resume when queue depth <50% (hysteresis to avoid flapping)
+      - Example: Kafka consumer.pause(partitions) / consumer.resume(partitions)
+
+    rate_limiting:
+      - Use token bucket with capacity = max burst, refill rate = sustained rate
+      - Example: RateLimiter.create(1000.0) // 1000 events/sec
+      - Apply at producer before sending to buffer
+
+    bounded_queues:
+      - Use BlockingQueue with fixed capacity (e.g., LinkedBlockingQueue(10000))
+      - Producer blocks on queue.put() when full (backpressure)
+      - Consumer drains queue at own pace
+
+    circuit_breaker:
+      - Detect sustained overload: failure rate >50% for 1 minute
+      - Open circuit: Stop ingestion for 30 seconds
+      - Half-open: Allow test traffic, close if healthy
+
+  auto_scaling:
+    - Scale consumers based on lag: Add consumer if lag >5 minutes
+    - Scale based on buffer utilization: Add capacity if >70% full
+    - Use Kubernetes HPA with custom metrics (consumer lag)
+
+example_configuration:
+  yaml: |
+    ingestion_pipeline:
+      id: pip-kafka-streaming-ingest
+
+      producer:
+        rate_limiting:
+          enabled: true
+          strategy: token_bucket
+          max_rate_events_per_sec: 10000
+          burst_capacity: 50000
+
+      buffer:
+        type: kafka
+        topic: events-raw
+        partitions: 12
+        retention_hours: 24
+        monitoring:
+          consumer_lag_alert_threshold_seconds: 300  # Alert if lag >5 min
+
+      consumer:
+        id: stg-process-events
+        backpressure:
+          enabled: true
+          strategy: pause_resume
+          pause_threshold:
+            queue_depth_percent: 80
+            memory_utilization_percent: 85
+          resume_threshold:
+            queue_depth_percent: 50
+            memory_utilization_percent: 70
+          pause_check_interval_ms: 1000
+
+        processing:
+          max_concurrent_tasks: 100
+          batch_size: 500
+          processing_timeout_ms: 30000
+
+        circuit_breaker:
+          enabled: true
+          failure_threshold_percent: 50
+          failure_window_seconds: 60
+          open_duration_seconds: 30
+
+      auto_scaling:
+        enabled: true
+        metric: consumer_lag_seconds
+        target_lag_seconds: 60
+        min_consumers: 2
+        max_consumers: 20
+        scale_up_threshold_seconds: 300
+        scale_down_threshold_seconds: 30
+
+tags:
+  - ingestion
+  - streaming
+  - reliability
+  - flow-control
+  - backpressure
+  - capacity-management
+  - observability
+
+references:
+  - title: "Reactive Streams Specification"
+    url: "https://www.reactive-streams.org/"
+  - title: "Kafka Consumer Backpressure"
+    url: "https://kafka.apache.org/documentation/#consumerconfigs"
+  - title: "Flink Backpressure Monitoring"
+    url: "https://nightlies.apache.org/flink/flink-docs-stable/docs/ops/monitoring/back_pressure/"
+  - title: "Spark Structured Streaming Backpressure"
+    url: "https://spark.apache.org/docs/latest/structured-streaming-programming-guide.html#rate-limiting"

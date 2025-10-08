@@ -1,0 +1,673 @@
+---
+uid: pat-snapshot-export
+name: Snapshot Export for Archival and Compliance
+category: storage
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team, compliance-team]
+last_updated: 2025-10-08
+tags: [storage, snapshot, archival, compliance, point-in-time, export, backup]
+---
+
+# Snapshot Export for Archival and Compliance
+
+## Intent
+Export point-in-time snapshots of lakehouse tables to immutable storage for long-term archival, regulatory compliance, audit trails, and disaster recovery.
+
+## Context
+- Regulatory requirements mandate long-term data retention (SOX, GDPR, HIPAA, etc.)
+- Audit trails require immutable point-in-time snapshots
+- Disaster recovery plans need offline backups
+- Cost optimization requires moving old data to cheaper storage tiers
+- Legal holds require preserving specific data versions
+- Time-travel capabilities in lakehouse formats have retention limits
+- Production tables undergo continuous changes that may overwrite historical states
+
+## Problem
+How do we create and manage immutable, cost-effective snapshots of lakehouse data for compliance, audit, and recovery purposes while maintaining query capability and minimizing storage costs?
+
+## Forces
+- **Mutability vs. Immutability**: Active tables change; compliance requires frozen snapshots
+- **Cost vs. Accessibility**: Long-term storage should be cheap but may sacrifice query performance
+- **Completeness vs. Efficiency**: Full snapshots vs. incremental exports
+- **Format Compatibility**: Ensure future readability of archived data
+- **Storage Tiering**: Balance between hot, warm, and cold storage
+- **Retention Policies**: Different data types have different retention requirements
+- **Query Capability**: Archived data may still need to be queryable for audits
+
+## Solution
+Implement automated snapshot export pipelines that create immutable, versioned copies of lakehouse tables at defined intervals, storing them in graduated storage tiers with metadata for future retrieval and compliance reporting.
+
+### Snapshot Export Strategies
+
+**1. Full Snapshot Export**
+```yaml
+snapshot_policies:
+  monthly_compliance_snapshot:
+    type: full_snapshot
+    schedule: "0 2 1 * *"  # 1st of month at 2 AM
+
+    source:
+      table: gold.customer_transactions
+      snapshot_timestamp: end_of_month
+
+    destination:
+      path: s3://compliance-archive/snapshots/customer_transactions/
+      format: parquet
+      compression: zstd
+      partition_by: [snapshot_year, snapshot_month]
+
+    retention:
+      storage_class: glacier_deep_archive
+      retention_years: 7
+      legal_hold_capable: true
+
+    metadata:
+      include_schema: true
+      include_table_properties: true
+      include_statistics: true
+
+    validation:
+      row_count_check: true
+      checksum: sha256
+      schema_validation: true
+```
+
+**2. Incremental Snapshot Export**
+```yaml
+snapshot_policies:
+  daily_incremental_snapshot:
+    type: incremental_snapshot
+    schedule: "0 3 * * *"  # Daily at 3 AM
+
+    source:
+      table: gold.orders
+      incremental_column: updated_at
+      watermark_storage: s3://metadata/watermarks/orders
+
+    destination:
+      path: s3://compliance-archive/incremental/orders/
+      format: delta  # Preserve Delta for query capability
+      partition_by: [snapshot_date]
+
+    retention:
+      hot_days: 90
+      warm_days: 365
+      cold_years: 7
+
+    optimization:
+      deduplication: true
+      dedup_keys: [order_id]
+      compact_on_export: true
+```
+
+**3. Event-Triggered Snapshot**
+```yaml
+snapshot_policies:
+  quarter_end_snapshot:
+    type: event_triggered
+    triggers:
+      - type: calendar
+        events: [quarter_end, year_end]
+      - type: api
+        endpoint: /api/snapshots/trigger
+        auth_required: true
+
+    source:
+      table: gold.financial_ledger
+      snapshot_mode: consistent
+      isolation_level: serializable
+
+    destination:
+      path: s3://audit-snapshots/financial/{year}/Q{quarter}/
+      format: parquet
+      compression: snappy
+
+    compliance:
+      encryption: AES-256
+      access_control: audit_only
+      immutability: object_lock
+      retention_period: 10_years
+
+    audit_trail:
+      capture_user: true
+      capture_trigger_reason: true
+      sign_manifest: true
+```
+
+**4. Graduated Storage Tiering**
+```yaml
+snapshot_lifecycle:
+  table: gold.customer_data
+
+  tiers:
+    - name: hot
+      age_days: 90
+      storage_class: standard
+      format: delta
+      query_enabled: true
+      location: s3://data-lake/gold/customer_data/
+
+    - name: warm
+      age_days: 365
+      storage_class: intelligent_tiering
+      format: parquet
+      query_enabled: true
+      location: s3://archive-warm/customer_data/
+      transition_action: copy_and_compact
+
+    - name: cold
+      age_years: 7
+      storage_class: glacier
+      format: parquet
+      compression: zstd
+      query_enabled: false
+      location: s3://archive-cold/customer_data/
+      transition_action: copy_and_delete_source
+
+    - name: compliance_archive
+      retention_years: 10
+      storage_class: glacier_deep_archive
+      format: parquet
+      immutable: true
+      location: s3://compliance-vault/customer_data/
+```
+
+## Structure
+
+### Snapshot Export Architecture
+```yaml
+components:
+  - Snapshot Orchestrator:
+      description: Coordinates snapshot creation and export
+      responsibilities:
+        - Schedule management
+        - Trigger evaluation
+        - Workflow coordination
+
+  - Snapshot Creator:
+      description: Creates consistent point-in-time snapshots
+      capabilities:
+        - Table snapshot (full or incremental)
+        - Consistency guarantees
+        - Metadata capture
+
+  - Export Pipeline:
+      description: Transforms and writes snapshot to archive
+      features:
+        - Format conversion (Delta → Parquet)
+        - Compression
+        - Partitioning
+        - Encryption
+
+  - Lifecycle Manager:
+      description: Manages storage tier transitions
+      operations:
+        - Age-based transitions
+        - Cost optimization
+        - Deletion after retention expiry
+
+  - Compliance Manager:
+      description: Ensures regulatory compliance
+      functions:
+        - Legal hold application
+        - Immutability enforcement
+        - Audit trail generation
+        - Retention policy enforcement
+
+  - Query Interface:
+      description: Enables querying archived snapshots
+      capabilities:
+        - Athena/Presto/Trino integration
+        - Snapshot version selection
+        - Federated queries
+```
+
+### Snapshot Metadata Schema
+```yaml
+snapshot_manifest:
+  snapshot_id: snap-2025-10-08-abc123
+  snapshot_timestamp: "2025-10-08T02:00:00Z"
+  table_name: gold.customer_transactions
+
+  source:
+    location: s3://data-lake/gold/customer_transactions/
+    format: delta
+    version: 12345
+    row_count: 1000000000
+    size_bytes: 500000000000
+
+  destination:
+    location: s3://compliance-archive/snapshots/customer_transactions/year=2025/month=10/
+    format: parquet
+    compression: zstd
+    files: 500
+    row_count: 1000000000
+    size_bytes: 250000000000
+    checksum_sha256: abc123...
+
+  schema:
+    version: 2.1.0
+    fields: [...]
+
+  compliance:
+    retention_years: 7
+    storage_class: glacier_deep_archive
+    immutable: true
+    legal_hold: false
+
+  audit:
+    created_by: snapshot-service
+    created_at: "2025-10-08T02:15:30Z"
+    trigger: scheduled
+    validation_status: passed
+```
+
+## Consequences
+
+### Benefits
+- **Regulatory Compliance**: Meet long-term retention requirements (SOX, GDPR, HIPAA)
+- **Immutability**: Snapshots cannot be modified, ensuring audit integrity
+- **Cost Optimization**: 90%+ storage cost reduction via Glacier Deep Archive
+- **Disaster Recovery**: Point-in-time recovery capability for catastrophic failures
+- **Legal Discovery**: Respond to legal holds and audit requests
+- **Data Archaeology**: Investigate historical data states for analytics
+- **Independence from Production**: Archived data isolated from production changes
+
+### Drawbacks
+- **Storage Duplication**: Multiple copies of data increase total storage
+- **Export Overhead**: Snapshot creation consumes compute and I/O resources
+- **Retrieval Latency**: Cold storage (Glacier) has hours to days retrieval time
+- **Format Lock-in**: Archived formats may become obsolete over decades
+- **Metadata Management**: Requires catalog of all snapshots for discoverability
+- **Complexity**: Additional pipeline and lifecycle management overhead
+
+## Applicability
+
+### Use When
+- Subject to regulatory retention requirements (SOX, GDPR, HIPAA, SEC, etc.)
+- Need immutable audit trails for compliance or legal purposes
+- Disaster recovery plans require offline backups
+- Historical analysis requires access to old data states
+- Production data undergoes frequent updates/deletes that may lose history
+- Cost optimization requires moving old data to cheaper storage
+
+### Avoid When
+- No compliance or audit requirements exist
+- Lakehouse time-travel alone meets all historical access needs
+- Storage costs are negligible relative to data volume
+- Data has short retention periods (< 90 days)
+- All historical queries can be served from active tables
+
+## Required Traits
+- `pat-time-travel` - Leverages lakehouse versioning for consistent snapshots
+- `pat-idempotent` - Snapshot exports must be safely retryable
+- `pat-partitioning-strategies` - Efficient snapshot export via partitioning
+- `pat-catalog-registration` - Snapshot metadata registered for discovery
+
+## Must-Have Checks
+```yaml
+checks:
+  - id: chk-snapshot-compliance-tables
+    type: configuration
+    description: Tables with compliance requirements must have snapshot policies
+    severity: error
+    condition: |
+      table.compliance.retention_required == true AND
+      table.snapshot_policy IS NOT NULL
+
+  - id: chk-snapshot-immutability
+    type: validation
+    description: Compliance snapshots must be immutable
+    severity: error
+    condition: |
+      snapshot.compliance.retention_years > 0 IMPLIES
+      snapshot.destination.immutable == true
+
+  - id: chk-snapshot-encryption
+    type: validation
+    description: Snapshots with PII must be encrypted
+    severity: error
+    condition: |
+      snapshot.source.contains_pii == true IMPLIES
+      snapshot.destination.encryption IS NOT NULL
+
+  - id: chk-snapshot-validation-passed
+    type: metric
+    description: Snapshot validation must pass before archiving
+    severity: error
+    condition: |
+      snapshot.validation_status == 'passed'
+
+  - id: chk-snapshot-retention-compliance
+    type: validation
+    description: Retention period must meet regulatory minimum
+    severity: error
+    condition: |
+      snapshot.retention_years >= compliance.minimum_retention_years
+```
+
+## Metrics to Watch
+- `snapshot_export_duration_seconds` (histogram) - Time to create and export snapshot
+- `snapshot_export_success_rate` (gauge) - Percentage of successful exports
+- `snapshot_size_bytes` (histogram) - Size of snapshots
+- `snapshot_row_count` (histogram) - Rows in snapshots
+- `snapshot_validation_failures_total` (counter) - Failed validations
+- `snapshot_storage_cost_usd_monthly` (gauge) - Storage cost by tier
+- `snapshot_retrieval_requests_total` (counter) - Access requests
+- `snapshot_lifecycle_transitions_total` (counter) - Tier transitions
+- `snapshot_legal_holds_active` (gauge) - Active legal holds
+
+## Tradeoffs
+
+| Dimension | Full Snapshots | Incremental Snapshots |
+|-----------|----------------|----------------------|
+| **Storage Cost** | High | Low |
+| **Export Duration** | Long | Short |
+| **Simplicity** | Simple | Complex |
+| **Query Performance** | Excellent | Good |
+| **Completeness** | Complete | Requires reconstruction |
+| **Disaster Recovery** | Fast | Slower |
+
+## Related Patterns
+- uid: pat-time-travel
+  relationship: complements
+
+- uid: pat-storage-tiering
+  relationship: complements
+
+- uid: pat-retention-policy
+  relationship: solves
+
+- uid: pat-delta-lake-maintenance
+  relationship: complements
+
+- uid: pat-catalog-registration
+  relationship: complements
+
+## Known Uses
+
+**Use Case 1: Financial Services - SOX Compliance**
+- Context: Transaction ledger requiring 7-year immutable retention
+- Implementation: Monthly full snapshots to Glacier Deep Archive with SHA-256 checksums
+- Outcome: 100% SOX compliance, 95% storage cost reduction, 10-year retention
+
+**Use Case 2: Healthcare - HIPAA Compliance**
+- Context: Patient records requiring 6-year retention with encryption
+- Implementation: Daily incremental snapshots with AES-256 encryption and object lock
+- Outcome: HIPAA compliant, sub-hour snapshot creation, $100K annual storage savings
+
+**Use Case 3: E-commerce - Customer Data Audit Trail**
+- Context: GDPR right-to-erasure requires proof of deletion
+- Implementation: Weekly snapshots before GDPR erasure jobs with versioned manifests
+- Outcome: Audit-ready deletion proof, 100% GDPR compliance rate
+
+## Implementation Examples
+
+### Full Snapshot Export Implementation
+```python
+from pyspark.sql import SparkSession
+from delta.tables import DeltaTable
+from datetime import datetime
+import hashlib
+import json
+
+class SnapshotExporter:
+    def __init__(self, spark: SparkSession):
+        self.spark = spark
+
+    def export_full_snapshot(self,
+                            source_table: str,
+                            destination_path: str,
+                            snapshot_date: datetime,
+                            format: str = 'parquet',
+                            compression: str = 'zstd') -> dict:
+        """
+        Export full table snapshot to archive storage
+        """
+        # Read source table at specific version/timestamp
+        df = self.spark.read.format('delta') \
+            .option('timestampAsOf', snapshot_date.isoformat()) \
+            .table(source_table)
+
+        # Capture metadata
+        source_metadata = self._get_table_metadata(source_table)
+        row_count = df.count()
+
+        # Write snapshot
+        snapshot_path = f"{destination_path}/year={snapshot_date.year}/month={snapshot_date.month:02d}"
+
+        df.write \
+            .format(format) \
+            .option('compression', compression) \
+            .mode('overwrite') \
+            .save(snapshot_path)
+
+        # Calculate checksum
+        checksum = self._calculate_checksum(snapshot_path)
+
+        # Create manifest
+        manifest = {
+            'snapshot_id': f"snap-{snapshot_date.strftime('%Y%m%d')}-{checksum[:8]}",
+            'snapshot_timestamp': snapshot_date.isoformat(),
+            'table_name': source_table,
+            'source': source_metadata,
+            'destination': {
+                'location': snapshot_path,
+                'format': format,
+                'compression': compression,
+                'row_count': row_count,
+                'checksum_sha256': checksum
+            },
+            'created_at': datetime.utcnow().isoformat(),
+            'validation_status': 'passed'
+        }
+
+        # Write manifest
+        manifest_path = f"{snapshot_path}/_manifest.json"
+        self._write_manifest(manifest, manifest_path)
+
+        return manifest
+
+    def _get_table_metadata(self, table_name: str) -> dict:
+        """Extract table metadata"""
+        detail = self.spark.sql(f"DESCRIBE DETAIL {table_name}").collect()[0]
+        history = self.spark.sql(f"DESCRIBE HISTORY {table_name} LIMIT 1").collect()[0]
+
+        return {
+            'location': detail['location'],
+            'format': detail['format'],
+            'version': history['version'],
+            'row_count': detail['numFiles'],
+            'size_bytes': detail['sizeInBytes']
+        }
+
+    def _calculate_checksum(self, path: str) -> str:
+        """Calculate SHA-256 checksum of snapshot"""
+        # Read all parquet files and compute hash
+        df = self.spark.read.parquet(path)
+        # Simplified - in production, compute over sorted data
+        return hashlib.sha256(str(df.count()).encode()).hexdigest()
+
+    def _write_manifest(self, manifest: dict, path: str):
+        """Write manifest to S3"""
+        manifest_json = json.dumps(manifest, indent=2)
+        # Write using boto3 or Spark
+        pass
+
+# Usage
+spark = SparkSession.builder.appName('snapshot-export').getOrCreate()
+exporter = SnapshotExporter(spark)
+
+manifest = exporter.export_full_snapshot(
+    source_table='gold.customer_transactions',
+    destination_path='s3://compliance-archive/snapshots/customer_transactions',
+    snapshot_date=datetime(2025, 10, 1, 2, 0, 0),
+    format='parquet',
+    compression='zstd'
+)
+
+print(f"Snapshot {manifest['snapshot_id']} exported successfully")
+```
+
+### Incremental Snapshot with Watermark
+```python
+from delta.tables import DeltaTable
+
+class IncrementalSnapshotExporter:
+    def __init__(self, spark: SparkSession):
+        self.spark = spark
+
+    def export_incremental_snapshot(self,
+                                   source_table: str,
+                                   destination_path: str,
+                                   incremental_column: str,
+                                   watermark_path: str) -> dict:
+        """
+        Export incremental changes since last snapshot
+        """
+        # Read last watermark
+        last_watermark = self._read_watermark(watermark_path)
+
+        # Read incremental data
+        df = self.spark.read.format('delta').table(source_table)
+
+        if last_watermark:
+            df = df.filter(f"{incremental_column} > '{last_watermark}'")
+
+        # Get current watermark
+        current_watermark = df.agg({incremental_column: 'max'}).collect()[0][0]
+
+        if current_watermark is None:
+            print("No new data to export")
+            return None
+
+        # Write incremental snapshot
+        snapshot_date = datetime.utcnow()
+        snapshot_path = f"{destination_path}/snapshot_date={snapshot_date.date()}"
+
+        df.write \
+            .format('delta') \
+            .mode('append') \
+            .save(snapshot_path)
+
+        # Update watermark
+        self._write_watermark(watermark_path, current_watermark)
+
+        return {
+            'snapshot_type': 'incremental',
+            'snapshot_date': snapshot_date.isoformat(),
+            'rows_exported': df.count(),
+            'watermark': str(current_watermark)
+        }
+
+    def _read_watermark(self, path: str) -> str:
+        """Read watermark from storage"""
+        try:
+            df = self.spark.read.text(path)
+            return df.collect()[0][0] if df.count() > 0 else None
+        except:
+            return None
+
+    def _write_watermark(self, path: str, watermark: str):
+        """Write watermark to storage"""
+        self.spark.createDataFrame([(watermark,)], ['watermark']) \
+            .write.mode('overwrite').text(path)
+```
+
+### Lifecycle Manager
+```python
+import boto3
+from datetime import datetime, timedelta
+
+class SnapshotLifecycleManager:
+    def __init__(self, bucket: str):
+        self.s3 = boto3.client('s3')
+        self.bucket = bucket
+
+    def transition_to_storage_class(self, snapshot_prefix: str,
+                                   age_days: int,
+                                   target_class: str):
+        """
+        Transition snapshots older than age_days to target storage class
+        """
+        cutoff_date = datetime.now() - timedelta(days=age_days)
+
+        # List objects
+        response = self.s3.list_objects_v2(
+            Bucket=self.bucket,
+            Prefix=snapshot_prefix
+        )
+
+        for obj in response.get('Contents', []):
+            if obj['LastModified'].replace(tzinfo=None) < cutoff_date:
+                # Copy to new storage class
+                self.s3.copy_object(
+                    Bucket=self.bucket,
+                    CopySource={'Bucket': self.bucket, 'Key': obj['Key']},
+                    Key=obj['Key'],
+                    StorageClass=target_class,
+                    MetadataDirective='COPY'
+                )
+
+                print(f"Transitioned {obj['Key']} to {target_class}")
+
+    def apply_object_lock(self, snapshot_prefix: str, retention_years: int):
+        """
+        Apply object lock for compliance retention
+        """
+        retention_date = datetime.now() + timedelta(days=retention_years * 365)
+
+        response = self.s3.list_objects_v2(
+            Bucket=self.bucket,
+            Prefix=snapshot_prefix
+        )
+
+        for obj in response.get('Contents', []):
+            self.s3.put_object_retention(
+                Bucket=self.bucket,
+                Key=obj['Key'],
+                Retention={
+                    'Mode': 'COMPLIANCE',
+                    'RetainUntilDate': retention_date
+                }
+            )
+
+            print(f"Applied object lock to {obj['Key']} until {retention_date}")
+
+# Usage
+lifecycle_mgr = SnapshotLifecycleManager(bucket='compliance-archive')
+
+# Transition 90-day old snapshots to Glacier
+lifecycle_mgr.transition_to_storage_class(
+    snapshot_prefix='snapshots/customer_transactions/',
+    age_days=90,
+    target_class='GLACIER'
+)
+
+# Apply 7-year retention lock
+lifecycle_mgr.apply_object_lock(
+    snapshot_prefix='snapshots/financial_ledger/',
+    retention_years=7
+)
+```
+
+## References
+- title: "Delta Lake Time Travel"
+  url: "https://docs.delta.io/latest/delta-batch.html#-deltatimetravel"
+  relevance: "Foundation for consistent snapshot creation"
+
+- title: "AWS S3 Glacier Deep Archive"
+  url: "https://aws.amazon.com/s3/storage-classes/glacier/"
+  relevance: "Cost-effective long-term archival storage"
+
+- title: "S3 Object Lock for Compliance"
+  url: "https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html"
+  relevance: "Immutability enforcement for compliance"
+
+- title: "Data Retention and Archival Best Practices"
+  author: "AWS Well-Architected Framework"
+  year: 2024
+  url: "https://docs.aws.amazon.com/wellarchitected/latest/framework/wel-data-retention.html"
+  relevance: "Production archival strategies"

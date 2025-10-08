@@ -1,0 +1,249 @@
+---
+uid: pat-multi-region-ingest
+name: Multi-Region Ingestion
+category: ingestion
+maturity: advanced
+status: stable
+version: 1.0.0
+---
+
+intent: |
+  Collect data from sources distributed across multiple geographic regions, routing to regional
+  staging areas before centralizing for global processing while maintaining data sovereignty
+  and optimizing latency.
+
+context: |
+  Organizations with global operations need to ingest data from sources in multiple regions
+  (EU, US, APAC, etc.) while complying with data residency requirements (GDPR, data sovereignty
+  laws) and minimizing cross-region network costs.
+
+problem: |
+  Direct ingestion from global sources to a central data platform results in:
+  - High cross-region data transfer costs
+  - Increased latency for regional sources
+  - Compliance violations (e.g., EU data leaving EU before processing)
+  - Network bandwidth bottlenecks
+  - Single point of failure
+
+forces:
+  - Data sovereignty regulations require certain data stay in specific regions
+  - Cross-region network transfer is expensive (typically $0.02-0.12 per GB)
+  - Regional processing reduces latency for time-sensitive workloads
+  - Centralization needed for global analytics and reporting
+  - Trade-off between regional autonomy vs. global consistency
+
+solution: |
+  Implement a hierarchical ingestion architecture:
+
+  1. Regional Ingestion Tier:
+     - Deploy ingestion infrastructure in each region (EU, US, APAC)
+     - Ingest data from local sources to regional staging (bronze layer)
+     - Apply regional compliance rules (e.g., PII masking for EU data)
+     - Buffer data locally to handle network outages
+
+  2. Regional Processing (Optional):
+     - Perform regional aggregations, filtering, or transformations
+     - Apply region-specific business logic
+     - Store regional datasets for local analytics
+
+  3. Centralization Strategy:
+     - Replicate regional staging to central platform via:
+       - Event streaming (Kafka with MirrorMaker 2.0)
+       - Object storage replication (S3 cross-region replication, GCS Transfer Service)
+       - Incremental batch transfer (daily/hourly sync)
+     - Consolidate in central lakehouse for global analytics
+
+  4. Compliance Controls:
+     - Tag regional data with source region metadata
+     - Enforce access controls based on data residency
+     - Implement audit trails for cross-border transfers
+
+structure:
+  components:
+    regional_ingestion:
+      - regional_source_connectors
+      - regional_bronze_storage
+      - regional_stream_buffers
+      - compliance_enforcement_layer
+
+    replication:
+      - cross_region_replication_jobs
+      - replication_monitoring
+      - conflict_resolution_strategy
+      - bandwidth_throttling
+
+    central_platform:
+      - global_bronze_consolidated
+      - global_silver_processing
+      - global_gold_analytics
+      - region_aware_access_controls
+
+  data_flow: |
+    Regional Sources → Regional Bronze → Regional Processing (opt) →
+    Central Bronze → Central Silver → Central Gold
+
+consequences:
+  benefits:
+    - Reduced cross-region data transfer costs (process locally before replication)
+    - Improved latency for regional workloads
+    - Compliance with data sovereignty regulations
+    - Fault isolation (regional outage doesn't block other regions)
+    - Optimized bandwidth usage (compress before transfer)
+
+  drawbacks:
+    - Increased infrastructure complexity (multi-region deployment)
+    - Higher operational overhead (monitor multiple regions)
+    - Eventual consistency for global views (replication lag)
+    - Duplicate storage costs (regional + central)
+    - Complex debugging across regions
+
+applicability:
+  when_to_use:
+    - Global operations with sources in 3+ regions
+    - Data sovereignty compliance requirements (GDPR, local data protection laws)
+    - Cross-region transfer costs exceed 10% of data platform budget
+    - Regional latency requirements (<100ms) for data ingestion
+    - Need for regional fault isolation
+
+  when_not_to_use:
+    - Single-region operations
+    - No data sovereignty requirements
+    - Small data volumes (<1 TB/day total)
+    - Real-time global consistency required
+    - Limited engineering resources for multi-region complexity
+
+tradeoffs:
+  - **Cost vs. Compliance**: Pay for duplicate regional storage to ensure compliance
+  - **Latency vs. Consistency**: Accept eventual consistency for lower latency
+  - **Complexity vs. Fault Isolation**: Manage multi-region complexity for better resilience
+  - **Regional Autonomy vs. Global Standardization**: Balance local needs with global patterns
+
+related_patterns:
+  - pat-edge-batching (for pre-aggregation at edge before regional ingestion)
+  - pat-cdc-log-based (for regional database replication)
+  - pat-backpressure-strategies (for managing replication bandwidth)
+  - pat-medallion-lakehouse (regional bronze → central bronze → silver → gold)
+
+required_traits:
+  - retryable
+  - idempotent
+  - region-tagged
+
+must_have_checks:
+  - data_residency_compliance (ensure EU data doesn't leave EU before masking)
+  - replication_lag_monitoring (alert if lag exceeds SLA)
+  - cross_region_cost_tracking (monitor transfer costs)
+  - regional_source_freshness (each region's data is current)
+
+metrics_to_watch:
+  - replication_lag_seconds (target: <5 minutes for near-real-time, <1 hour for batch)
+  - cross_region_transfer_gb_per_day (optimize to minimize)
+  - regional_processing_latency_p95 (target: <100ms)
+  - compliance_violations_count (target: 0)
+  - regional_availability_percent (target: 99.9% per region)
+
+known_uses:
+  - Global e-commerce: US + EU + APAC customer orders ingested regionally, aggregated centrally
+  - Financial services: Regional transaction processing with central risk analytics
+  - IoT telemetry: Edge devices → regional hubs → central data lake
+  - SaaS multi-tenant: Regional customer instances replicated to central analytics
+
+implementation_notes:
+  tooling:
+    streaming:
+      - "Kafka with MirrorMaker 2.0 or Confluent Replicator for cross-region streaming"
+      - "AWS Kinesis with cross-region fan-out"
+
+    object_storage:
+      - "S3 cross-region replication (CRR) with event notifications"
+      - "GCS Transfer Service with scheduled jobs"
+      - "Azure Blob Storage with geo-replication"
+
+    orchestration:
+      - "Airflow with region-aware DAGs"
+      - "Prefect with regional agents"
+      - "Step Functions with regional state machines"
+
+  infrastructure:
+    - Deploy identical ingestion infrastructure in each region (IaC: Terraform modules)
+    - Use region-specific credentials and permissions (IAM roles per region)
+    - Configure VPN or private links for secure cross-region communication
+    - Implement regional monitoring and alerting (CloudWatch, Datadog per region)
+
+  compliance:
+    - Tag all records with source region metadata (region: eu, us, apac)
+    - Implement row-level security based on region tags
+    - Audit all cross-border data transfers (log to compliance audit table)
+    - Encrypt data in transit and at rest with region-specific keys
+
+example_configuration:
+  yaml: |
+    system:
+      id: sys-global-order-processing
+      regions:
+        - id: reg-eu
+          location: eu-west-1
+          compliance: GDPR
+          ingestion:
+            - source: eu-mysql-orders
+              destination: s3://eu-bronze/orders/
+              pii_masking: true
+          replication:
+            destination: s3://central-bronze/orders-eu/
+            schedule: "*/15 * * * *"  # Every 15 minutes
+            bandwidth_limit_mbps: 100
+
+        - id: reg-us
+          location: us-east-1
+          compliance: CCPA
+          ingestion:
+            - source: us-postgres-orders
+              destination: s3://us-bronze/orders/
+              pii_masking: true
+          replication:
+            destination: s3://central-bronze/orders-us/
+            schedule: "*/15 * * * *"
+            bandwidth_limit_mbps: 100
+
+        - id: reg-apac
+          location: ap-southeast-1
+          compliance: PDPA
+          ingestion:
+            - source: apac-dynamodb-orders
+              destination: s3://apac-bronze/orders/
+          replication:
+            destination: s3://central-bronze/orders-apac/
+            schedule: "*/15 * * * *"
+            bandwidth_limit_mbps: 100
+
+      central_processing:
+        location: us-east-1
+        pipelines:
+          - id: pip-consolidate-global-orders
+            mode: batch
+            schedule: "*/30 * * * *"  # Every 30 minutes
+            stages:
+              - id: stg-merge-regional-bronze
+                inputs:
+                  - ds-orders-eu-bronze
+                  - ds-orders-us-bronze
+                  - ds-orders-apac-bronze
+                outputs:
+                  - ds-orders-global-bronze
+
+tags:
+  - ingestion
+  - multi-region
+  - compliance
+  - data-sovereignty
+  - global-operations
+  - latency-optimization
+  - cost-optimization
+
+references:
+  - title: "AWS Multi-Region Data Architecture"
+    url: "https://aws.amazon.com/solutions/implementations/multi-region-infrastructure/"
+  - title: "GDPR Data Residency Requirements"
+    url: "https://gdpr-info.eu/"
+  - title: "Confluent Multi-Datacenter Replication"
+    url: "https://docs.confluent.io/platform/current/multi-dc-deployments/index.html"

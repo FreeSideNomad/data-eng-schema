@@ -1,0 +1,610 @@
+---
+uid: pat-vacuum-optimize-policies
+name: Automated Vacuum and Optimize Policies
+category: storage
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [storage, vacuum, optimize, automation, lakehouse, maintenance, policy]
+---
+
+# Automated Vacuum and Optimize Policies
+
+## Intent
+Establish automated, policy-driven maintenance schedules for vacuum and optimize operations on lakehouse tables based on workload patterns, data volume, and access frequency.
+
+## Context
+- Lakehouse tables require regular maintenance (VACUUM, OPTIMIZE) for performance and cost optimization
+- Manual maintenance is error-prone and doesn't scale across hundreds or thousands of tables
+- Different tables have different maintenance requirements based on write patterns and query patterns
+- Aggressive maintenance can interfere with active queries and time-travel requirements
+- Maintenance timing must balance resource utilization, data freshness, and query performance
+- Organizations manage diverse workloads: streaming, batch, historical, operational
+
+## Problem
+How do we automatically maintain optimal performance and storage efficiency across a diverse portfolio of lakehouse tables without manual intervention, while respecting workload-specific requirements and resource constraints?
+
+## Forces
+- **Automation vs. Control**: Fully automated vs. fine-grained manual control per table
+- **Performance vs. Cost**: Frequent optimization improves queries but increases compute spend
+- **Standardization vs. Customization**: One-size-fits-all vs. table-specific policies
+- **Maintenance Window vs. Availability**: Maintenance needs compute time but shouldn't block production
+- **Time Travel vs. Storage Cost**: Longer retention enables time travel but increases storage costs
+- **Resource Contention**: Maintenance competes with production workloads for compute
+
+## Solution
+Implement a policy engine that classifies tables by workload characteristics and automatically schedules appropriate vacuum and optimize operations, with policies defined declaratively and enforced centrally.
+
+### Policy Framework
+
+**1. Workload-Based Classification**
+```yaml
+table_policies:
+  # Hot streaming tables - frequent small writes
+  streaming_hot:
+    classification:
+      write_pattern: streaming
+      update_frequency: high  # writes every few seconds
+      query_frequency: high
+      data_age: recent  # < 30 days
+
+    maintenance:
+      optimize:
+        schedule: "0 */6 * * *"  # Every 6 hours
+        strategy: incremental
+        target_partitions: "dt >= current_date() - interval 3 days"
+        z_order_enabled: true
+        min_file_count_threshold: 100
+        target_file_size_mb: 512
+
+      vacuum:
+        schedule: "0 3 * * SUN"  # Weekly
+        retention_hours: 168  # 7 days
+        dry_run_first: true
+
+    auto_properties:
+      delta.autoOptimize.optimizeWrite: true
+      delta.autoOptimize.autoCompact: true
+
+  # Batch updated tables - daily/hourly updates
+  batch_regular:
+    classification:
+      write_pattern: batch
+      update_frequency: medium  # daily or hourly
+      query_frequency: high
+      data_age: mixed
+
+    maintenance:
+      optimize:
+        schedule: "0 2 * * *"  # Daily at 2 AM
+        strategy: partition_aware
+        trigger_after_writes: true
+        min_files_to_optimize: 50
+
+      vacuum:
+        schedule: "0 4 * * *"  # Daily at 4 AM
+        retention_hours: 720  # 30 days
+
+  # Historical/archive tables - rare writes, occasional reads
+  historical_archive:
+    classification:
+      write_pattern: append_only
+      update_frequency: low  # monthly or less
+      query_frequency: low
+      data_age: old  # > 90 days
+
+    maintenance:
+      optimize:
+        schedule: "0 2 1 * *"  # Monthly on 1st at 2 AM
+        strategy: full_table
+        z_order_enabled: true
+
+      vacuum:
+        schedule: "0 3 1 */3 *"  # Quarterly
+        retention_hours: 2160  # 90 days
+
+  # Operational tables - frequent updates and queries
+  operational_high_concurrency:
+    classification:
+      write_pattern: streaming
+      update_frequency: high
+      query_frequency: very_high
+      concurrency: high
+
+    maintenance:
+      optimize:
+        schedule: "0 */4 * * *"  # Every 4 hours
+        strategy: adaptive
+        avoid_peak_hours: [9-17]  # Avoid 9 AM - 5 PM
+        max_duration_minutes: 30
+
+      vacuum:
+        schedule: "0 2 * * SAT"  # Weekly Saturday 2 AM
+        retention_hours: 336  # 14 days (longer for safety)
+        check_active_queries: true
+```
+
+**2. Dynamic Policy Assignment**
+```yaml
+policy_engine:
+  auto_classification:
+    enabled: true
+
+    rules:
+      - name: detect_streaming_tables
+        condition: |
+          avg_writes_per_hour > 10 AND
+          avg_file_size_mb < 64
+        assign_policy: streaming_hot
+
+      - name: detect_batch_tables
+        condition: |
+          write_schedule_pattern == 'daily' OR
+          write_schedule_pattern == 'hourly'
+        assign_policy: batch_regular
+
+      - name: detect_archive_tables
+        condition: |
+          days_since_last_write > 30 AND
+          avg_queries_per_day < 1
+        assign_policy: historical_archive
+
+      - name: detect_operational_tables
+        condition: |
+          avg_queries_per_minute > 1 AND
+          update_frequency == 'high'
+        assign_policy: operational_high_concurrency
+
+  manual_overrides:
+    enabled: true
+    approval_required: true
+    approvers: [data-platform-lead]
+```
+
+**3. Comprehensive Table Configuration**
+```yaml
+tables:
+  - id: tbl-events-clickstream
+    name: events.clickstream
+    policy: streaming_hot  # References policy above
+
+    overrides:
+      optimize:
+        z_order_columns: [user_id, event_timestamp, event_type]
+        schedule: "0 */4 * * *"  # Override to every 4 hours
+
+    maintenance_windows:
+      - day: saturday
+        start_time: "01:00"
+        end_time: "05:00"
+        timezone: UTC
+        operations: [optimize, vacuum]
+
+  - id: tbl-orders-daily
+    name: commerce.orders
+    policy: batch_regular
+
+    overrides:
+      vacuum:
+        retention_hours: 2160  # 90 days for compliance
+
+  - id: tbl-transactions-archive
+    name: finance.transactions_archive
+    policy: historical_archive
+
+    custom_checks:
+      - name: ensure_immutability
+        type: validation
+        rule: no_updates_allowed
+```
+
+**4. Intelligent Scheduling**
+```yaml
+scheduling:
+  resource_management:
+    max_concurrent_optimizations: 3
+    max_concurrent_vacuums: 2
+    priority_queue:
+      - priority: critical
+        tables_pattern: "*.critical_*"
+
+      - priority: high
+        tables_pattern: "gold.*"
+
+      - priority: medium
+        tables_pattern: "silver.*"
+
+      - priority: low
+        tables_pattern: "bronze.*"
+
+  conflict_avoidance:
+    avoid_peak_hours:
+      enabled: true
+      peak_hours: [8-18]  # 8 AM - 6 PM
+      timezone: America/New_York
+
+    check_cluster_load:
+      enabled: true
+      max_cpu_percent: 70
+      max_memory_percent: 80
+
+  failure_handling:
+    retry_policy:
+      max_retries: 3
+      backoff_strategy: exponential
+      initial_delay_minutes: 15
+
+    alerting:
+      channels: [slack, pagerduty]
+      failure_threshold: 2
+```
+
+## Structure
+
+### Policy Engine Architecture
+```yaml
+components:
+  - Policy Repository:
+      description: Central store for maintenance policies
+      storage: Git repository + config service
+      versioning: semantic versioning
+
+  - Table Classifier:
+      description: Analyzes table metadata and assigns policies
+      inputs: [write_patterns, query_patterns, table_size, age]
+      outputs: policy_assignment
+
+  - Scheduler:
+      description: Manages execution timing and resource allocation
+      features: [cron_scheduling, resource_quotas, conflict_detection]
+
+  - Execution Engine:
+      description: Runs optimize and vacuum operations
+      capabilities: [dry_run, parallel_execution, progress_tracking]
+
+  - Monitoring & Alerting:
+      description: Tracks policy compliance and operation success
+      metrics: [execution_time, files_optimized, storage_reclaimed]
+
+  - Audit Log:
+      description: Records all policy changes and executions
+      retention: 1 year
+```
+
+## Consequences
+
+### Benefits
+- **Automated Operations**: No manual intervention required for routine maintenance
+- **Optimized Performance**: Tables automatically maintained at optimal state
+- **Cost Efficiency**: Reduced storage costs through regular vacuum; optimized compute spend
+- **Scalability**: Handles hundreds to thousands of tables with consistent policies
+- **Compliance**: Automated retention policies ensure regulatory compliance
+- **Resource Management**: Intelligent scheduling prevents resource contention
+- **Adaptability**: Policies evolve as table characteristics change
+- **Consistency**: Standard maintenance practices across all tables
+
+### Drawbacks
+- **Initial Setup Complexity**: Requires careful policy design and classification logic
+- **Over-Automation Risk**: May optimize tables that don't need it, wasting resources
+- **Policy Drift**: Table characteristics may change, requiring policy updates
+- **Debugging Complexity**: Automated failures harder to troubleshoot than manual operations
+- **Resource Overhead**: Policy engine and monitoring infrastructure add overhead
+- **Learning Curve**: Teams must understand policy framework and override mechanisms
+
+## Applicability
+
+### Use When
+- Managing dozens to thousands of lakehouse tables
+- Tables have diverse maintenance requirements based on workload patterns
+- Manual maintenance has become unmanageable or error-prone
+- Storage costs are significant and need optimization
+- Query performance degradation is a recurring issue
+- Regulatory compliance requires automated retention policies
+- Team wants to adopt infrastructure-as-code for data platform operations
+
+### Avoid When
+- Managing only a handful of tables with simple maintenance needs
+- Tables are temporary or short-lived (< 7 days)
+- Workload patterns are extremely unpredictable
+- Team prefers hands-on control over all maintenance operations
+- Infrastructure for policy automation is not available
+- Tables don't use lakehouse formats (Delta, Iceberg, Hudi)
+
+## Required Traits
+- `pat-compaction` - File consolidation via OPTIMIZE
+- `pat-partitioning-strategies` - Partition-aware maintenance
+- `pat-idempotent` - Safe retry of maintenance operations
+- `pat-monitoring-observability` - Track policy effectiveness
+
+## Must-Have Checks
+```yaml
+checks:
+  - id: chk-policy-assigned
+    type: configuration
+    description: All production tables must have a maintenance policy assigned
+    severity: error
+    condition: |
+      table.environment == 'production' AND
+      table.policy IS NOT NULL
+
+  - id: chk-vacuum-retention-compliant
+    type: validation
+    description: Vacuum retention must meet minimum time-travel requirements
+    severity: error
+    condition: |
+      policy.vacuum.retention_hours >= 168
+
+  - id: chk-optimize-frequency-reasonable
+    type: validation
+    description: Optimize frequency should match write frequency
+    severity: warning
+    condition: |
+      policy.optimize.frequency <= table.write_frequency * 2
+
+  - id: chk-policy-execution-success
+    type: metric
+    description: Policy executions should succeed at high rate
+    severity: error
+    threshold:
+      success_rate: 95
+
+  - id: chk-maintenance-window-respected
+    type: validation
+    description: Maintenance must occur within defined windows
+    severity: warning
+    condition: |
+      execution_time IN table.maintenance_windows
+```
+
+## Metrics to Watch
+- `policy_assignment_count` (gauge) - Tables per policy type
+- `policy_execution_duration_seconds` (histogram) - Optimize/vacuum duration by policy
+- `policy_execution_success_rate` (gauge) - Success rate by policy
+- `files_optimized_total` (counter) - Files consolidated by policy
+- `storage_reclaimed_bytes` (counter) - Storage saved by policy
+- `table_file_count` (gauge) - File count per table (should decrease)
+- `table_avg_file_size_mb` (gauge) - Average file size (should increase)
+- `policy_override_count` (counter) - Manual overrides applied
+- `maintenance_cost_usd` (counter) - Compute cost by policy
+- `query_performance_improvement_percent` (gauge) - Query speedup after optimization
+
+## Tradeoffs
+
+| Dimension | Automated Policies | Manual Maintenance |
+|-----------|-------------------|-------------------|
+| **Operational Overhead** | Low (after setup) | High |
+| **Consistency** | High | Variable |
+| **Flexibility** | Medium (policy-based) | High |
+| **Scalability** | Excellent | Poor |
+| **Initial Complexity** | High | Low |
+| **Resource Optimization** | Good | Variable |
+| **Troubleshooting** | Complex | Simple |
+
+## Related Patterns
+- uid: pat-delta-lake-maintenance
+  relationship: complements
+
+- uid: pat-iceberg-maintenance
+  relationship: complements
+
+- uid: pat-hudi-maintenance
+  relationship: complements
+
+- uid: pat-compaction
+  relationship: solves
+
+- uid: pat-storage-tiering
+  relationship: complements
+
+- uid: pat-time-travel
+  relationship: conflicts (aggressive vacuum reduces time-travel window)
+
+## Known Uses
+
+**Use Case 1: E-commerce Analytics Platform (200+ tables)**
+- Context: Mix of streaming events, batch dimensions, and historical archives
+- Implementation: 4 policy tiers (streaming, batch, operational, archive) with auto-classification
+- Outcome: 90% reduction in manual maintenance effort, 35% storage cost reduction, consistent query performance
+
+**Use Case 2: Financial Services Data Warehouse**
+- Context: Regulatory compliance requires 7-year retention with graduated storage tiers
+- Implementation: Policy-driven retention with automated vacuum schedules and compliance checks
+- Outcome: 100% audit compliance, automated retention enforcement, 50% reduction in hot storage costs
+
+**Use Case 3: IoT Telemetry Platform (1000+ tables)**
+- Context: High-volume streaming data partitioned by device type and date
+- Implementation: Adaptive policies based on partition age (hourly for recent, weekly for old)
+- Outcome: Managed 1000+ tables with 2-person team, 40% query performance improvement
+
+## Implementation Examples
+
+### Policy Engine Implementation
+```python
+from typing import Dict, List, Optional
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+import yaml
+
+@dataclass
+class MaintenancePolicy:
+    name: str
+    optimize_schedule: str
+    optimize_strategy: str
+    vacuum_schedule: str
+    vacuum_retention_hours: int
+    z_order_enabled: bool = False
+    auto_properties: Dict[str, str] = None
+
+@dataclass
+class TableMetadata:
+    name: str
+    write_pattern: str
+    avg_writes_per_hour: float
+    avg_queries_per_day: float
+    avg_file_size_mb: float
+    days_since_last_write: int
+
+class PolicyEngine:
+    def __init__(self, policies_config: str):
+        with open(policies_config) as f:
+            self.policies = yaml.safe_load(f)
+        self.policy_catalog = self._load_policies()
+
+    def _load_policies(self) -> Dict[str, MaintenancePolicy]:
+        """Load policy definitions"""
+        catalog = {}
+        for policy_name, policy_def in self.policies['table_policies'].items():
+            catalog[policy_name] = MaintenancePolicy(
+                name=policy_name,
+                optimize_schedule=policy_def['maintenance']['optimize']['schedule'],
+                optimize_strategy=policy_def['maintenance']['optimize']['strategy'],
+                vacuum_schedule=policy_def['maintenance']['vacuum']['schedule'],
+                vacuum_retention_hours=policy_def['maintenance']['vacuum']['retention_hours'],
+                z_order_enabled=policy_def['maintenance']['optimize'].get('z_order_enabled', False),
+                auto_properties=policy_def.get('auto_properties', {})
+            )
+        return catalog
+
+    def classify_table(self, table: TableMetadata) -> str:
+        """Auto-classify table based on characteristics"""
+
+        # Streaming hot pattern
+        if (table.avg_writes_per_hour > 10 and
+            table.avg_file_size_mb < 64):
+            return 'streaming_hot'
+
+        # Batch regular pattern
+        if (table.write_pattern == 'daily' or
+            table.write_pattern == 'hourly'):
+            return 'batch_regular'
+
+        # Archive pattern
+        if (table.days_since_last_write > 30 and
+            table.avg_queries_per_day < 1):
+            return 'historical_archive'
+
+        # Operational high concurrency
+        if (table.avg_queries_per_day > 1440 and  # > 1 query per minute
+            table.avg_writes_per_hour > 5):
+            return 'operational_high_concurrency'
+
+        # Default to batch_regular
+        return 'batch_regular'
+
+    def assign_policy(self, table: TableMetadata,
+                     manual_override: Optional[str] = None) -> MaintenancePolicy:
+        """Assign policy to table"""
+
+        if manual_override:
+            if manual_override not in self.policy_catalog:
+                raise ValueError(f"Invalid policy override: {manual_override}")
+            policy_name = manual_override
+        else:
+            policy_name = self.classify_table(table)
+
+        return self.policy_catalog[policy_name]
+
+    def should_run_maintenance(self, table_name: str,
+                              operation: str,
+                              policy: MaintenancePolicy,
+                              current_time: datetime) -> bool:
+        """Determine if maintenance should run now"""
+
+        # Check if within maintenance window
+        # Check resource availability
+        # Check for conflicting operations
+        # Implementation details...
+
+        return True
+
+# Usage
+engine = PolicyEngine('/config/maintenance_policies.yaml')
+
+# Auto-classify and assign policy
+table_metadata = TableMetadata(
+    name='events.clickstream',
+    write_pattern='streaming',
+    avg_writes_per_hour=120,
+    avg_queries_per_day=500,
+    avg_file_size_mb=32,
+    days_since_last_write=0
+)
+
+policy = engine.assign_policy(table_metadata)
+print(f"Assigned policy: {policy.name}")
+print(f"Optimize schedule: {policy.optimize_schedule}")
+print(f"Vacuum retention: {policy.vacuum_retention_hours} hours")
+```
+
+### Airflow DAG for Policy-Driven Maintenance
+```python
+from airflow import DAG
+from airflow.operators.python import PythonOperator
+from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
+from datetime import datetime, timedelta
+
+def get_tables_for_policy(policy_name: str, operation: str) -> List[str]:
+    """Get tables that need maintenance based on policy and schedule"""
+    # Query metadata store for tables with this policy
+    # Check if operation is due based on schedule
+    # Return list of table names
+    pass
+
+def check_resource_availability() -> bool:
+    """Check if cluster has capacity for maintenance"""
+    # Check cluster CPU, memory, active jobs
+    pass
+
+default_args = {
+    'owner': 'data-platform',
+    'depends_on_past': False,
+    'start_date': datetime(2025, 10, 1),
+    'email_on_failure': True,
+    'retries': 3,
+    'retry_delay': timedelta(minutes=15)
+}
+
+with DAG(
+    'policy_driven_maintenance',
+    default_args=default_args,
+    description='Execute maintenance based on table policies',
+    schedule_interval='0 * * * *',  # Hourly evaluation
+    catchup=False,
+    tags=['maintenance', 'policy-driven']
+) as dag:
+
+    # Check which tables need maintenance this hour
+    evaluate_policies = PythonOperator(
+        task_id='evaluate_policies',
+        python_callable=lambda: {
+            'optimize': get_tables_for_policy('all', 'optimize'),
+            'vacuum': get_tables_for_policy('all', 'vacuum')
+        }
+    )
+
+    # Dynamic task generation based on policy evaluation
+    # This would create tasks for each table that needs maintenance
+```
+
+## References
+- title: "Delta Lake Maintenance Best Practices"
+  url: "https://docs.delta.io/latest/best-practices.html"
+  relevance: "Foundation for lakehouse maintenance patterns"
+
+- title: "Apache Iceberg Table Maintenance"
+  url: "https://iceberg.apache.org/docs/latest/maintenance/"
+  relevance: "Alternative lakehouse format maintenance approaches"
+
+- title: "Policy-as-Code for Infrastructure"
+  author: "HashiCorp"
+  year: 2024
+  url: "https://www.hashicorp.com/resources/what-is-policy-as-code"
+  relevance: "Policy engine design patterns applicable to data platforms"
+
+- title: "Automated Database Maintenance in Production"
+  author: "Google Cloud"
+  year: 2023
+  url: "https://cloud.google.com/blog/products/databases/automated-database-maintenance"
+  relevance: "Production-scale automation strategies"

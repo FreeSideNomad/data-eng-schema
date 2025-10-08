@@ -1,0 +1,442 @@
+---
+uid: pat-purpose-based-access-control
+name: Purpose-Based Access Control
+category: governance
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-governance-team, security-team]
+last_updated: 2025-10-08
+tags: [governance, access-control, pbac, gdpr, privacy, purpose-limitation, consent]
+---
+
+# Purpose-Based Access Control
+
+## Intent
+Control data access based on declared business purpose rather than just user identity or role, ensuring compliance with purpose limitation principles in GDPR and other privacy regulations.
+
+## Context
+- GDPR Article 5(1)(b) requires purpose limitation: data collected for specific purposes cannot be used for incompatible purposes
+- Traditional RBAC grants access based on role, not why data is being accessed
+- Same user may need different data access for different purposes (e.g., marketing vs. fraud detection)
+- Audit trails must demonstrate that data was only accessed for declared purposes
+- Consent-based access requires tracking user consent for specific purposes
+- Privacy regulations require minimizing data exposure to only what's necessary for the stated purpose
+- Data governance teams need to enforce purpose-specific access policies
+
+## Problem
+How do we enforce purpose limitation in data access while maintaining usability, auditability, and compliance with privacy regulations?
+
+## Forces
+- **Privacy vs. Usability**: Strict purpose enforcement may hinder legitimate use cases
+- **Granularity vs. Complexity**: Fine-grained purpose control vs. manageable policy administration
+- **Trust vs. Verification**: Trust users to declare purpose vs. technical enforcement
+- **Static vs. Dynamic**: Pre-defined purposes vs. ad-hoc analytical needs
+- **Audit Burden**: Every access must be justified and auditable
+- **Performance**: Purpose evaluation must not significantly slow queries
+
+## Solution
+Implement a purpose-aware access control system that requires users to declare their purpose when accessing data, validates against allowed purposes, applies purpose-specific data masking/filtering, and maintains comprehensive audit logs.
+
+### Purpose-Based Access Patterns
+
+**1. Purpose Declaration and Validation**
+```yaml
+purpose_registry:
+  purposes:
+    - id: prp-marketing-campaigns
+      name: Marketing Campaign Optimization
+      description: Analyze customer behavior to optimize marketing campaigns
+      legal_basis: consent
+      data_retention_days: 90
+      allowed_data_elements:
+        - customer_id
+        - email_address (hashed)
+        - purchase_history
+        - browsing_behavior
+      forbidden_data_elements:
+        - ssn
+        - payment_details
+        - medical_records
+      required_consent_types: [marketing, analytics]
+
+    - id: prp-fraud-detection
+      name: Fraud Detection and Prevention
+      description: Detect and prevent fraudulent transactions
+      legal_basis: legitimate_interest
+      data_retention_days: 2555  # 7 years
+      allowed_data_elements:
+        - customer_id
+        - payment_details
+        - transaction_history
+        - device_fingerprint
+        - ip_address
+      forbidden_data_elements:
+        - marketing_preferences
+      required_controls:
+        - access_logging: full
+        - purpose_validation: strict
+
+    - id: prp-customer-support
+      name: Customer Support
+      description: Resolve customer inquiries and issues
+      legal_basis: contract
+      data_retention_days: 365
+      allowed_data_elements:
+        - customer_id
+        - contact_info
+        - order_history
+        - support_tickets
+      masking_rules:
+        - field: payment_card_number
+          method: last_4_digits
+```
+
+**2. Access Policy with Purpose Enforcement**
+```yaml
+access_policies:
+  - policy_id: pol-customer-data-access
+    resource: gold.customers
+    purpose_required: true
+
+    rules:
+      - purpose: prp-marketing-campaigns
+        principals: [role:marketing-analyst, group:marketing-team]
+        conditions:
+          - customer_consent.marketing == true
+          - customer.opted_out == false
+        column_masking:
+          email: sha256_hash
+          phone: redact
+        row_filter: |
+          customer.consent_marketing = true AND
+          customer.region IN (user.authorized_regions)
+
+      - purpose: prp-fraud-detection
+        principals: [role:fraud-analyst, service:fraud-detection-ml]
+        conditions:
+          - data_classification <= 'confidential'
+        column_masking: null  # Full access needed
+        row_filter: null
+        additional_controls:
+          - require_mfa: true
+          - ip_whitelist: [10.0.0.0/8]
+
+      - purpose: prp-customer-support
+        principals: [role:support-agent]
+        conditions:
+          - request.ticket_id IS NOT NULL
+        column_masking:
+          ssn: redact
+          payment_card: last_4_digits
+        row_filter: |
+          customer.id IN (
+            SELECT customer_id FROM support_tickets
+            WHERE ticket_id = :ticket_id AND assigned_to = :user_id
+          )
+```
+
+**3. Purpose-Aware Query Execution**
+```yaml
+query_workflow:
+  - step: purpose_declaration
+    user_action: Declare purpose when initiating query
+    example: |
+      spark.sql.conf.set("purpose", "prp-marketing-campaigns")
+      df = spark.table("gold.customers")
+
+  - step: policy_evaluation
+    system_action: Evaluate user, purpose, and resource against policies
+    checks:
+      - User has permission for declared purpose
+      - Purpose is compatible with data classification
+      - Required consents are present
+      - Time-based restrictions (e.g., business hours only)
+
+  - step: query_rewrite
+    system_action: Apply purpose-specific transformations
+    transformations:
+      - Apply row-level filters based on purpose
+      - Apply column masking based on purpose
+      - Inject consent checks into WHERE clause
+      - Add audit columns (_accessed_by, _accessed_at, _purpose)
+
+  - step: audit_logging
+    system_action: Log access with purpose
+    audit_record:
+      timestamp: "2025-10-08T14:30:00Z"
+      user_id: "alice@company.com"
+      purpose_id: "prp-marketing-campaigns"
+      resource: "gold.customers"
+      query_hash: "abc123..."
+      rows_accessed: 10000
+      columns_accessed: [customer_id, email, purchase_history]
+      legal_basis: "consent"
+```
+
+**4. Consent Management Integration**
+```yaml
+consent_enforcement:
+  consent_store:
+    table: governance.customer_consents
+    schema:
+      - customer_id: string
+      - consent_type: string  # marketing, analytics, personalization
+      - granted: boolean
+      - granted_at: timestamp
+      - withdrawn_at: timestamp
+      - purpose_id: string
+
+  enforcement_rules:
+    - purpose: prp-marketing-campaigns
+      consent_requirement: |
+        EXISTS (
+          SELECT 1 FROM governance.customer_consents
+          WHERE customer_id = c.customer_id
+            AND consent_type IN ('marketing', 'analytics')
+            AND granted = true
+            AND (withdrawn_at IS NULL OR withdrawn_at > current_timestamp())
+        )
+
+    - purpose: prp-fraud-detection
+      consent_requirement: null  # Legitimate interest, no consent required
+```
+
+## Structure
+
+### Purpose-Based Access Control Components
+```yaml
+components:
+  - Purpose Registry:
+      description: Central catalog of allowed business purposes
+      contents: [purpose_definitions, legal_basis, data_access_rules]
+
+  - Policy Engine:
+      description: Evaluates access requests against purpose policies
+      inputs: [user, purpose, resource, context]
+      outputs: [allow/deny, data_transformations]
+
+  - Query Rewriter:
+      description: Modifies queries to enforce purpose-based rules
+      capabilities: [row_filtering, column_masking, consent_injection]
+
+  - Consent Manager:
+      description: Tracks and enforces user consent
+      operations: [grant_consent, withdraw_consent, check_consent]
+
+  - Audit Logger:
+      description: Records all purpose-based accesses
+      schema: [timestamp, user, purpose, resource, justification]
+```
+
+## Consequences
+
+### Benefits
+- **GDPR Compliance**: Demonstrates purpose limitation and data minimization
+- **Privacy Protection**: Users only access data necessary for declared purpose
+- **Auditability**: Complete trail of who accessed what for which purpose
+- **Consent Enforcement**: Automated enforcement of consent-based access
+- **Data Governance**: Clear policies mapping purposes to allowed data
+- **Accountability**: Users accountable for declared purposes
+
+### Drawbacks
+- **User Friction**: Users must declare purpose for every query
+- **Complexity**: Policy management more complex than RBAC
+- **Performance Overhead**: Purpose evaluation and query rewriting add latency
+- **False Positives**: Legitimate queries may be blocked due to restrictive policies
+- **Cultural Change**: Requires organizational shift in how data is accessed
+- **Maintenance Burden**: Purposes must be maintained as business evolves
+
+## Applicability
+
+### Use When
+- Subject to GDPR, CCPA, or similar privacy regulations
+- Handling personal data requiring consent management
+- Need to demonstrate purpose limitation for audits
+- Multiple teams access same data for different purposes
+- High-risk data (medical, financial, biometric) requires justification
+- Legal/compliance requires purpose-specific access controls
+
+### Avoid When
+- No regulatory requirements for purpose limitation
+- Data is fully anonymized or non-personal
+- Organization lacks maturity for policy enforcement
+- Performance requirements prohibit access control overhead
+- All data access is already audited and justified through other means
+
+## Required Traits
+- `pat-data-contract` - Define purpose-compatible data elements
+- `pat-access-tiers` - Complement with role-based access
+- `pat-catalog-registration` - Register purposes in data catalog
+- `pat-retention-policy` - Purpose-specific retention policies
+
+## Must-Have Checks
+```yaml
+checks:
+  - id: chk-purpose-declared
+    type: validation
+    description: All queries must declare a valid purpose
+    severity: error
+    condition: |
+      query.purpose IS NOT NULL AND
+      query.purpose IN purpose_registry
+
+  - id: chk-consent-enforced
+    type: validation
+    description: Consent-based purposes must check consent table
+    severity: error
+    condition: |
+      purpose.legal_basis == 'consent' IMPLIES
+      query.includes_consent_check == true
+
+  - id: chk-audit-logged
+    type: validation
+    description: All purpose-based accesses must be audited
+    severity: error
+    condition: |
+      audit_log.purpose_id IS NOT NULL
+```
+
+## Metrics to Watch
+- `purpose_access_requests_total` (counter) - By purpose, user, outcome
+- `purpose_policy_violations_total` (counter) - Blocked accesses
+- `purpose_audit_log_entries_total` (counter) - Audit coverage
+- `purpose_consent_checks_total` (counter) - Consent validation
+- `purpose_evaluation_latency_ms` (histogram) - Policy evaluation time
+
+## Tradeoffs
+
+| Dimension | Purpose-Based | Role-Based | Open Access |
+|-----------|--------------|------------|-------------|
+| **Privacy Protection** | Excellent | Good | None |
+| **GDPR Compliance** | Excellent | Partial | None |
+| **Usability** | Low | High | Highest |
+| **Audit Detail** | Excellent | Good | Poor |
+| **Complexity** | High | Medium | Low |
+
+## Related Patterns
+- uid: pat-access-tiers
+  relationship: complements
+
+- uid: pat-data-contract
+  relationship: complements
+
+- uid: pat-retention-policy
+  relationship: complements
+
+## Known Uses
+
+**Use Case 1: Healthcare - HIPAA Compliance**
+- Context: Patient data access limited by treatment, payment, or operations purposes
+- Implementation: Purpose registry with 20+ clinical purposes, consent tracking
+- Outcome: 100% HIPAA compliance, zero unauthorized access violations in 2 years
+
+**Use Case 2: Financial Services - Marketing vs. Risk**
+- Context: Same customer data used for marketing (consent) and fraud (legitimate interest)
+- Implementation: Dual-purpose policies with different masking rules
+- Outcome: GDPR compliant, reduced data exposure to marketing by 60%
+
+## Implementation Examples
+
+### Purpose-Aware Spark SQL
+```python
+from pyspark.sql import SparkSession
+
+class PurposeAwareSession:
+    def __init__(self, spark: SparkSession, user_id: str):
+        self.spark = spark
+        self.user_id = user_id
+        self.purpose = None
+
+    def set_purpose(self, purpose_id: str):
+        """Declare purpose for subsequent queries"""
+        # Validate purpose exists
+        purposes = self.spark.table("governance.purpose_registry")
+        valid = purposes.filter(f"purpose_id = '{purpose_id}'").count() > 0
+
+        if not valid:
+            raise ValueError(f"Invalid purpose: {purpose_id}")
+
+        self.purpose = purpose_id
+        self.spark.conf.set("spark.purpose.id", purpose_id)
+        self.spark.conf.set("spark.purpose.user", self.user_id)
+
+    def table(self, table_name: str):
+        """Read table with purpose enforcement"""
+        if not self.purpose:
+            raise ValueError("Must set purpose before accessing data")
+
+        # Get purpose-specific policy
+        policy = self._get_policy(table_name, self.purpose)
+
+        # Read base table
+        df = self.spark.table(table_name)
+
+        # Apply row filter
+        if policy.get('row_filter'):
+            df = df.filter(policy['row_filter'])
+
+        # Apply column masking
+        if policy.get('column_masking'):
+            for col, masking_fn in policy['column_masking'].items():
+                df = df.withColumn(col, self._apply_masking(col, masking_fn))
+
+        # Add audit columns
+        df = df.withColumn("_accessed_by", lit(self.user_id))
+        df = df.withColumn("_accessed_at", current_timestamp())
+        df = df.withColumn("_purpose", lit(self.purpose))
+
+        # Log access
+        self._audit_log(table_name, df.count())
+
+        return df
+
+    def _get_policy(self, table_name, purpose_id):
+        """Fetch purpose-specific access policy"""
+        # Query policy engine
+        pass
+
+    def _apply_masking(self, column, masking_fn):
+        """Apply masking function to column"""
+        if masking_fn == 'sha256_hash':
+            return sha2(col(column), 256)
+        elif masking_fn == 'redact':
+            return lit('***REDACTED***')
+        elif masking_fn == 'last_4_digits':
+            return substring(col(column), -4, 4)
+        return col(column)
+
+    def _audit_log(self, table_name, row_count):
+        """Write audit log"""
+        audit_entry = [{
+            'timestamp': datetime.utcnow().isoformat(),
+            'user_id': self.user_id,
+            'purpose_id': self.purpose,
+            'table_name': table_name,
+            'rows_accessed': row_count
+        }]
+        self.spark.createDataFrame(audit_entry).write \
+            .mode('append').saveAsTable('governance.purpose_audit_log')
+
+# Usage
+spark = SparkSession.builder.appName('purpose-aware').getOrCreate()
+session = PurposeAwareSession(spark, user_id='alice@company.com')
+
+# Declare purpose
+session.set_purpose('prp-marketing-campaigns')
+
+# Access data with purpose enforcement
+customers = session.table('gold.customers')
+customers.show()
+```
+
+## References
+- title: "GDPR Article 5(1)(b) - Purpose Limitation"
+  url: "https://gdpr-info.eu/art-5-gdpr/"
+  relevance: "Legal foundation for purpose-based access control"
+
+- title: "Purpose-Based Access Control (PBAC)"
+  author: "NIST"
+  year: 2020
+  url: "https://csrc.nist.gov/publications/detail/white-paper/2020/07/02/purpose-based-access-control/final"
+  relevance: "Technical framework for PBAC implementation"

@@ -1,0 +1,263 @@
+---
+uid: pat-debug-sampling
+name: Debug Sampling
+category: transformation
+maturity: intermediate
+status: stable
+version: 1.0.0
+---
+
+intent: |
+  Sample a small, representative subset of production data for testing, debugging, performance
+  analysis, or development without processing full datasets, enabling safe experimentation
+  and faster iteration cycles.
+
+context: |
+  Debugging production issues or developing new transformations on full production datasets
+  is slow, expensive, and risky. Engineers need a representative sample to reproduce issues,
+  test changes, or profile performance without impacting production systems.
+
+problem: |
+  - Full production datasets are too large for local testing (TBs of data)
+  - Processing full datasets in non-prod environments is expensive
+  - Cannot reproduce production issues without representative data
+  - Performance profiling requires real data patterns
+  - Risk of data exposure (PII) in non-production environments
+  - Slow iteration cycles (wait hours for full pipeline runs)
+
+forces:
+  - Need representative sample (not just first N rows)
+  - Must preserve data distribution and edge cases
+  - Balance sample size (smaller = faster, larger = more representative)
+  - Security concerns (sample may contain PII)
+  - Deterministic sampling (reproducible for debugging)
+  - Different sampling strategies for different use cases
+
+solution: |
+  Implement configurable sampling strategies that select subsets of production data:
+
+  1. **Random Sampling** (unbiased, statistically representative):
+     ```sql
+     SELECT * FROM events
+     WHERE RAND() < 0.01  -- 1% sample
+     ```
+
+  2. **Deterministic Sampling** (reproducible for debugging):
+     ```sql
+     SELECT * FROM events
+     WHERE MOD(HASH(event_id), 100) < 1  -- 1% deterministic sample
+     ```
+
+  3. **Stratified Sampling** (preserve distribution of key dimensions):
+     ```sql
+     SELECT * FROM (
+       SELECT *, ROW_NUMBER() OVER (PARTITION BY region ORDER BY RAND()) AS rn
+       FROM events
+     ) WHERE rn <= 100  -- 100 events per region
+     ```
+
+  4. **Targeted Sampling** (specific criteria for debugging):
+     ```sql
+     SELECT * FROM events
+     WHERE user_id IN ('test-user-1', 'test-user-2')  -- Specific test users
+        OR error_code IS NOT NULL  -- All errors
+        OR RAND() < 0.001  -- Plus 0.1% random sample
+     ```
+
+  5. **Time-Window Sampling** (recent data for performance profiling):
+     ```sql
+     SELECT * FROM events
+     WHERE event_date >= CURRENT_DATE - INTERVAL 7 DAYS
+       AND RAND() < 0.1  -- 10% of last 7 days
+     ```
+
+  6. **Volume-Controlled Sampling** (fixed output size):
+     ```sql
+     SELECT * FROM events
+     ORDER BY RAND()
+     LIMIT 10000  -- Exactly 10K events
+     ```
+
+structure:
+  components:
+    sampler:
+      - sampling_strategy (random, deterministic, stratified, targeted)
+      - sampling_rate (0.01 = 1%)
+      - sampling_seed (for reproducibility)
+      - stratification_columns (for stratified sampling)
+      - target_filters (for targeted sampling)
+
+    sample_router:
+      - route_to_separate_pipeline (debug pipeline, not production)
+      - apply_pii_masking (redact sensitive fields)
+      - tag_as_sample (metadata flag)
+
+    sample_storage:
+      - small_dataset (sample output)
+      - sample_manifest (metadata about sampling)
+
+  data_flow: |
+    Production Data → Sampler (apply strategy) → Sample Dataset →
+    Debug/Test/Dev Environment
+
+consequences:
+  benefits:
+    - Fast iteration: Process 1% sample in minutes vs. hours for full dataset
+    - Cost savings: 99% reduction in compute costs for testing
+    - Safe experimentation: Test changes on small dataset before production
+    - Reproducible debugging: Deterministic sampling creates identical samples
+    - Faster development: Local testing on laptop-sized datasets
+    - Preserve patterns: Stratified sampling retains distribution
+
+  drawbacks:
+    - May miss rare edge cases (sampling = lossy)
+    - Sample may not reveal performance issues at scale
+    - Additional complexity (sampling logic, configuration)
+    - Risk of sampling bias (non-random sampling)
+    - PII concerns (sample may contain sensitive data)
+    - Coordination needed (which sample to use for debugging)
+
+applicability:
+  when_to_use:
+    - Debugging production issues (reproduce on sample)
+    - Developing new transformations (faster iteration)
+    - Performance profiling (identify bottlenecks)
+    - Load testing (generate realistic test data)
+    - Local development (work on laptop-sized datasets)
+    - Training ML models on representative subset
+
+  when_not_to_use:
+    - Full dataset is small (<1 GB)
+    - Need to process every record (compliance, auditing)
+    - Rare edge cases are critical (sampling may miss)
+    - Real-time production pipeline (sampling not appropriate)
+    - Statistical analysis requiring exact counts
+
+tradeoffs:
+  - **Speed vs. Coverage**: Fast processing with risk of missing edge cases
+  - **Sample Size vs. Cost**: Larger sample = more representative but more expensive
+  - **Random vs. Deterministic**: Random = unbiased, deterministic = reproducible
+  - **Simplicity vs. Representativeness**: Simple random vs. complex stratified
+
+related_patterns:
+  - pat-debug-logging (complementary for debugging)
+  - pat-data-quality-profiling (use samples for profiling)
+  - pat-synthetic-data-generation (alternative to sampling)
+
+required_traits:
+  - tagged (mark samples as non-production)
+  - reproducible (deterministic sampling for debugging)
+
+must_have_checks:
+  - sample_size_validation (ensure sample meets minimum size)
+  - distribution_comparison (validate sample vs. population)
+  - pii_redaction_verification (ensure sensitive data masked)
+
+metrics_to_watch:
+  - sample_size_rows (actual number of sampled records)
+  - sample_rate_percent (actual vs. target sampling rate)
+  - sampling_duration_seconds (time to create sample)
+  - sample_storage_size_mb (disk usage)
+
+known_uses:
+  - Spark: sample() method for DataFrame sampling
+  - SQL analytics: WHERE RAND() < 0.01 for quick samples
+  - ML training: Sample large datasets for faster model training
+  - ETL testing: Sample production data for integration tests
+  - Performance profiling: 10% sample to identify bottlenecks
+
+implementation_notes:
+  sql_examples:
+    random_sampling: |
+      SELECT * FROM events
+      WHERE RAND() < 0.01  -- 1% random sample
+
+    deterministic_sampling: |
+      SELECT * FROM events
+      WHERE MOD(HASH(event_id), 100) < 1  -- 1% deterministic
+
+    stratified_sampling: |
+      SELECT * FROM (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY region ORDER BY RAND()) AS rn
+        FROM events
+      ) WHERE rn <= 1000  -- 1000 per region
+
+    targeted_sampling: |
+      SELECT * FROM events
+      WHERE user_id LIKE 'test-%'  -- Test users
+         OR error_code IS NOT NULL  -- Errors
+         OR (event_type = 'purchase' AND RAND() < 0.1)  -- 10% of purchases
+
+  spark_examples:
+    random: |
+      df.sample(fraction=0.01, seed=42)
+
+    stratified: |
+      df.sampleBy("region", fractions={"US": 0.01, "EU": 0.01, "APAC": 0.01}, seed=42)
+
+  pandas_example: |
+    df.sample(frac=0.01, random_state=42)
+
+  configuration_patterns:
+    environment_based:
+      - "Production: No sampling (process all data)"
+      - "Staging: 10% sample for integration testing"
+      - "Development: 1% sample for fast iteration"
+      - "Local: 0.1% sample for laptop testing"
+
+    use_case_based:
+      - "Debugging: Deterministic sample with specific user_ids"
+      - "Performance profiling: 10% random sample"
+      - "Schema validation: 1% random sample"
+      - "ML training: Stratified sample to preserve class distribution"
+
+example_configuration:
+  yaml: |
+    pipeline:
+      id: pip-orders-processing-debug
+      environment: development
+
+      sampling:
+        enabled: true
+        strategy: stratified
+        sample_rate: 0.01  # 1%
+        seed: 42  # For reproducibility
+        stratification_columns:
+          - region
+          - customer_tier
+        target_count_per_stratum: 1000
+
+        pii_redaction:
+          enabled: true
+          fields_to_mask:
+            - email
+            - phone
+            - credit_card
+
+        output:
+          dataset: ds-orders-sample-dev
+          format: parquet
+          location: s3://dev-bucket/samples/orders/
+
+        metadata:
+          sample_id: "sample-20250108-001"
+          source_dataset: ds-orders-silver
+          sample_date: "2025-01-08"
+          source_record_count: 10000000
+          sample_record_count: 100000
+
+tags:
+  - transformation
+  - sampling
+  - debugging
+  - testing
+  - development
+  - performance-profiling
+
+references:
+  - title: "Spark DataFrame Sampling"
+    url: "https://spark.apache.org/docs/latest/api/python/reference/api/pyspark.sql.DataFrame.sample.html"
+  - title: "Statistical Sampling Methods"
+    url: "https://en.wikipedia.org/wiki/Sampling_(statistics)"
+  - title: "Stratified Sampling"
+    url: "https://en.wikipedia.org/wiki/Stratified_sampling"

@@ -1,0 +1,292 @@
+---
+uid: pat-temporal-joins
+name: Temporal Joins
+category: transformation
+maturity: advanced
+status: stable
+version: 1.0.0
+---
+
+intent: |
+  Join datasets based on overlapping time ranges or effective dates to enrich events with
+  slowly changing dimension attributes as they existed at the event's timestamp, ensuring
+  historically accurate point-in-time representations.
+
+context: |
+  Business events (orders, transactions, clicks) need to be enriched with dimensional
+  attributes (customer tier, product price, exchange rates) that change over time. A standard
+  join would use the current values, not the values that were valid when the event occurred,
+  leading to historically inaccurate analytics.
+
+problem: |
+  Standard joins on dimension tables produce incorrect results:
+  - Order placed on Jan 1 with customer in "Gold" tier
+  - Customer downgraded to "Silver" on Feb 1
+  - Report run on Mar 1 shows order with "Silver" tier (wrong!)
+  - Cannot reconstruct historical state for audits or compliance
+  - Time-travel queries on lakehouse formats don't solve cross-table joins
+  - Late-arriving events may have stale dimension values
+
+forces:
+  - Dimensional attributes change over time (SCD Type 2)
+  - Need point-in-time accuracy for compliance, auditing, analytics
+  - Events may arrive out of order or late
+  - Dimension history can be large (years of changes)
+  - Performance impact of time-range joins
+  - Need to handle events with timestamps outside dimension validity ranges
+
+solution: |
+  Implement temporal join logic that matches event timestamps with dimension validity periods:
+
+  1. Dimension Preparation (SCD Type 2):
+     ```sql
+     customers:
+       customer_id | effective_from    | effective_to      | customer_tier
+       101         | 2023-01-01        | 2024-02-01        | Gold
+       101         | 2024-02-01        | 9999-12-31        | Silver
+     ```
+
+  2. Temporal Join:
+     ```sql
+     SELECT
+       o.order_id,
+       o.order_date,
+       o.customer_id,
+       c.customer_tier,  -- Tier valid at order_date
+       c.effective_from,
+       c.effective_to
+     FROM orders o
+     JOIN customers c
+       ON o.customer_id = c.customer_id
+       AND o.order_date >= c.effective_from
+       AND o.order_date < c.effective_to
+     ```
+
+  3. Handling Edge Cases:
+     - **Events before first dimension record**: Left join, fill with default or NULL
+     - **Events after last dimension record**: Use most recent dimension value
+     - **Late-arriving events**: Re-process with correct historical dimension
+     - **Missing dimension records**: Dead-letter queue or default values
+
+  4. Optimization Techniques:
+     - **Partition dimensions by date range** (year, month) for pruning
+     - **Broadcast small dimensions** (< 100 MB) in Spark for efficiency
+     - **Pre-compute intervals** (store as structs for faster comparison)
+     - **Z-order dimension table** on (id, effective_from) for query performance
+
+  5. Implementation Variants:
+     - **Batch**: Standard SQL temporal join at processing time
+     - **Streaming**: Join with versioned dimension cache or state store
+     - **Lookup**: Dimension service with point-in-time API
+
+structure:
+  components:
+    dimension_scd2:
+      - dimension_table (customer, product, etc.)
+      - effective_from_timestamp
+      - effective_to_timestamp (or is_current flag)
+      - business_key (customer_id, product_id)
+
+    event_stream:
+      - event_timestamp (event time, not processing time)
+      - business_key_reference (customer_id, product_id)
+      - event_payload
+
+    temporal_join_logic:
+      - time_range_predicate (event_ts >= eff_from AND event_ts < eff_to)
+      - late_arrival_handler
+      - missing_dimension_handler
+
+  data_flow: |
+    Events (with timestamps) + SCD2 Dimensions (with validity ranges) →
+    Temporal Join (match on time overlap) → Enriched Events (point-in-time accurate)
+
+consequences:
+  benefits:
+    - Historically accurate analytics (events show dimension state at event time)
+    - Compliance and audit trail (reconstruct past state)
+    - Correct aggregations (revenue by tier at time of purchase, not current tier)
+    - Enables time-travel analytics across multiple tables
+    - Handles slowly changing dimensions properly
+
+  drawbacks:
+    - Performance overhead (time-range predicates slower than equality joins)
+    - Complexity in handling edge cases (missing, late-arriving data)
+    - Larger dimension tables (store full history, not just current)
+    - Requires SCD Type 2 implementation for dimensions
+    - Debugging complexity (understand why specific version was joined)
+
+applicability:
+  when_to_use:
+    - Business events need enrichment with time-varying attributes
+    - Historical accuracy required for compliance, auditing, or analytics
+    - Dimensions change frequently (prices, customer tiers, exchange rates)
+    - Late-arriving events are common
+    - Need to support time-travel queries across multiple tables
+
+  when_not_to_use:
+    - Dimensions never change (SCD Type 0)
+    - Only current state matters (no historical analysis)
+    - Performance critical and dimensions change rarely
+    - Acceptable to use latest dimension values for all events
+    - Dimensions are so large that storing history is impractical
+
+tradeoffs:
+  - **Accuracy vs. Performance**: Accept slower joins for historical accuracy
+  - **Storage vs. Historical Depth**: Store full dimension history vs. limited retention
+  - **Complexity vs. Correctness**: Implement SCD2 + temporal joins vs. simple joins
+  - **Real-time vs. Batch**: Batch for simplicity, streaming for low latency (more complex)
+
+related_patterns:
+  - pat-scd-type2 (dimension versioning strategy)
+  - pat-merge-upsert (maintaining SCD2 dimensions)
+  - pat-late-arrival-handling (handle events with old timestamps)
+  - pat-time-travel (lakehouse time-travel for single table, temporal joins for cross-table)
+
+required_traits:
+  - timestamped (events and dimensions must have time markers)
+  - versioned (dimensions track validity periods)
+
+must_have_checks:
+  - dimension_coverage (check for gaps in dimension validity ranges)
+  - unmatched_event_rate (monitor events without dimension match)
+  - temporal_join_latency (ensure performance acceptable)
+
+metrics_to_watch:
+  - temporal_join_duration_seconds (query performance)
+  - unmatched_events_percent (events outside dimension validity)
+  - dimension_history_size_gb (storage cost of SCD2 tables)
+  - late_arrival_rejoin_rate (frequency of reprocessing)
+
+known_uses:
+  - E-commerce: Enrich orders with product price at time of purchase
+  - Finance: Currency conversions using exchange rates valid at transaction time
+  - CRM: Customer tier at time of interaction (not current tier)
+  - Pricing: Promotional pricing valid during specific date ranges
+  - Employee analytics: Department and role at time of project assignment
+
+implementation_notes:
+  sql_examples:
+    basic_temporal_join: |
+      -- Enrich orders with customer tier at order time
+      SELECT
+        o.order_id,
+        o.order_date,
+        c.customer_tier  -- Tier valid at order_date
+      FROM orders o
+      JOIN customers_scd2 c
+        ON o.customer_id = c.customer_id
+        AND o.order_date >= c.effective_from
+        AND o.order_date < c.effective_to
+
+    handle_missing_dimension: |
+      -- Left join with default for missing dimensions
+      SELECT
+        o.order_id,
+        COALESCE(c.customer_tier, 'Unknown') AS customer_tier
+      FROM orders o
+      LEFT JOIN customers_scd2 c
+        ON o.customer_id = c.customer_id
+        AND o.order_date >= c.effective_from
+        AND o.order_date < c.effective_to
+
+    optimize_with_zorder: |
+      -- Delta Lake optimization for temporal joins
+      OPTIMIZE customers_scd2
+      ZORDER BY (customer_id, effective_from)
+
+  streaming_example:
+    flink: |
+      // Flink temporal table join
+      SELECT
+        o.order_id,
+        c.customer_tier
+      FROM orders o
+      LEFT JOIN customers_versioned FOR SYSTEM_TIME AS OF o.order_date AS c
+        ON o.customer_id = c.customer_id
+
+    spark_structured_streaming: |
+      # Spark streaming with broadcast dimension
+      dimension_df = spark.read.format("delta").load("/dimensions/customers_scd2")
+
+      enriched_df = stream_df.join(
+          broadcast(dimension_df),
+          (stream_df.customer_id == dimension_df.customer_id) &
+          (stream_df.event_time >= dimension_df.effective_from) &
+          (stream_df.event_time < dimension_df.effective_to)
+      )
+
+  optimization_strategies:
+    partitioning:
+      - "Partition dimension by year or month of effective_from"
+      - "Prune partitions based on event timestamp range"
+
+    caching:
+      - "Cache small dimensions (<100 MB) in memory for repeated joins"
+      - "Use broadcast join for dimensions that fit in driver memory"
+
+    indexing:
+      - "Create composite index on (business_key, effective_from, effective_to)"
+      - "Z-order clustering on (business_key, effective_from)"
+
+example_configuration:
+  yaml: |
+    pipeline:
+      id: pip-enrich-orders
+      stages:
+        - id: stg-temporal-join-customers
+          type: transformation
+          description: "Enrich orders with customer tier at time of order"
+
+          inputs:
+            - ds-orders-raw
+            - ds-customers-scd2
+
+          outputs:
+            - ds-orders-enriched
+
+          transform:
+            type: temporal_join
+            join_type: left  # Left join to handle missing dimensions
+
+            left_table: orders
+            right_table: customers_scd2
+
+            join_conditions:
+              - "orders.customer_id = customers_scd2.customer_id"
+              - "orders.order_date >= customers_scd2.effective_from"
+              - "orders.order_date < customers_scd2.effective_to"
+
+            select_columns:
+              - orders.*
+              - customers_scd2.customer_tier
+              - customers_scd2.customer_segment
+              - customers_scd2.effective_from AS dim_effective_from
+
+            default_values:
+              customer_tier: "Unknown"
+              customer_segment: "Unassigned"
+
+          optimization:
+            broadcast_right: true  # Broadcast small dimension table
+            partition_pruning: true
+            z_order_columns:
+              - customer_id
+              - effective_from
+
+tags:
+  - transformation
+  - temporal
+  - scd-type2
+  - join
+  - time-travel
+  - point-in-time
+  - slowly-changing-dimensions
+
+references:
+  - title: "Temporal Tables in SQL:2011"
+    url: "https://en.wikipedia.org/wiki/Temporal_database"
+  - title: "Flink Temporal Table Joins"
+    url: "https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/table/sql/queries/joins/#temporal-joins"
+  - title: "Databricks Delta Lake Time Travel"
+    url: "https://docs.databricks.com/delta/history.html"

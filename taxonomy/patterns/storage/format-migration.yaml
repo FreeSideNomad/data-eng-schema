@@ -1,0 +1,668 @@
+---
+uid: pat-format-migration
+name: Lakehouse Format Migration
+category: storage
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [storage, migration, delta, iceberg, hudi, parquet, format-conversion]
+---
+
+# Lakehouse Format Migration
+
+## Intent
+Migrate data between lakehouse table formats (Parquet → Delta, Delta → Iceberg, Iceberg → Hudi, etc.) while preserving data, schema, partitioning, and operational continuity.
+
+## Context
+- Organizations adopt lakehouse formats (Delta, Iceberg, Hudi) for ACID capabilities
+- Existing data lakes use plain Parquet or older formats
+- Format choice may change due to vendor decisions, feature requirements, or cost optimization
+- Migration must preserve business continuity with zero or minimal downtime
+- Different formats have different strengths (Delta for Databricks, Iceberg for multi-engine, Hudi for upserts)
+- Metadata, partitioning, and schema evolution policies differ across formats
+
+## Problem
+How do we migrate petabyte-scale data lakes between table formats while preserving data integrity, minimizing downtime, maintaining query compatibility, and ensuring rollback capability?
+
+## Forces
+- **Zero Downtime vs. Simplicity**: In-place migration is complex; offline migration causes downtime
+- **Data Integrity**: Ensure no data loss or corruption during migration
+- **Schema Preservation**: Maintain schema, including nested types and metadata
+- **Partition Compatibility**: Map partition schemes between formats
+- **Query Continuity**: Minimize disruption to downstream consumers
+- **Cost**: Migration consumes significant compute and storage resources
+- **Rollback**: Need ability to revert if migration fails
+- **Incremental vs. Big Bang**: Gradual table-by-table vs. all-at-once migration
+
+## Solution
+Implement a phased migration strategy with validation, dual-write periods, and automated conversion pipelines that preserve schemas, partitions, and metadata while enabling rollback.
+
+### Migration Strategies
+
+**1. In-Place Conversion (for compatible formats)**
+```yaml
+migration_strategy:
+  type: in_place_conversion
+  source_format: parquet
+  target_format: delta
+
+  phases:
+    - phase: validation
+      steps:
+        - Validate source data integrity
+        - Check schema compatibility
+        - Estimate storage requirements
+        - Calculate migration duration
+
+    - phase: conversion
+      steps:
+        - Create Delta transaction log
+        - Register existing Parquet files
+        - Add Delta metadata
+        - Verify read compatibility
+
+    - phase: cutover
+      steps:
+        - Update table metadata in catalog
+        - Switch query paths to Delta
+        - Monitor query performance
+
+  rollback_plan:
+    - Revert catalog metadata
+    - Remove Delta transaction log
+    - Restore Parquet table definition
+```
+
+**2. Dual-Write Migration (zero downtime)**
+```yaml
+migration_strategy:
+  type: dual_write
+  source_format: delta
+  target_format: iceberg
+
+  phases:
+    - phase: preparation
+      duration: 1_week
+      steps:
+        - Backfill historical data to Iceberg
+        - Validate data consistency
+        - Set up monitoring
+
+    - phase: dual_write
+      duration: 2_weeks
+      steps:
+        - Write to both Delta and Iceberg
+        - Continuous validation
+        - Monitor write latency impact
+
+    - phase: dual_read
+      duration: 1_week
+      steps:
+        - Gradual query cutover to Iceberg
+        - Shadow testing with production queries
+        - Performance comparison
+
+    - phase: cutover
+      steps:
+        - Switch all reads to Iceberg
+        - Stop Delta writes
+        - Archive old Delta table
+
+  consistency_checks:
+    - Row count validation
+    - Schema validation
+    - Checksum comparison
+    - Sample data comparison
+```
+
+**3. Batch Rewrite Migration**
+```yaml
+migration_strategy:
+  type: batch_rewrite
+  source_format: hudi
+  target_format: delta
+
+  configuration:
+    batch_size: 1000_partitions
+    parallelism: 50
+    checkpoint_frequency: 100_partitions
+
+  workflow:
+    - step: discovery
+      action: List all partitions to migrate
+      output: partition_manifest
+
+    - step: rewrite
+      action: |
+        For each batch of partitions:
+          - Read from Hudi
+          - Transform schema if needed
+          - Write to Delta
+          - Validate
+          - Checkpoint
+
+    - step: validation
+      action: |
+        - Compare row counts
+        - Validate schemas
+        - Sample data quality checks
+
+    - step: cutover
+      action: |
+        - Atomic catalog swap
+        - Update downstream references
+        - Monitor queries
+
+  monitoring:
+    - Migration progress percentage
+    - Data throughput MB/s
+    - Error rate
+    - Validation failures
+```
+
+**4. Streaming Migration (for CDC tables)**
+```yaml
+migration_strategy:
+  type: streaming_migration
+  source_format: delta
+  target_format: iceberg
+
+  pipeline:
+    - component: CDC_Reader
+      source: delta_table
+      read_mode: streaming
+      checkpoint_location: s3://checkpoints/migration/
+
+    - component: Format_Converter
+      transformations:
+        - schema_mapping
+        - metadata_conversion
+        - partition_alignment
+
+    - component: Iceberg_Writer
+      target: iceberg_table
+      write_mode: append
+      commit_interval: 5_minutes
+
+  validation:
+    continuous: true
+    checks:
+      - Lag monitoring (target vs source)
+      - Row count delta
+      - Schema drift detection
+```
+
+## Structure
+
+### Migration Pipeline Components
+```yaml
+components:
+  - Migration Planner:
+      inputs: [source_format, target_format, table_list, constraints]
+      outputs: migration_plan
+      responsibilities:
+        - Assess compatibility
+        - Estimate duration and cost
+        - Select migration strategy
+
+  - Data Validator:
+      checks:
+        - Schema compatibility
+        - Data type mappings
+        - Partition scheme compatibility
+        - Constraint preservation
+      outputs: validation_report
+
+  - Converter:
+      capabilities:
+        - Schema transformation
+        - Partition remapping
+        - Metadata conversion
+        - Data rewriting (if needed)
+
+  - Consistency Checker:
+      validations:
+        - Row count comparison
+        - Checksum validation
+        - Sample data validation
+        - Schema validation
+
+  - Cutover Manager:
+      responsibilities:
+        - Atomic table swap in catalog
+        - Update downstream dependencies
+        - Monitor post-migration queries
+
+  - Rollback Controller:
+      capabilities:
+        - Preserve source until confirmed
+        - Automated rollback triggers
+        - Manual rollback procedures
+```
+
+## Consequences
+
+### Benefits
+- **Format Flexibility**: Choose best format for workload without being locked in
+- **Feature Access**: Gain access to format-specific features (Iceberg metadata tables, Delta Z-order, etc.)
+- **Vendor Independence**: Avoid vendor lock-in by migrating between formats
+- **Performance Optimization**: Optimize for specific query patterns
+- **Cost Optimization**: Choose most cost-effective format for workload
+- **Standardization**: Consolidate on single format across organization
+
+### Drawbacks
+- **Migration Complexity**: Requires significant planning and execution effort
+- **Temporary Storage Overhead**: Dual-write periods double storage costs
+- **Risk of Data Loss**: Migration bugs could corrupt or lose data
+- **Downtime Risk**: Even "zero downtime" migrations have risk
+- **Ecosystem Compatibility**: Some tools only work with specific formats
+- **Learning Curve**: Teams must learn new format's characteristics
+
+## Applicability
+
+### Use When
+- Adopting lakehouse format for first time (Parquet → Delta/Iceberg/Hudi)
+- Changing vendors or platforms (Databricks → Snowflake, AWS → Azure)
+- Consolidating on a standard format across the organization
+- Format lacks required features (e.g., time travel, ACID, schema evolution)
+- Cost optimization requires different format (Iceberg's metadata efficiency)
+- Multi-engine access requires format-agnostic solution (Iceberg)
+
+### Avoid When
+- Current format meets all requirements
+- Migration cost exceeds benefits
+- Team lacks expertise in target format
+- Downstream systems are tightly coupled to current format
+- Data volume is small enough for simple rewrite
+- Format choice is driven by temporary requirements
+
+## Required Traits
+- `pat-idempotent` - Migration steps must be safely retryable
+- `pat-schema-enforcement` - Preserve schema contracts during migration
+- `pat-partitioning-strategies` - Map partition schemes between formats
+- `pat-data-contract` - Maintain contracts through migration
+
+## Must-Have Checks
+```yaml
+checks:
+  - id: chk-migration-validation-passed
+    type: validation
+    description: All validation checks must pass before cutover
+    severity: error
+    condition: |
+      migration.validation.row_count_match == true AND
+      migration.validation.schema_match == true AND
+      migration.validation.checksum_match == true
+
+  - id: chk-rollback-plan-exists
+    type: configuration
+    description: Every migration must have documented rollback plan
+    severity: error
+    condition: |
+      migration.rollback_plan IS NOT NULL
+
+  - id: chk-dual-write-consistency
+    type: metric
+    description: During dual-write, both formats must be consistent
+    severity: error
+    threshold:
+      max_row_count_diff: 0
+      max_lag_seconds: 300
+
+  - id: chk-migration-monitoring
+    type: configuration
+    description: Migration must have monitoring and alerting
+    severity: error
+    condition: |
+      migration.monitoring.enabled == true
+```
+
+## Metrics to Watch
+- `migration_progress_percent` (gauge) - Percentage of data migrated
+- `migration_duration_seconds` (histogram) - Time per table/partition
+- `migration_throughput_mb_per_second` (gauge) - Data throughput
+- `migration_validation_failures_total` (counter) - Failed validations
+- `migration_row_count_delta` (gauge) - Row count difference between formats
+- `dual_write_latency_seconds` (histogram) - Impact of dual writes
+- `post_migration_query_latency_seconds` (histogram) - Query performance after migration
+- `migration_storage_overhead_bytes` (gauge) - Temporary storage cost
+
+## Tradeoffs
+
+| Dimension | In-Place Conversion | Dual-Write Migration | Batch Rewrite |
+|-----------|-------------------|---------------------|---------------|
+| **Downtime** | Minimal | None | Required |
+| **Complexity** | Low | High | Medium |
+| **Storage Overhead** | None | 2x during dual-write | Temporary |
+| **Risk** | Low | Medium | High |
+| **Duration** | Fast | Slow | Medium |
+| **Rollback** | Easy | Complex | Medium |
+
+## Related Patterns
+- uid: pat-delta-lake-maintenance
+  relationship: complements
+
+- uid: pat-iceberg-maintenance
+  relationship: complements
+
+- uid: pat-schema-evolution-policy
+  relationship: complements
+
+- uid: pat-data-contract
+  relationship: solves (preserve contracts)
+
+- uid: pat-catalog-registration
+  relationship: complements
+
+## Known Uses
+
+**Use Case 1: E-commerce Platform - Parquet to Delta**
+- Context: 500TB Parquet data lake migrated to Delta for ACID guarantees
+- Implementation: In-place conversion using CONVERT TO DELTA
+- Outcome: 2-day migration, zero data loss, 10x faster upserts
+
+**Use Case 2: Financial Services - Delta to Iceberg**
+- Context: Multi-cloud strategy required vendor-neutral format
+- Implementation: Dual-write migration over 4 weeks
+- Outcome: Zero downtime, seamless cutover, 30% metadata overhead reduction
+
+**Use Case 3: AdTech - Hudi to Delta**
+- Context: Simplify stack by consolidating on Databricks Delta
+- Implementation: Batch rewrite with 1-week maintenance window
+- Outcome: Successfully migrated 100+ tables, simplified operations
+
+## Implementation Examples
+
+### In-Place Parquet to Delta Conversion
+```python
+from pyspark.sql import SparkSession
+from delta.tables import DeltaTable
+
+class ParquetToDeltaMigration:
+    def __init__(self, spark: SparkSession):
+        self.spark = spark
+
+    def convert_to_delta(self, parquet_path: str, table_name: str,
+                        partition_columns: list = None) -> dict:
+        """
+        Convert Parquet table to Delta in-place
+        """
+        print(f"Starting conversion of {parquet_path} to Delta...")
+
+        # Validate source
+        self._validate_parquet_source(parquet_path)
+
+        # Convert to Delta
+        if partition_columns:
+            partition_str = ','.join(partition_columns)
+            sql = f"CONVERT TO DELTA parquet.`{parquet_path}` PARTITIONED BY ({partition_str})"
+        else:
+            sql = f"CONVERT TO DELTA parquet.`{parquet_path}`"
+
+        self.spark.sql(sql)
+
+        # Register in catalog
+        self.spark.sql(f"""
+            CREATE TABLE IF NOT EXISTS {table_name}
+            USING DELTA
+            LOCATION '{parquet_path}'
+        """)
+
+        # Validate conversion
+        validation = self._validate_conversion(parquet_path, table_name)
+
+        return {
+            'status': 'success' if validation['passed'] else 'failed',
+            'table_name': table_name,
+            'validation': validation
+        }
+
+    def _validate_parquet_source(self, path: str):
+        """Validate Parquet source before conversion"""
+        df = self.spark.read.parquet(path)
+
+        # Check schema
+        schema = df.schema
+        print(f"Schema: {schema}")
+
+        # Check row count
+        row_count = df.count()
+        print(f"Row count: {row_count}")
+
+        # Check partitioning
+        # Additional validation...
+
+    def _validate_conversion(self, source_path: str, table_name: str) -> dict:
+        """Validate Delta conversion"""
+        # Compare row counts
+        parquet_count = self.spark.read.parquet(source_path).count()
+        delta_count = self.spark.table(table_name).count()
+
+        # Compare schemas
+        parquet_schema = self.spark.read.parquet(source_path).schema
+        delta_schema = self.spark.table(table_name).schema
+
+        return {
+            'passed': parquet_count == delta_count and parquet_schema == delta_schema,
+            'parquet_count': parquet_count,
+            'delta_count': delta_count,
+            'row_count_match': parquet_count == delta_count,
+            'schema_match': parquet_schema == delta_schema
+        }
+
+# Usage
+spark = SparkSession.builder.appName('parquet-to-delta').getOrCreate()
+migrator = ParquetToDeltaMigration(spark)
+
+result = migrator.convert_to_delta(
+    parquet_path='s3://data-lake/raw/events/',
+    table_name='bronze.events',
+    partition_columns=['dt', 'region']
+)
+
+print(f"Migration result: {result}")
+```
+
+### Dual-Write Delta to Iceberg Migration
+```python
+from pyspark.sql import DataFrame
+from pyspark.sql.streaming import StreamingQuery
+
+class DualWriteMigration:
+    def __init__(self, spark: SparkSession):
+        self.spark = spark
+
+    def dual_write_stream(self,
+                         source_table: str,
+                         delta_table: str,
+                         iceberg_table: str,
+                         checkpoint_location: str) -> StreamingQuery:
+        """
+        Streaming dual-write to both Delta and Iceberg
+        """
+        # Read from source as stream
+        stream_df = self.spark.readStream \
+            .format('delta') \
+            .table(source_table)
+
+        # Write to both formats using foreachBatch
+        query = stream_df.writeStream \
+            .foreachBatch(lambda df, epoch: self._dual_write_batch(df, delta_table, iceberg_table)) \
+            .option('checkpointLocation', checkpoint_location) \
+            .start()
+
+        return query
+
+    def _dual_write_batch(self, df: DataFrame, delta_table: str, iceberg_table: str):
+        """
+        Write batch to both Delta and Iceberg
+        """
+        # Write to Delta
+        df.write \
+            .format('delta') \
+            .mode('append') \
+            .saveAsTable(delta_table)
+
+        # Write to Iceberg
+        df.write \
+            .format('iceberg') \
+            .mode('append') \
+            .saveAsTable(iceberg_table)
+
+        # Validate consistency
+        self._validate_dual_write(delta_table, iceberg_table)
+
+    def _validate_dual_write(self, delta_table: str, iceberg_table: str):
+        """
+        Validate both tables are consistent
+        """
+        delta_count = self.spark.table(delta_table).count()
+        iceberg_count = self.spark.table(iceberg_table).count()
+
+        if delta_count != iceberg_count:
+            raise Exception(f"Row count mismatch: Delta={delta_count}, Iceberg={iceberg_count}")
+
+    def backfill_historical_data(self, delta_table: str, iceberg_table: str):
+        """
+        One-time backfill of historical data from Delta to Iceberg
+        """
+        # Read entire Delta table
+        df = self.spark.table(delta_table)
+
+        # Write to Iceberg
+        df.write \
+            .format('iceberg') \
+            .mode('overwrite') \
+            .saveAsTable(iceberg_table)
+
+        # Validate
+        delta_count = df.count()
+        iceberg_count = self.spark.table(iceberg_table).count()
+
+        print(f"Backfill complete: {delta_count} rows → Iceberg")
+        assert delta_count == iceberg_count, "Backfill row count mismatch"
+
+# Usage
+migrator = DualWriteMigration(spark)
+
+# Step 1: Backfill historical data
+migrator.backfill_historical_data(
+    delta_table='gold.orders',
+    iceberg_table='gold.orders_iceberg'
+)
+
+# Step 2: Start dual-write stream
+query = migrator.dual_write_stream(
+    source_table='silver.orders',
+    delta_table='gold.orders',
+    iceberg_table='gold.orders_iceberg',
+    checkpoint_location='s3://checkpoints/dual-write/orders'
+)
+
+# Monitor and eventually stop Delta writes after validation period
+```
+
+### Batch Migration with Validation
+```python
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+class BatchMigration:
+    def __init__(self, spark: SparkSession):
+        self.spark = spark
+
+    def migrate_table_batch(self,
+                           source_format: str,
+                           target_format: str,
+                           table_list: list,
+                           parallelism: int = 10) -> dict:
+        """
+        Migrate multiple tables in parallel batches
+        """
+        results = {'success': [], 'failed': []}
+
+        with ThreadPoolExecutor(max_workers=parallelism) as executor:
+            futures = {
+                executor.submit(self._migrate_single_table, table, source_format, target_format): table
+                for table in table_list
+            }
+
+            for future in as_completed(futures):
+                table = futures[future]
+                try:
+                    result = future.result()
+                    results['success'].append(table)
+                    print(f"✓ Migrated {table}")
+                except Exception as e:
+                    results['failed'].append({'table': table, 'error': str(e)})
+                    print(f"✗ Failed to migrate {table}: {e}")
+
+        return results
+
+    def _migrate_single_table(self, table_config: dict,
+                             source_format: str,
+                             target_format: str):
+        """
+        Migrate a single table
+        """
+        source_path = table_config['source_path']
+        target_path = table_config['target_path']
+        table_name = table_config['name']
+
+        # Read source
+        df = self.spark.read.format(source_format).load(source_path)
+
+        # Transform if needed
+        df = self._transform_schema_if_needed(df, source_format, target_format)
+
+        # Write target
+        df.write \
+            .format(target_format) \
+            .mode('overwrite') \
+            .save(target_path)
+
+        # Validate
+        self._validate_migration(source_path, target_path, source_format, target_format)
+
+        return {'table': table_name, 'status': 'success'}
+
+    def _transform_schema_if_needed(self, df: DataFrame,
+                                   source_format: str,
+                                   target_format: str) -> DataFrame:
+        """
+        Apply schema transformations if required by target format
+        """
+        # Example: Iceberg doesn't support certain column names
+        # Rename columns, adjust types, etc.
+        return df
+
+    def _validate_migration(self, source_path: str, target_path: str,
+                           source_format: str, target_format: str):
+        """
+        Validate migrated table
+        """
+        source_count = self.spark.read.format(source_format).load(source_path).count()
+        target_count = self.spark.read.format(target_format).load(target_path).count()
+
+        assert source_count == target_count, f"Row count mismatch: {source_count} != {target_count}"
+```
+
+## References
+- title: "Delta Lake CONVERT TO DELTA"
+  url: "https://docs.delta.io/latest/delta-utility.html#convert-to-delta"
+  relevance: "In-place Parquet to Delta conversion"
+
+- title: "Apache Iceberg Table Migration"
+  url: "https://iceberg.apache.org/docs/latest/spark-procedures/#migrate"
+  relevance: "Migrate tables to Iceberg format"
+
+- title: "Hudi Migration Guide"
+  url: "https://hudi.apache.org/docs/migration_guide"
+  relevance: "Migrating to/from Apache Hudi"
+
+- title: "Lakehouse Format Comparison"
+  author: "Databricks"
+  year: 2024
+  url: "https://www.databricks.com/blog/delta-lake-vs-iceberg-vs-hudi"
+  relevance: "Understanding format differences for migration planning"

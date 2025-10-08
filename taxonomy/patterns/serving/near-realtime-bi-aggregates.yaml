@@ -1,0 +1,373 @@
+---
+uid: pat-near-realtime-bi-aggregates
+name: Near Real-Time BI Aggregates
+category: serving
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team, analytics-team]
+last_updated: 2025-10-08
+tags: [serving, bi, aggregates, real-time, materialized-views, dashboard, olap]
+---
+
+# Near Real-Time BI Aggregates
+
+## Intent
+Pre-compute and continuously update aggregate tables optimized for BI dashboards, providing sub-second query performance on near real-time data without overwhelming OLTP systems.
+
+## Context
+- Business users demand real-time dashboards with <1 second query response times
+- Raw event data is too large to query directly in BI tools (billions of rows)
+- OLTP databases cannot handle analytical query load
+- Traditional nightly batch ETL results in stale dashboards
+- BI queries repeatedly compute same aggregations (SUM, COUNT, AVG by dimensions)
+- Cloud data warehouse costs scale with query volume and scan size
+- Streaming data arrives continuously but dashboards refresh every few seconds/minutes
+
+## Problem
+How do we serve low-latency analytical queries on large datasets with near real-time freshness without expensive full scans or overwhelming source systems?
+
+## Forces
+- **Freshness vs. Query Performance**: Real-time data requires continuous updates; pre-aggregation enables fast queries
+- **Storage Cost vs. Query Cost**: Materialized aggregates add storage but reduce query costs
+- **Granularity vs. Flexibility**: More granular aggregates support more queries but cost more
+- **Update Frequency vs. Accuracy**: More frequent updates improve freshness but increase compute cost
+- **Incremental vs. Full Refresh**: Incremental updates are efficient but complex
+- **Cardinality Explosion**: High-cardinality dimensions create massive aggregate tables
+
+## Solution
+Implement streaming aggregation pipelines that continuously materialize and update aggregate tables at multiple granularities, optimized for BI query patterns and refreshed at configurable intervals.
+
+### Aggregate Patterns
+
+**1. Multi-Granularity Aggregates**
+```yaml
+aggregate_tables:
+  # Finest granularity - 1 minute
+  revenue_by_minute:
+    source: gold.transactions
+    grain: [minute, product_category, region]
+    metrics:
+      - name: revenue
+        aggregation: sum
+        column: amount
+      - name: transaction_count
+        aggregation: count
+      - name: avg_transaction_value
+        aggregation: avg
+        column: amount
+    refresh:
+      mode: streaming
+      checkpoint_interval: 30_seconds
+      watermark: 1_minute
+
+  # Medium granularity - 1 hour
+  revenue_by_hour:
+    source: revenue_by_minute  # Aggregate of aggregate
+    grain: [hour, product_category, region]
+    metrics:
+      - revenue: sum
+      - transaction_count: sum
+      - avg_transaction_value: avg
+    refresh:
+      mode: streaming
+      checkpoint_interval: 5_minutes
+
+  # Coarse granularity - 1 day
+  revenue_by_day:
+    source: revenue_by_hour
+    grain: [day, product_category, region]
+    metrics:
+      - revenue: sum
+      - transaction_count: sum
+      - avg_transaction_value: avg
+    refresh:
+      mode: batch
+      schedule: "0 1 * * *"  # Daily at 1 AM
+```
+
+**2. Incremental Update Strategy**
+```yaml
+incremental_aggregation:
+  table: user_engagement_hourly
+
+  source:
+    table: gold.events
+    watermark_column: event_timestamp
+    checkpoint_location: s3://checkpoints/engagement_hourly/
+
+  aggregation:
+    window: 1_hour
+    grouping: [hour, user_segment, event_type, country]
+    metrics:
+      - events: count(*)
+      - unique_users: count_distinct(user_id)
+      - avg_session_duration: avg(session_duration_seconds)
+
+  merge_strategy:
+    type: upsert
+    key_columns: [hour, user_segment, event_type, country]
+    update_condition: "source.events > 0"
+
+  optimization:
+    z_order: [hour, user_segment]
+    compaction: every_4_hours
+```
+
+**3. Smart Cache Layer**
+```yaml
+cache_strategy:
+  hot_aggregates:
+    tables: [revenue_by_minute, revenue_by_hour]
+    ttl: 60_seconds
+    cache_backend: redis
+
+    invalidation:
+      strategy: time_based
+      refresh_interval: 30_seconds
+
+    pre_population:
+      enabled: true
+      queries:
+        - SELECT * FROM revenue_by_hour WHERE hour >= current_hour - 24
+        - SELECT * FROM revenue_by_minute WHERE minute >= current_minute - 60
+
+  cold_aggregates:
+    tables: [revenue_by_day, revenue_by_month]
+    ttl: 1_hour
+    cache_backend: s3_select
+```
+
+## Structure
+
+### Architecture Components
+```yaml
+components:
+  - Streaming Aggregator:
+      description: Continuously compute aggregates from event stream
+      technology: Spark Structured Streaming, Flink, ksqlDB
+      outputs: materialized_aggregate_tables
+
+  - Aggregate Store:
+      description: Optimized storage for aggregate tables
+      technology: Delta Lake, Iceberg, ClickHouse, Druid
+      features: [fast_point_lookups, time_partitioning, columnar]
+
+  - Query Cache:
+      description: In-memory cache for hot aggregates
+      technology: Redis, Memcached
+      eviction: LRU + TTL
+
+  - BI Connector:
+      description: Serve aggregates to BI tools
+      technology: Tableau, Looker, PowerBI connectors
+      features: [query_pushdown, caching]
+```
+
+## Consequences
+
+### Benefits
+- **Sub-Second Queries**: Pre-computed aggregates enable <1s dashboard response times
+- **Cost Reduction**: 10-100x reduction in query costs vs. scanning raw data
+- **Near Real-Time**: Streaming updates provide freshness within seconds to minutes
+- **Scalability**: Handles billions of events without query performance degradation
+- **OLTP Protection**: Eliminates analytical load on operational databases
+- **Predictable Performance**: Query latency independent of data volume
+
+### Drawbacks
+- **Storage Overhead**: Aggregates duplicate data, increasing storage costs 2-10x
+- **Update Complexity**: Incremental updates require change data capture and upserts
+- **Cardinality Explosion**: High-cardinality dimensions create massive tables
+- **Staleness**: Aggregates lag real-time data by update interval
+- **Maintenance**: Additional tables to monitor, optimize, and troubleshoot
+- **Flexibility Loss**: Ad-hoc queries on new dimensions not supported
+
+## Applicability
+
+### Use When
+- BI dashboards have strict latency requirements (<5 seconds)
+- Same aggregations queried repeatedly (SUM, COUNT, AVG)
+- Raw data volume prohibits real-time scans (billions of rows)
+- Data warehouse query costs are significant
+- Users demand near real-time freshness (not day-old data)
+- Query patterns are well-defined and stable
+
+### Avoid When
+- Ad-hoc exploratory analytics with unpredictable query patterns
+- Data volume is small enough for real-time aggregation (<10M rows)
+- Freshness requirements are relaxed (daily updates sufficient)
+- Storage costs outweigh query cost savings
+- Dimensions change frequently, invalidating aggregates
+
+## Required Traits
+- `pat-idempotent` - Aggregate updates must be safely retryable
+- `pat-watermarking` - Handle late-arriving events correctly
+- `pat-merge-upsert` - Incremental aggregate updates
+- `pat-partitioning-strategies` - Time-based partitioning for efficient updates
+
+## Must-Have Checks
+```yaml
+checks:
+  - id: chk-aggregate-freshness
+    type: metric
+    description: Aggregates must be updated within SLA
+    severity: error
+    threshold:
+      max_lag_seconds: 300  # 5 minutes
+
+  - id: chk-aggregate-accuracy
+    type: validation
+    description: Aggregates must match source data
+    severity: error
+    sampling: daily
+    condition: |
+      abs(aggregate.total - source_query.total) / source_query.total < 0.01  # <1% error
+
+  - id: chk-cardinality-explosion
+    type: metric
+    description: Alert on excessive cardinality
+    severity: warning
+    threshold:
+      max_rows_per_partition: 10_000_000
+```
+
+## Metrics to Watch
+- `aggregate_update_lag_seconds` (gauge) - Time since last update
+- `aggregate_refresh_duration_seconds` (histogram) - Update duration
+- `aggregate_row_count` (gauge) - Rows per aggregate table
+- `aggregate_query_latency_p95` (gauge) - Query performance
+- `aggregate_storage_bytes` (gauge) - Storage cost
+- `aggregate_accuracy_percent` (gauge) - Accuracy vs. source
+
+## Tradeoffs
+
+| Dimension | Real-Time Aggregates | Batch Aggregates | No Aggregates |
+|-----------|---------------------|------------------|---------------|
+| **Query Latency** | <1s | <1s | 10s-60s |
+| **Freshness** | Seconds | Hours/Days | Real-time |
+| **Storage Cost** | High | Medium | Low |
+| **Compute Cost** | High | Low | Variable |
+| **Flexibility** | Low | Low | High |
+
+## Related Patterns
+- uid: pat-dimensional-mart
+  relationship: complements
+
+- uid: pat-windowed-aggregation
+  relationship: solves
+
+- uid: pat-merge-upsert
+  relationship: complements
+
+- uid: pat-cqrs-read-model
+  relationship: alternative
+
+## Known Uses
+
+**Use Case 1: E-commerce Real-Time Revenue Dashboard**
+- Context: CEO dashboard showing revenue by product/region updated every 30 seconds
+- Implementation: 3-tier aggregates (minute/hour/day) with streaming updates
+- Outcome: <500ms query latency, 95% cost reduction vs. scanning raw transactions
+
+**Use Case 2: SaaS Product Analytics**
+- Context: Customer-facing analytics dashboard with millions of events per day
+- Implementation: Hourly user engagement aggregates with 5-minute refresh
+- Outcome: Support 10,000+ customers with single aggregate pipeline
+
+## Implementation Examples
+
+### Streaming Aggregate Pipeline (Spark)
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import window, col, sum, count, avg
+
+spark = SparkSession.builder.appName('streaming-aggregates').getOrCreate()
+
+# Read streaming events
+events = spark.readStream \
+    .format('delta') \
+    .table('gold.transactions') \
+    .withWatermark('event_timestamp', '1 minute')
+
+# Compute 1-minute aggregates
+revenue_by_minute = events \
+    .groupBy(
+        window(col('event_timestamp'), '1 minute'),
+        'product_category',
+        'region'
+    ) \
+    .agg(
+        sum('amount').alias('revenue'),
+        count('*').alias('transaction_count'),
+        avg('amount').alias('avg_transaction_value')
+    ) \
+    .select(
+        col('window.start').alias('minute'),
+        'product_category',
+        'region',
+        'revenue',
+        'transaction_count',
+        'avg_transaction_value'
+    )
+
+# Write to Delta table with merge
+revenue_by_minute.writeStream \
+    .format('delta') \
+    .outputMode('update') \
+    .option('checkpointLocation', 's3://checkpoints/revenue_minute/') \
+    .option('mergeSchema', 'true') \
+    .toTable('serving.revenue_by_minute')
+```
+
+### Incremental Aggregate Refresh
+```python
+from delta.tables import DeltaTable
+
+def refresh_hourly_aggregates():
+    """Incrementally refresh hourly aggregates"""
+
+    # Read new minute-level aggregates since last refresh
+    watermark = get_last_watermark('serving.revenue_by_hour')
+
+    new_data = spark.read.table('serving.revenue_by_minute') \
+        .filter(f"minute > '{watermark}'") \
+        .groupBy(
+            date_trunc('hour', 'minute').alias('hour'),
+            'product_category',
+            'region'
+        ) \
+        .agg(
+            sum('revenue').alias('revenue'),
+            sum('transaction_count').alias('transaction_count'),
+            avg('avg_transaction_value').alias('avg_transaction_value')
+        )
+
+    # Merge into hourly table
+    target = DeltaTable.forName(spark, 'serving.revenue_by_hour')
+
+    target.alias('target').merge(
+        new_data.alias('source'),
+        'target.hour = source.hour AND ' +
+        'target.product_category = source.product_category AND ' +
+        'target.region = source.region'
+    ).whenMatchedUpdate(set={
+        'revenue': col('target.revenue') + col('source.revenue'),
+        'transaction_count': col('target.transaction_count') + col('source.transaction_count')
+    }).whenNotMatchedInsertAll().execute()
+
+    update_watermark('serving.revenue_by_hour', new_data.agg(max('hour')).collect()[0][0])
+```
+
+## References
+- title: "Lambda Architecture for Real-Time Analytics"
+  author: "Nathan Marz"
+  year: 2015
+  relevance: "Foundation for real-time + batch aggregation patterns"
+
+- title: "Streaming Aggregation in Apache Spark"
+  url: "https://spark.apache.org/docs/latest/structured-streaming-programming-guide.html#window-operations-on-event-time"
+  relevance: "Implementation guide for streaming aggregates"
+
+- title: "ClickHouse for Real-Time Analytics"
+  url: "https://clickhouse.com/docs/en/guides/developer/cascading-materialized-views"
+  relevance: "Alternative OLAP engine optimized for aggregates"

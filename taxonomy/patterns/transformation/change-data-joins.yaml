@@ -1,0 +1,293 @@
+---
+uid: pat-change-data-joins
+name: Change Data Capture Joins
+category: transformation
+maturity: advanced
+status: stable
+version: 1.0.0
+---
+
+intent: |
+  Join CDC (Change Data Capture) streams from multiple source systems to create unified,
+  consistent views of related entities while handling out-of-order changes, late arrivals,
+  and maintaining referential integrity across systems.
+
+context: |
+  Microservices architectures often have related entities stored in separate databases
+  (orders in OrderDB, customers in CustomerDB). To build unified analytics, we need to join
+  CDC streams from both databases while handling the challenges of distributed systems
+  (out-of-order events, clock skew, eventual consistency).
+
+problem: |
+  - CDC events arrive asynchronously from different systems
+  - Events may arrive out of order (customer update arrives before order)
+  - Clock skew between systems (timestamps not synchronized)
+  - Need to maintain referential integrity (don't join order to non-existent customer)
+  - Late-arriving events require reprocessing
+  - Deletes in one stream should cascade or be handled gracefully
+  - State management overhead for buffering events
+
+forces:
+  - CDC streams are unbounded and events arrive continuously
+  - Referential integrity must be maintained (foreign key relationships)
+  - Events can arrive out of order within and across streams
+  - Need to handle INSERT, UPDATE, DELETE operations from CDC
+  - Watermarks and allowed lateness define how long to wait for matching events
+  - State size grows with number of pending joins
+  - Trade-off between latency and completeness
+
+solution: |
+  Implement stateful CDC join logic with buffering and watermarking:
+
+  1. **Stream-Stream Join with Buffering**:
+     - Buffer CDC events from both streams in state stores
+     - Use watermarks to define how long to wait for matching events
+     - Join on business keys when both events available
+     - Emit joined result and clean up state after watermark passes
+
+  2. **CDC Event Handling**:
+     - **INSERT**: Add to state, attempt join with existing events from other stream
+     - **UPDATE**: Update state, re-emit joined result if key hasn't changed
+     - **DELETE**: Remove from state, emit deletion or tombstone record
+     - **Key Change**: Treat as DELETE (old key) + INSERT (new key)
+
+  3. **Late Arrival Handling**:
+     - Configure allowed lateness (e.g., 1 hour)
+     - Buffer events within allowed lateness window
+     - After watermark + lateness, discard late events or route to late-data table
+
+  4. **Referential Integrity**:
+     - **Inner Join**: Only emit when both sides present (strict integrity)
+     - **Left Join**: Emit order even if customer not yet arrived (eventual consistency)
+     - **Enrichment**: Join order with latest customer state (lookup pattern)
+
+  5. **State Management**:
+     - Use state TTL to prevent unbounded state growth
+     - Periodic compaction of state stores
+     - Checkpoint state for fault tolerance
+
+structure:
+  components:
+    cdc_stream_left:
+      - cdc_source (orders from OrderDB)
+      - operation_type (INSERT, UPDATE, DELETE)
+      - event_timestamp
+      - business_key (order_id, customer_id)
+
+    cdc_stream_right:
+      - cdc_source (customers from CustomerDB)
+      - operation_type (INSERT, UPDATE, DELETE)
+      - event_timestamp
+      - business_key (customer_id)
+
+    stateful_join_processor:
+      - left_state_store (buffer orders)
+      - right_state_store (buffer customers)
+      - watermark_tracker (per stream)
+      - join_logic (match on keys)
+      - late_event_handler
+
+    output:
+      - joined_cdc_stream (unified orders + customers)
+      - late_data_table (events outside allowed lateness)
+
+  data_flow: |
+    CDC Streams (Orders + Customers) → Stateful Buffer → Watermark-based Join →
+    Joined Output + Late Data Handling
+
+consequences:
+  benefits:
+    - Unified view of related entities from separate systems
+    - Handles out-of-order events gracefully
+    - Maintains referential integrity (configurable)
+    - Near-real-time joined views (latency = watermark interval)
+    - Fault-tolerant with stateful checkpointing
+    - Scales horizontally (partition by join key)
+
+  drawbacks:
+    - Complex state management (buffer events, handle expiration)
+    - High memory usage for large state stores
+    - Increased latency due to buffering and watermarks
+    - Coordination overhead between streams
+    - Difficult debugging (distributed state, async events)
+    - Potential data loss if state not checkpointed properly
+
+applicability:
+  when_to_use:
+    - Joining CDC streams from microservices databases
+    - Building unified materialized views across systems
+    - Real-time data integration (orders + customers, transactions + accounts)
+    - Event-driven architectures with related entities
+    - Eventual consistency is acceptable
+
+  when_not_to_use:
+    - Batch processing (use standard SQL joins)
+    - Single source system (no need for CDC joins)
+    - Strong consistency required (use distributed transactions instead)
+    - Very high cardinality joins (state explosion)
+    - Static dimensions (use temporal joins or broadcast joins)
+
+tradeoffs:
+  - **Latency vs. Completeness**: Wait longer (higher watermark) for more complete joins
+  - **State Size vs. Allowed Lateness**: Longer lateness = more memory for buffering
+  - **Inner vs. Left Join**: Inner = strict integrity, Left = eventual consistency
+  - **Real-time vs. Correctness**: Fast watermarks may miss late events
+
+related_patterns:
+  - pat-outbox-cdc (source of CDC streams)
+  - pat-cdc-log-based (alternative CDC approach)
+  - pat-late-arrival-handling (handle events outside watermark)
+  - pat-temporal-joins (time-based joins for SCD2 dimensions)
+  - pat-deduplication (deduplicate CDC events before joining)
+
+required_traits:
+  - stateful (buffering events)
+  - idempotent (handle retries, duplicate CDC events)
+  - watermarked (define event-time progress)
+
+must_have_checks:
+  - state_size_monitoring (alert on unbounded state growth)
+  - late_event_rate (track events outside allowed lateness)
+  - join_match_rate (percent of left events that find right match)
+  - watermark_lag (how far behind real-time)
+
+metrics_to_watch:
+  - state_store_size_mb (memory usage)
+  - watermark_lag_seconds (latency before join)
+  - join_output_rate_events_per_sec (throughput)
+  - late_events_count (events discarded)
+  - unmatched_events_count (left events without right match)
+
+known_uses:
+  - E-commerce: Join orders (OrderDB) with customers (CustomerDB) for unified analytics
+  - Banking: Join transactions (TransactionDB) with accounts (AccountDB)
+  - SaaS: Join user events (EventDB) with user profiles (UserDB)
+  - Supply chain: Join shipments (ShipmentDB) with orders (OrderDB)
+
+implementation_notes:
+  flink_example: |
+    // Flink stream-stream join with watermarks
+    DataStream<Order> orders = ...;  // CDC from OrderDB
+    DataStream<Customer> customers = ...;  // CDC from CustomerDB
+
+    // Assign watermarks
+    orders = orders.assignTimestampsAndWatermarks(
+        WatermarkStrategy.<Order>forBoundedOutOfOrderness(Duration.ofMinutes(5))
+            .withTimestampAssigner((order, ts) -> order.getEventTime())
+    );
+
+    customers = customers.assignTimestampsAndWatermarks(
+        WatermarkStrategy.<Customer>forBoundedOutOfOrderness(Duration.ofMinutes(5))
+            .withTimestampAssigner((customer, ts) -> customer.getEventTime())
+    );
+
+    // Interval join (join events within time window)
+    orders.keyBy(Order::getCustomerId)
+          .intervalJoin(customers.keyBy(Customer::getCustomerId))
+          .between(Time.minutes(-10), Time.minutes(10))  // Join within 10-minute window
+          .process(new JoinFunction());
+
+  spark_structured_streaming: |
+    # Spark Structured Streaming stream-stream join
+    orders_stream = spark.readStream.format("kafka").load()
+    customers_stream = spark.readStream.format("kafka").load()
+
+    # Define watermarks
+    orders_watermarked = orders_stream.withWatermark("event_time", "5 minutes")
+    customers_watermarked = customers_stream.withWatermark("event_time", "5 minutes")
+
+    # Stream-stream join
+    joined = orders_watermarked.join(
+        customers_watermarked,
+        expr("""
+            orders.customer_id = customers.customer_id AND
+            orders.event_time >= customers.event_time AND
+            orders.event_time <= customers.event_time + interval 10 minutes
+        """),
+        "leftOuter"  # Left join for eventual consistency
+    )
+
+  handling_operations:
+    insert: |
+      - Add order to left state
+      - Lookup customer in right state by customer_id
+      - If found: emit joined record
+      - If not found (left join): emit order with NULL customer fields
+
+    update: |
+      - Update order in left state
+      - Lookup customer in right state
+      - Re-emit joined record (upsert semantic)
+
+    delete: |
+      - Remove order from left state
+      - Emit DELETE operation or tombstone (order_id, operation=DELETE)
+
+example_configuration:
+  yaml: |
+    pipeline:
+      id: pip-cdc-join-orders-customers
+      mode: streaming
+
+      stages:
+        - id: stg-join-orders-customers
+          type: transformation
+          description: "Join CDC streams from OrderDB and CustomerDB"
+
+          inputs:
+            - ds-orders-cdc (Kafka topic: orders-cdc)
+            - ds-customers-cdc (Kafka topic: customers-cdc)
+
+          outputs:
+            - ds-orders-enriched (joined orders + customers)
+            - ds-late-events (events outside allowed lateness)
+
+          transform:
+            type: cdc_stream_join
+            join_type: left_outer  # Eventual consistency
+
+            left_stream:
+              dataset: ds-orders-cdc
+              key: customer_id
+              watermark:
+                column: event_time
+                delay: "5 minutes"  # Allow 5-minute out-of-order
+
+            right_stream:
+              dataset: ds-customers-cdc
+              key: customer_id
+              watermark:
+                column: event_time
+                delay: "5 minutes"
+
+            join_window:
+              type: interval
+              before: "10 minutes"  # Join with customers up to 10 min before
+              after: "10 minutes"   # Or up to 10 min after
+
+            allowed_lateness: "1 hour"  # Discard events >1 hour late
+
+            state_config:
+              ttl: "24 hours"  # Clean up state after 24 hours
+              backend: rocksdb
+              checkpoint_interval: "5 minutes"
+
+            operation_handling:
+              delete_action: emit_tombstone  # Emit DELETE operation
+
+tags:
+  - transformation
+  - cdc
+  - stream-join
+  - stateful
+  - watermarking
+  - microservices
+  - real-time
+
+references:
+  - title: "Flink Stream Joins"
+    url: "https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/operators/joining/"
+  - title: "Spark Structured Streaming Stream-Stream Joins"
+    url: "https://spark.apache.org/docs/latest/structured-streaming-programming-guide.html#stream-stream-joins"
+  - title: "Kafka Streams Joins"
+    url: "https://kafka.apache.org/documentation/streams/developer-guide/dsl-api.html#joining"
