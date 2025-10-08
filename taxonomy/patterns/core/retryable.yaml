@@ -1,0 +1,191 @@
+---
+uid: pat-retryable
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [reliability, fault-tolerance, error-handling]
+---
+
+# Retryable Operations
+
+## Intent
+Enable automatic recovery from transient failures by designing operations that can be safely retried without causing unintended side effects.
+
+## Context
+- Distributed systems experience transient failures (network timeouts, temporary service unavailability, rate limiting)
+- Operations may fail part-way through execution
+- Need to maximize success rate without manual intervention
+- Different failure types require different retry strategies
+
+## Problem
+How do we automatically recover from transient failures while avoiding:
+- Retry storms that overwhelm downstream systems
+- Wasted compute on operations that will never succeed
+- Cascading failures across dependent systems
+
+## Forces
+- **Transient vs. Permanent Failures**: Not all failures should trigger retries
+- **Backoff Strategy**: Too aggressive retries worsen load; too conservative delays recovery
+- **Timeout Budget**: Limited time to complete operations
+- **Cost**: Each retry consumes compute and network resources
+- **Observability**: Need to track retry patterns to identify systemic issues
+
+## Solution
+Implement configurable retry logic with:
+
+### Components
+1. **Retry Policy**
+   - Max retry attempts
+   - Backoff strategy (exponential, linear, jittered)
+   - Timeout per attempt
+   - Total timeout budget
+
+2. **Failure Classification**
+   - Retryable errors (timeout, 503, connection reset)
+   - Non-retryable errors (400, 401, schema mismatch)
+   - Circuit breaker integration
+
+3. **State Management**
+   - Track retry count per operation
+   - Log failure reasons
+   - Preserve context across retries
+
+### Retry Strategies
+
+**Exponential Backoff with Jitter**:
+```python
+import random
+import time
+
+def retry_with_backoff(func, max_retries=3, base_delay=1, max_delay=60):
+    for attempt in range(max_retries):
+        try:
+            return func()
+        except RetryableError as e:
+            if attempt == max_retries - 1:
+                raise
+
+            delay = min(base_delay * (2 ** attempt), max_delay)
+            jitter = random.uniform(0, delay * 0.1)
+            time.sleep(delay + jitter)
+```
+
+**Fixed Delay with Max Attempts**:
+```yaml
+retry_config:
+  max_attempts: 5
+  fixed_delay_seconds: 2
+  retryable_exceptions:
+    - TimeoutException
+    - ServiceUnavailableException
+    - RateLimitException
+```
+
+## Structure
+
+### Data Pipeline Stage with Retry
+```yaml
+stages:
+  - id: stg-ingest-api
+    retry_policy:
+      max_attempts: 3
+      backoff_strategy: exponential
+      base_delay_ms: 1000
+      max_delay_ms: 30000
+      jitter: true
+      retryable_errors:
+        - TIMEOUT
+        - SERVICE_UNAVAILABLE
+        - RATE_LIMIT_EXCEEDED
+      non_retryable_errors:
+        - AUTHENTICATION_FAILED
+        - SCHEMA_MISMATCH
+```
+
+## Consequences
+
+### Benefits
+- **Improved Reliability**: Automatic recovery from transient failures
+- **Reduced Manual Intervention**: Self-healing operations
+- **Better Resource Utilization**: Complete more operations successfully
+- **Graceful Degradation**: Controlled handling of temporary issues
+
+### Drawbacks
+- **Increased Latency**: Retries add delay to operations
+- **Resource Consumption**: Failed attempts still consume compute
+- **Complexity**: Need to classify errors and tune retry parameters
+- **Potential Amplification**: Retries can worsen load during incidents
+
+## Applicability
+
+**Use when**:
+- Operations interact with external systems (APIs, databases, message queues)
+- Transient failures are expected and common
+- Operations are idempotent or can be made idempotent
+- Cost of retry is lower than cost of failure
+
+**Avoid when**:
+- Failures are predominantly permanent (auth errors, schema violations)
+- Operations have strict latency requirements
+- Operations are not idempotent and cannot be made so
+- Downstream systems cannot handle retry load
+
+## Required Traits
+- Operations should be **idempotent** (see `pat-idempotent`)
+- Clear separation of retryable vs non-retryable errors
+- Timeout enforcement at operation and total level
+
+## Related Patterns
+- **Complements**: `pat-idempotent`, `pat-circuit-breaker`, `pat-dlq`
+- **Alternative**: `pat-circuit-breaker` (when system-wide failure protection needed)
+- **Solves**: Transient failure handling without manual intervention
+
+## Tradeoffs
+| Aspect | Aggressive Retry | Conservative Retry |
+|--------|-----------------|-------------------|
+| Success Rate | Higher | Lower |
+| Latency | Higher (more attempts) | Lower (fewer attempts) |
+| Load on Downstream | Higher risk of storms | Lower risk |
+| Cost | Higher (more compute) | Lower |
+| Recovery Time | Faster | Slower |
+
+## Checks
+```yaml
+checks:
+  - id: chk-retry-policy-exists
+    type: presence
+    description: Verify retry policy configured for external integrations
+    severity: warning
+
+  - id: chk-backoff-configured
+    type: validation
+    description: Ensure exponential backoff with jitter for retries
+    severity: warning
+```
+
+## Metrics to Watch
+- `retry_attempts_total` (counter)
+- `retry_success_rate` (gauge)
+- `retry_delay_seconds` (histogram)
+- `permanent_failure_rate` (gauge)
+- `retry_budget_exhausted_total` (counter)
+
+## Known Uses
+- **API Ingestion**: Retry failed HTTP requests with exponential backoff
+- **Database Writes**: Retry on deadlock or temporary connection loss
+- **Message Queue Consumption**: Retry failed message processing
+- **Checkpoint Writes**: Retry metadata persistence on transient storage issues
+
+## Implementation Notes
+- Use circuit breakers to prevent retry storms
+- Implement timeout budgets to avoid infinite retry loops
+- Log retry attempts with correlation IDs for debugging
+- Monitor retry rates to identify systemic issues
+- Consider using libraries (Tenacity, Retry, Polly) for robust retry logic
+
+## References
+- AWS Best Practices: Error Retries and Exponential Backoff
+- Google SRE Book: Handling Cascading Failures
+- Martin Fowler: Circuit Breaker Pattern

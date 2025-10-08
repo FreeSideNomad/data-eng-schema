@@ -1,0 +1,225 @@
+---
+# Conformance Rule Pack Template
+# Use this as a starting point for creating new rule packs
+
+meta:
+  id: rule-pack-id
+  name: Rule Pack Name
+  description: Brief description of what these rules enforce
+  version: 1.0.0
+  authors:
+    - name: Your Name
+      email: your.email@example.com
+  created: 2025-10-08
+  last_updated: 2025-10-08
+  tags: [category, domain]
+
+# Define reusable selector templates
+selectors:
+  streaming_pipelines:
+    type: pipeline
+    conditions:
+      - field: mode
+        equals: streaming
+
+  pii_datasets:
+    type: dataset
+    conditions:
+      - field: contains_pii
+        equals: true
+
+  critical_datasets:
+    type: dataset
+    conditions:
+      - field: tags
+        contains: critical
+
+# Define the rules
+rules:
+  # Template rule with all possible fields
+  - id: rule-example-001
+    name: Example Rule Name
+    description: |
+      Detailed description of what this rule checks.
+      Explain the business or technical rationale.
+
+    severity: error  # error | warning | info
+
+    # When this rule was introduced
+    introduced_in: 1.0.0
+
+    # Optional: Tags for filtering and organizing rules
+    tags: [reliability, governance, observability]
+
+    # Optional: Reference to related documentation
+    references:
+      - name: Best Practices Guide
+        url: https://example.com/docs/best-practices
+      - name: GDPR Article 5
+        url: https://gdpr.eu/article-5
+
+    # Define what entities this rule applies to
+    selector:
+      type: pipeline  # pipeline | dataset | contract | check | system | domain | stage
+      conditions:
+        # Match on simple equality
+        - field: mode
+          equals: streaming
+
+        # Match on containment
+        - field: tags
+          contains: critical
+
+        # Match on existence
+        - field: sla.freshness_minutes
+          exists: true
+
+        # Match on pattern
+        - field: id
+          matches: "^pip-.*-prod$"
+
+        # Match on comparison
+        - field: sla.freshness_minutes
+          less_than: 10
+
+        # Nested field matching with JSONPath
+        - field: stages[*].uses_patterns
+          contains: pat-idempotent
+
+    # Define what must be true
+    assertions:
+      # Check field exists
+      - type: field_exists
+        path: traits
+        message: Field 'traits' is required
+
+      # Check field has specific value
+      - type: field_equals
+        path: mode
+        value: streaming
+        message: Mode must be 'streaming'
+
+      # Check field contains value
+      - type: field_contains
+        path: traits
+        value: idempotent
+        message: Traits must include 'idempotent'
+
+      # Check array is not empty
+      - type: field_not_empty
+        path: stages
+        message: Pipeline must have at least one stage
+
+      # Check count meets threshold
+      - type: count_check
+        path: checks[?dataset == '$dataset_id' && type == 'freshness']
+        min: 1
+        message: At least one freshness check required
+
+      # Check related entity exists
+      - type: related_exists
+        entity_type: check
+        where:
+          dataset: $current.id
+          type: freshness
+        message: Freshness check required for this dataset
+
+      # Custom validation function
+      - type: custom
+        validator: validate_custom_logic
+        params:
+          required_fields: [field1, field2]
+        message: Custom validation failed
+
+    # Error message shown when rule fails
+    message: |
+      {entity.type} {entity.id} violates {rule.name}.
+
+      Problem: [Describe what's wrong]
+
+      Impact: [Explain why this matters]
+
+      Solution: [Provide actionable fix]
+
+      Example:
+      {example_yaml}
+
+    # Optional: Suggested fix
+    autofix:
+      # Suggestion shown to user
+      suggestion: |
+        Add the following to your model:
+
+        traits:
+          - idempotent
+
+      # Automatic fix that can be applied (use carefully)
+      action: add_to_array
+      target: traits
+      value: idempotent
+
+      # Conditions for when auto-fix is safe
+      safe_when:
+        - field: mode
+          equals: streaming
+        - field: traits
+          not_exists: true
+
+    # Optional: Exceptions and overrides
+    exceptions:
+      # Allow specific entities to be exempted
+      exempt_when:
+        - field: tags
+          contains: legacy-system
+        - field: x-vendor.skip-validation
+          equals: true
+
+      # Downgrade severity under certain conditions
+      downgrade_when:
+        severity: warning
+        conditions:
+          - field: status
+            equals: draft
+
+  # Minimal rule example
+  - id: rule-example-002
+    name: Minimal Example
+    severity: warning
+
+    selector:
+      type: dataset
+      conditions:
+        - field: type
+          equals: table
+
+    assertions:
+      - type: field_exists
+        path: partitioning
+
+    message: Table datasets should specify partitioning strategy
+
+# Optional: Rule dependencies
+dependencies:
+  # This rule pack depends on other rule packs
+  requires:
+    - id: core-rules
+      version: ">=1.0.0"
+
+  # These rules must pass before this pack is evaluated
+  after:
+    - id: schema-validation
+      type: schema
+
+# Optional: Configuration for rule evaluation
+config:
+  # Stop on first failure or collect all failures
+  fail_fast: false
+
+  # Maximum number of violations to report per rule
+  max_violations_per_rule: 100
+
+  # Enable/disable auto-fix suggestions
+  suggest_autofixes: true
+
+  # Parallel rule evaluation
+  parallel: true

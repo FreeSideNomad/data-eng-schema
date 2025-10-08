@@ -1,0 +1,111 @@
+---
+# BAD: Dataset Without Freshness Check
+# This model should FAIL validation because critical datasets must have freshness checks
+# Observability rule: All datasets with SLAs or critical severity must have freshness checks
+version: 0.1.0
+status: draft
+last_updated: 2025-10-08
+---
+
+system:
+  id: sys-bad-freshness
+  name: Bad Freshness Test System
+  description: System with critical dataset but no freshness check
+  owners:
+    - team: data-platform
+      contact: data@example.com
+  domains:
+    - dom-bad-freshness
+
+domains:
+  - id: dom-bad-freshness
+    name: Bad Freshness Domain
+    pipelines:
+      - pip-bad-freshness
+
+pipelines:
+  - id: pip-bad-freshness
+    name: Bad Freshness Pipeline
+    description: Pipeline producing critical dataset
+    mode: streaming
+    schedule:
+      id: sch-continuous
+      type: continuous
+    traits: [critical, real-time]
+    stages:
+      - id: stg-process
+        name: Process Critical Data
+        inputs: []
+        outputs:
+          - ds-critical-metrics
+        transforms:
+          - id: trf-compute
+            type: aggregate
+            config:
+              aggregations:
+                value: sum
+
+datasets:
+  - id: ds-critical-metrics
+    name: Critical Business Metrics
+    description: Critical metrics for real-time decision making
+    type: table
+    format: delta
+    location: s3://critical/metrics/
+    schema:
+      fields:
+        - name: metric_id
+          type: string
+          nullable: false
+        - name: value
+          type: decimal
+          nullable: false
+        - name: timestamp
+          type: timestamp
+          nullable: false
+    classification: internal
+    contains_pii: false
+    tags: [critical, real-time, monitoring]
+
+contracts:
+  - id: ctr-critical-metrics-v1
+    name: Critical Metrics Contract
+    dataset: ds-critical-metrics
+    version: 1.0.0
+    schema:
+      $ref: schemas/critical-metrics-v1.json
+    sla:
+      freshness_minutes: 5
+      completeness_percent: 99.9
+      availability_percent: 99.99
+    evolution_policy: backward-compatible
+    owners:
+      - team: data-platform
+        contact: data@example.com
+    consumers:
+      - team: operations
+        use_case: Real-time monitoring dashboard
+      - team: executive
+        use_case: Business intelligence
+
+# PROBLEM: No freshness check defined for ds-critical-metrics!
+# The contract specifies freshness_minutes: 5, but there's no check to enforce it
+# Expected: checks section with freshness check for ds-critical-metrics
+
+checks:
+  # We have completeness check but NO freshness check
+  - id: chk-critical-completeness
+    name: Critical Metrics Completeness
+    type: completeness
+    dataset: ds-critical-metrics
+    assertions:
+      - field: metric_id
+        not_null: true
+      - field: value
+        not_null: true
+    severity: critical
+    alert:
+      channel: pagerduty
+      escalation: data-platform-oncall
+
+  # Missing: freshness check for ds-critical-metrics

@@ -1,0 +1,536 @@
+---
+uid: pat-partitioning-strategies
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [performance, storage, optimization, query-planning]
+---
+
+# Partitioning Strategies
+
+## Intent
+Organize data into physical partitions based on column values to enable partition pruning, improve query performance, and simplify data management operations.
+
+## Context
+- Large tables require full scans without partitioning
+- Query engines can skip irrelevant data partitions
+- Data lake files organized by partition keys
+- Trade-offs between partition granularity and metadata overhead
+- Different access patterns require different partitioning schemes
+
+## Problem
+How do we physically organize data to minimize query scan volume and optimize for common access patterns without creating excessive metadata overhead?
+
+## Forces
+- **Cardinality**: Too many partitions create metadata overhead; too few reduce pruning effectiveness
+- **Query Patterns**: Partition key must align with common filter predicates
+- **Data Distribution**: Skewed partitions cause uneven processing
+- **Evolution**: Partitioning scheme is difficult to change after data accumulates
+- **Maintenance**: Partition management (expiration, compaction) complexity
+
+## Solution
+Select partitioning strategy based on data characteristics and access patterns: time-based, hash, range, or hybrid.
+
+### Partitioning Strategies
+
+**1. Time-Based Partitioning**
+```yaml
+partitioning:
+  type: time_based
+  columns:
+    - name: dt
+      format: yyyy-MM-dd
+      granularity: day
+    - name: hour
+      format: HH
+      granularity: hour
+
+  # Common for event/log data
+  use_cases:
+    - event_logs
+    - time_series
+    - append_only_data
+
+  retention:
+    policy: time_based
+    keep_days: 90
+    archive_after_days: 30
+```
+
+**2. Hash Partitioning**
+```yaml
+partitioning:
+  type: hash
+  columns:
+    - name: customer_id
+      num_buckets: 100
+      hash_function: murmur3
+
+  # Ensures even distribution
+  use_cases:
+    - high_cardinality_keys
+    - parallel_processing
+    - uniform_distribution_needed
+
+  benefits:
+    - even_data_distribution
+    - predictable_partition_sizes
+    - good_for_joins
+```
+
+**3. Range Partitioning**
+```yaml
+partitioning:
+  type: range
+  column: amount
+  ranges:
+    - name: small
+      min: 0
+      max: 100
+    - name: medium
+      min: 100
+      max: 1000
+    - name: large
+      min: 1000
+      max: null  # unbounded
+
+  use_cases:
+    - numeric_ranges
+    - geographic_regions
+    - product_categories
+```
+
+**4. Hybrid Partitioning**
+```yaml
+partitioning:
+  type: hybrid
+  levels:
+    - column: dt
+      type: time
+      format: yyyy-MM-dd
+
+    - column: region
+      type: list
+      values: [us-east, us-west, eu, asia]
+
+    - column: customer_id
+      type: hash
+      num_buckets: 16
+
+  # Partition path: dt=2025-10-08/region=us-east/bucket=05/
+  use_cases:
+    - multi_tenant_systems
+    - geo_distributed_data
+    - time_and_entity_queries
+```
+
+## Structure
+
+### Delta Lake with Time Partitioning
+```yaml
+tables:
+  - id: tbl-events
+    format: delta
+    location: s3://data-lake/events/
+    schema: events_v1.avsc
+
+    partitioning:
+      columns: [event_date]
+      granularity: day
+
+    optimization:
+      partition_evolution: true  # Can change partitioning later
+      auto_compact_partitions: true
+      z_order_within_partition: [user_id, event_type]
+
+    lifecycle:
+      retention_days: 365
+      archive_partitions:
+        older_than_days: 90
+        to: s3://data-lake-archive/events/
+```
+
+### Iceberg with Multi-Level Partitioning
+```yaml
+tables:
+  - id: tbl-orders
+    format: iceberg
+    location: s3://data-lake/orders/
+
+    partitioning:
+      spec:
+        - transform: day
+          source: order_timestamp
+          name: order_date
+
+        - transform: bucket[16]
+          source: customer_id
+          name: customer_bucket
+
+    # Iceberg supports hidden partitioning - no partition columns in data
+    query_optimization:
+      partition_pruning: automatic
+      partition_stats: enabled
+```
+
+### Hive-Style Partitioning (Spark)
+```python
+# Write with partitioning
+df.write \
+    .mode("append") \
+    .partitionBy("dt", "hour", "region") \
+    .parquet("s3://data-lake/events/")
+
+# Physical layout:
+# s3://data-lake/events/dt=2025-10-08/hour=12/region=us-east/part-*.parquet
+```
+
+## Consequences
+
+### Benefits
+- **Query Performance**: 10-1000x faster with partition pruning
+- **Reduced Costs**: Scan less data = lower compute costs
+- **Simplified Management**: Delete/archive entire partitions
+- **Better Parallelism**: Partition-level task distribution
+- **Incremental Processing**: Process only new partitions
+
+### Drawbacks
+- **Metadata Overhead**: Each partition adds metadata (especially with 1000s of partitions)
+- **Schema Coupling**: Partition columns are part of physical schema
+- **Cardinality Issues**: Wrong granularity degrades performance
+- **Migration Difficulty**: Changing partitioning requires data rewrite
+- **Skew Risk**: Uneven partitions cause processing imbalance
+
+## Applicability
+
+**Use when**:
+- Tables are large (>100GB) with common filter patterns
+- Data has natural partition keys (time, region, tenant)
+- Using data lake formats (Parquet, ORC, Delta, Iceberg)
+- Need to expire/archive old data regularly
+
+**Avoid when**:
+- Small tables (<1GB) - overhead exceeds benefit
+- No clear filter patterns or partition key
+- High cardinality keys create excessive partitions (>10,000)
+- Using OLTP databases (use indexes instead)
+
+## Required Traits
+- **Filter Predicates**: Queries must filter on partition columns for pruning
+- **Bounded Cardinality**: Partition count should be manageable (<10,000)
+- **Static Partition Scheme**: Changing partitioning is expensive
+- **Metadata Management**: System must handle partition metadata efficiently
+
+## Related Patterns
+- **Complements**: `pat-compaction`, `pat-z-order-clustering`
+- **Requires**: `pat-partition-pruning-optimizer`
+- **Enables**: `pat-incremental-processing`, `pat-time-travel`
+- **Anti-pattern**: `apn-over-partitioning` (>10,000 partitions)
+
+## Tradeoffs
+
+| Strategy | Distribution | Query Pattern | Metadata | Use Case |
+|----------|-------------|---------------|----------|----------|
+| **Time** | Skewed (recent hotter) | Time-range filters | Low | Event logs, time-series |
+| **Hash** | Even | Equality/IN filters | Medium | Large dimension tables |
+| **Range** | Can be skewed | Range filters | Low | Numeric/categorical ranges |
+| **Hybrid** | Depends on levels | Multi-filter queries | High | Complex access patterns |
+
+## Checks
+```yaml
+checks:
+  - id: chk-partition-cardinality
+    type: metric
+    description: Warn if partition count exceeds threshold
+    severity: warning
+    threshold:
+      max_partitions: 10000
+
+  - id: chk-partition-size
+    type: metric
+    description: Partitions should be 128MB-1GB for optimal performance
+    severity: warning
+    threshold:
+      min_partition_size_mb: 128
+      max_partition_size_mb: 1024
+
+  - id: chk-partition-skew
+    type: metric
+    description: Detect highly skewed partitions
+    severity: warning
+    rule: |
+      largest_partition_size / median_partition_size > 10
+
+  - id: chk-filter-uses-partition
+    type: query_analysis
+    description: Common queries should filter on partition columns
+    severity: info
+    threshold:
+      partition_pruning_rate: 80  # 80% of queries should prune partitions
+```
+
+## Metrics to Watch
+- `partition_count_total` (gauge)
+- `partition_size_distribution` (histogram)
+- `partition_pruning_rate` (gauge) - % of queries using pruning
+- `partition_scan_ratio` (gauge) - Scanned partitions / total partitions
+- `skewed_partition_count` (gauge) - Partitions >2x median size
+- `query_latency_by_partition_pruning` (histogram)
+
+## Known Uses
+- **Event Streams**: Partition by event_date for time-range queries
+- **Multi-Tenant SaaS**: Partition by tenant_id + date for isolation
+- **E-Commerce**: Partition orders by order_date, hash on customer_id
+- **IoT Telemetry**: Partition by device_region + hour
+
+## Implementation Examples
+
+### Spark with Time-Based Partitioning
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, to_date
+
+spark = SparkSession.builder.appName("partitioning").getOrCreate()
+
+# Read data
+events = spark.read.json("s3://raw/events/")
+
+# Add partition column (if not present)
+events = events.withColumn("event_date", to_date(col("event_timestamp")))
+
+# Write partitioned data
+events.write \
+    .mode("append") \
+    .partitionBy("event_date") \
+    .parquet("s3://data-lake/events/")
+
+# Query with partition pruning
+spark.read.parquet("s3://data-lake/events/") \
+    .filter(col("event_date") == "2025-10-08") \
+    .show()
+# Only scans dt=2025-10-08/ partition
+```
+
+### Delta Lake with Multi-Level Partitioning
+```python
+from delta.tables import DeltaTable
+
+# Create table with partitioning
+events.write \
+    .format("delta") \
+    .mode("overwrite") \
+    .partitionBy("event_date", "region") \
+    .save("s3://data-lake/events_delta/")
+
+# Query showing partition pruning
+spark.sql("""
+    SELECT COUNT(*)
+    FROM delta.`s3://data-lake/events_delta/`
+    WHERE event_date >= '2025-10-01'
+      AND event_date <= '2025-10-08'
+      AND region = 'us-east'
+""").show()
+# Prunes to specific date range and region
+
+# Check partition statistics
+spark.sql("DESCRIBE DETAIL delta.`s3://data-lake/events_delta/`").show()
+```
+
+### Iceberg with Hidden Partitioning
+```python
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName("iceberg-partitioning") \
+    .config("spark.sql.catalog.my_catalog", "org.apache.iceberg.spark.SparkCatalog") \
+    .config("spark.sql.catalog.my_catalog.warehouse", "s3://data-lake/") \
+    .getOrCreate()
+
+# Create Iceberg table with partition transforms
+spark.sql("""
+    CREATE TABLE my_catalog.db.events (
+        event_id STRING,
+        user_id BIGINT,
+        event_timestamp TIMESTAMP,
+        event_type STRING
+    )
+    USING iceberg
+    PARTITIONED BY (
+        days(event_timestamp),      -- Time-based partition
+        bucket(16, user_id)          -- Hash-based partition
+    )
+""")
+
+# Insert data (no partition columns needed in data)
+events_df.writeTo("my_catalog.db.events").append()
+
+# Query automatically uses partitioning
+spark.sql("""
+    SELECT COUNT(*)
+    FROM my_catalog.db.events
+    WHERE event_timestamp >= '2025-10-08' AND event_timestamp < '2025-10-09'
+      AND user_id = 12345
+""").show()
+# Iceberg automatically prunes to relevant partitions
+```
+
+### Hash Partitioning for Even Distribution
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, hash
+
+spark = SparkSession.builder.appName("hash-partitioning").getOrCreate()
+
+customers = spark.read.parquet("s3://raw/customers/")
+
+# Add hash bucket column
+num_buckets = 100
+customers = customers.withColumn(
+    "customer_bucket",
+    (hash(col("customer_id")) % num_buckets).cast("int")
+)
+
+# Write with hash partitioning
+customers.write \
+    .mode("overwrite") \
+    .partitionBy("customer_bucket") \
+    .parquet("s3://data-lake/customers/")
+
+# Query specific customer (prunes to 1 partition out of 100)
+spark.read.parquet("s3://data-lake/customers/") \
+    .filter(col("customer_id") == "CUST-12345") \
+    .show()
+```
+
+### Range Partitioning by Amount
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, when
+
+spark = SparkSession.builder.appName("range-partitioning").getOrCreate()
+
+orders = spark.read.parquet("s3://raw/orders/")
+
+# Add range partition column
+orders = orders.withColumn(
+    "amount_range",
+    when(col("amount") < 100, "small")
+    .when((col("amount") >= 100) & (col("amount") < 1000), "medium")
+    .when(col("amount") >= 1000, "large")
+    .otherwise("unknown")
+)
+
+# Write with range partitioning
+orders.write \
+    .mode("overwrite") \
+    .partitionBy("order_date", "amount_range") \
+    .parquet("s3://data-lake/orders/")
+
+# Query large orders
+spark.read.parquet("s3://data-lake/orders/") \
+    .filter((col("order_date") == "2025-10-08") & (col("amount_range") == "large")) \
+    .show()
+```
+
+### Partition Management and Expiration
+```python
+from delta.tables import DeltaTable
+from datetime import datetime, timedelta
+
+# Delete old partitions (data retention)
+cutoff_date = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
+
+delta_table = DeltaTable.forPath(spark, "s3://data-lake/events/")
+delta_table.delete(f"event_date < '{cutoff_date}'")
+
+# Optimize recent partitions only
+spark.sql(f"""
+    OPTIMIZE events
+    WHERE event_date >= '{(datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")}'
+""")
+
+# Vacuum old files
+delta_table.vacuum(retentionHours=168)  # 7 days
+```
+
+### Partition Evolution (Iceberg)
+```python
+# Iceberg supports changing partitioning without rewriting data
+spark.sql("""
+    ALTER TABLE my_catalog.db.events
+    REPLACE PARTITION FIELD days(event_timestamp)
+    WITH hours(event_timestamp)
+""")
+
+# Existing data remains accessible with old partitioning
+# New data uses new partitioning scheme
+```
+
+### Query Analysis - Partition Pruning
+```python
+# Explain plan to verify partition pruning
+query = """
+    SELECT COUNT(*)
+    FROM events
+    WHERE event_date >= '2025-10-01' AND event_date <= '2025-10-08'
+"""
+
+spark.sql(query).explain(mode="extended")
+
+# Look for "PartitionFilters" in explain output:
+# PartitionFilters: [isnotnull(event_date#123), (event_date#123 >= 2025-10-01), (event_date#123 <= 2025-10-08)]
+# PushedFilters: []
+# ReadSchema: struct<...>
+# PartitionCount: 8 out of 365 (only 8 partitions scanned)
+```
+
+### Monitoring Partition Health
+```python
+from pyspark.sql.functions import count, sum as _sum, avg, min as _min, max as _max
+
+# Analyze partition distribution
+partition_stats = spark.sql("""
+    SELECT
+        event_date,
+        COUNT(*) as record_count,
+        COUNT(DISTINCT user_id) as unique_users
+    FROM events
+    GROUP BY event_date
+    ORDER BY event_date DESC
+""")
+
+partition_stats.show(30)
+
+# Detect skewed partitions
+partition_stats.agg(
+    avg("record_count").alias("avg_records"),
+    _min("record_count").alias("min_records"),
+    _max("record_count").alias("max_records")
+).show()
+
+# File-level partition analysis (Delta Lake)
+spark.sql("""
+    SELECT
+        partition,
+        COUNT(*) as file_count,
+        SUM(size) / 1024 / 1024 as total_size_mb,
+        AVG(size) / 1024 / 1024 as avg_file_size_mb
+    FROM (
+        SELECT
+            partition,
+            size
+        FROM delta_table_files('s3://data-lake/events/')
+    )
+    GROUP BY partition
+    ORDER BY total_size_mb DESC
+""").show()
+```
+
+## References
+- Delta Lake: Partitioning Best Practices
+- Apache Iceberg: Partitioning and Evolution
+- Apache Hudi: Partition Management
+- AWS S3: Optimizing Performance
+- Databricks: Partitioning Guidance

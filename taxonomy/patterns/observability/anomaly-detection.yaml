@@ -1,0 +1,853 @@
+---
+uid: pat-anomaly-detection
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [observability, monitoring, anomaly, outliers, quality, ml]
+---
+
+# Anomaly Detection
+
+## Intent
+Automatically identify unusual patterns, outliers, and anomalies in data metrics such as volume spikes, value ranges, and statistical distributions to detect data quality issues and pipeline failures.
+
+## Context
+- Data volumes fluctuate unexpectedly due to pipeline issues or business events
+- Outlier values indicate data quality problems or fraud
+- Sudden changes in data patterns signal upstream failures
+- Manual threshold-based monitoring misses subtle anomalies
+- Business metrics have complex seasonality and trends
+
+## Problem
+How do we automatically detect abnormal data patterns that deviate from expected behavior, distinguishing between legitimate business changes and data quality issues, without requiring manual threshold tuning?
+
+## Forces
+- **Seasonality vs. Anomalies**: Weekly/monthly patterns vs. true anomalies
+- **Sensitivity Tuning**: False positives vs. missed anomalies
+- **Context Dependency**: What's anomalous depends on historical patterns
+- **Multivariate Correlations**: Anomalies may span multiple metrics
+- **Latency Requirements**: Real-time vs. batch anomaly detection
+- **Explainability**: Alerts need actionable context, not just scores
+
+## Solution
+Implement statistical and machine learning-based anomaly detection across multiple dimensions: volume-based anomalies (row count spikes/drops), value-based anomalies (outliers, range violations), and pattern-based anomalies (distributional shifts, correlation breaks). Use adaptive baselines that account for trends and seasonality.
+
+### Core Components
+
+**1. Anomaly Metadata Schema**
+```sql
+-- Track detected anomalies
+CREATE TABLE data_anomalies (
+  id BIGSERIAL PRIMARY KEY,
+  dataset_id VARCHAR(255) NOT NULL,
+  column_name VARCHAR(255),
+  detected_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  anomaly_type VARCHAR(50) NOT NULL, -- 'volume_spike', 'outlier', 'pattern_break', etc.
+  severity VARCHAR(20), -- 'info', 'warning', 'critical'
+
+  -- Anomaly details
+  observed_value DECIMAL,
+  expected_value DECIMAL,
+  expected_range_min DECIMAL,
+  expected_range_max DECIMAL,
+  anomaly_score DECIMAL(10, 6), -- 0-1 or z-score
+  confidence DECIMAL(5, 2), -- 0-100%
+
+  -- Context
+  detection_method VARCHAR(50), -- 'z_score', 'iqr', 'isolation_forest', etc.
+  baseline_period_start TIMESTAMP,
+  baseline_period_end TIMESTAMP,
+  context JSONB, -- Additional context (seasonality, trend, etc.)
+
+  -- Response
+  acknowledged BOOLEAN DEFAULT FALSE,
+  acknowledged_by VARCHAR(255),
+  acknowledged_at TIMESTAMP,
+  resolution_notes TEXT
+);
+
+CREATE INDEX idx_anomaly_detection ON data_anomalies(
+  dataset_id, detected_at DESC
+);
+
+CREATE INDEX idx_unacknowledged_anomalies ON data_anomalies(acknowledged)
+WHERE acknowledged = FALSE;
+
+-- Store baseline statistics for anomaly detection
+CREATE TABLE anomaly_baselines (
+  id BIGSERIAL PRIMARY KEY,
+  dataset_id VARCHAR(255) NOT NULL,
+  metric_name VARCHAR(255) NOT NULL,
+  column_name VARCHAR(255),
+  baseline_period_start DATE NOT NULL,
+  baseline_period_end DATE NOT NULL,
+
+  -- Statistical baselines
+  mean DECIMAL,
+  std DECIMAL,
+  median DECIMAL,
+  percentile_5 DECIMAL,
+  percentile_95 DECIMAL,
+  min DECIMAL,
+  max DECIMAL,
+
+  -- Time series components (if applicable)
+  trend_component JSONB,
+  seasonal_component JSONB,
+  residual_std DECIMAL,
+
+  -- Metadata
+  sample_size INTEGER,
+  last_updated TIMESTAMP WITH TIME ZONE,
+
+  UNIQUE(dataset_id, metric_name, column_name, baseline_period_end)
+);
+```
+
+**2. Anomaly Detection Configuration**
+```yaml
+anomaly_detection:
+  dataset: ds-orders-silver
+
+  # Volume-based anomaly detection
+  volume_monitoring:
+    enabled: true
+    metric: row_count
+    detection_methods:
+      - type: z_score
+        threshold: 3.0  # Standard deviations
+        lookback_days: 30
+
+      - type: iqr
+        multiplier: 1.5  # IQR multiplier for outliers
+        lookback_days: 30
+
+      - type: prophet  # Facebook Prophet for seasonality
+        uncertainty_interval: 0.95
+        growth: linear
+
+    seasonality:
+      daily: true
+      weekly: true
+      yearly: false
+
+    severity_rules:
+      - condition: "deviation > 50%"
+        severity: critical
+      - condition: "deviation > 30%"
+        severity: warning
+
+  # Value-based anomaly detection (outliers)
+  outlier_detection:
+    enabled: true
+    columns:
+      - name: order_amount
+        methods:
+          - type: z_score
+            threshold: 3.5
+
+          - type: iqr
+            multiplier: 2.0
+
+          - type: isolation_forest
+            contamination: 0.01  # Expected outlier rate
+
+      - name: discount_percent
+        methods:
+          - type: range_check
+            min: 0
+            max: 100
+
+          - type: percentile
+            min_percentile: 0.1
+            max_percentile: 99.9
+
+  # Pattern-based anomaly detection
+  pattern_monitoring:
+    enabled: true
+    columns:
+      - customer_segment
+      - payment_method
+      - order_status
+
+    methods:
+      - type: frequency_shift
+        threshold: 0.20  # 20% change in category frequency
+
+      - type: new_value_alert
+        action: warning
+
+      - type: missing_value_alert
+        action: critical
+
+  # Multivariate anomaly detection
+  multivariate:
+    enabled: true
+    feature_sets:
+      - name: order_metrics
+        columns: [order_amount, discount_percent, item_count]
+        method: isolation_forest
+        contamination: 0.01
+
+      - name: customer_behavior
+        columns: [orders_per_customer, avg_order_value, days_since_last_order]
+        method: local_outlier_factor
+        n_neighbors: 20
+
+  # Alert configuration
+  alerts:
+    critical_anomalies:
+      channels: [slack, pagerduty]
+      throttle_minutes: 30
+
+    warning_anomalies:
+      channels: [slack]
+      throttle_hours: 6
+```
+
+**3. Statistical Anomaly Detection**
+```python
+import numpy as np
+import pandas as pd
+from dataclasses import dataclass
+from typing import List, Dict, Tuple, Optional
+from datetime import datetime, timedelta
+from scipy import stats
+
+@dataclass
+class Anomaly:
+    metric_name: str
+    column_name: Optional[str]
+    observed_value: float
+    expected_value: float
+    expected_range: Tuple[float, float]
+    anomaly_score: float
+    severity: str
+    detection_method: str
+    timestamp: datetime
+    context: Dict
+
+class StatisticalAnomalyDetector:
+    def __init__(self, baseline_df: pd.DataFrame, config: dict):
+        self.baseline_df = baseline_df
+        self.config = config
+        self.baseline_stats = self._compute_baselines()
+
+    def _compute_baselines(self) -> Dict:
+        """Compute statistical baselines from historical data"""
+        stats_dict = {}
+
+        for col in self.baseline_df.columns:
+            if pd.api.types.is_numeric_dtype(self.baseline_df[col]):
+                col_data = self.baseline_df[col].dropna()
+
+                stats_dict[col] = {
+                    'mean': col_data.mean(),
+                    'std': col_data.std(),
+                    'median': col_data.median(),
+                    'q1': col_data.quantile(0.25),
+                    'q3': col_data.quantile(0.75),
+                    'p5': col_data.quantile(0.05),
+                    'p95': col_data.quantile(0.95),
+                    'min': col_data.min(),
+                    'max': col_data.max(),
+                    'iqr': col_data.quantile(0.75) - col_data.quantile(0.25)
+                }
+
+        return stats_dict
+
+    def detect_z_score_anomalies(
+        self,
+        metric_name: str,
+        current_value: float,
+        threshold: float = 3.0
+    ) -> Optional[Anomaly]:
+        """Detect anomalies using z-score method"""
+
+        if metric_name not in self.baseline_stats:
+            return None
+
+        baseline = self.baseline_stats[metric_name]
+        mean = baseline['mean']
+        std = baseline['std']
+
+        if std == 0:
+            return None
+
+        # Calculate z-score
+        z_score = (current_value - mean) / std
+
+        if abs(z_score) > threshold:
+            # Determine severity based on z-score magnitude
+            if abs(z_score) > 4.0:
+                severity = 'critical'
+            elif abs(z_score) > 3.5:
+                severity = 'warning'
+            else:
+                severity = 'info'
+
+            return Anomaly(
+                metric_name=metric_name,
+                column_name=None,
+                observed_value=current_value,
+                expected_value=mean,
+                expected_range=(mean - threshold * std, mean + threshold * std),
+                anomaly_score=abs(z_score),
+                severity=severity,
+                detection_method='z_score',
+                timestamp=datetime.utcnow(),
+                context={'z_score': z_score, 'threshold': threshold}
+            )
+
+        return None
+
+    def detect_iqr_anomalies(
+        self,
+        metric_name: str,
+        current_value: float,
+        multiplier: float = 1.5
+    ) -> Optional[Anomaly]:
+        """Detect anomalies using IQR (Interquartile Range) method"""
+
+        if metric_name not in self.baseline_stats:
+            return None
+
+        baseline = self.baseline_stats[metric_name]
+        q1 = baseline['q1']
+        q3 = baseline['q3']
+        iqr = baseline['iqr']
+
+        lower_bound = q1 - multiplier * iqr
+        upper_bound = q3 + multiplier * iqr
+
+        if current_value < lower_bound or current_value > upper_bound:
+            # Calculate how far outside bounds
+            if current_value < lower_bound:
+                deviation = (lower_bound - current_value) / iqr
+            else:
+                deviation = (current_value - upper_bound) / iqr
+
+            severity = 'critical' if deviation > 2 else 'warning'
+
+            return Anomaly(
+                metric_name=metric_name,
+                column_name=None,
+                observed_value=current_value,
+                expected_value=baseline['median'],
+                expected_range=(lower_bound, upper_bound),
+                anomaly_score=deviation,
+                severity=severity,
+                detection_method='iqr',
+                timestamp=datetime.utcnow(),
+                context={'iqr_multiplier': multiplier, 'deviation': deviation}
+            )
+
+        return None
+
+    def detect_value_outliers(
+        self,
+        column_name: str,
+        values: pd.Series,
+        method: str = 'z_score',
+        threshold: float = 3.0
+    ) -> List[Tuple[int, float, float]]:
+        """Detect outliers in a column of values"""
+
+        outliers = []
+
+        if method == 'z_score':
+            mean = values.mean()
+            std = values.std()
+
+            if std == 0:
+                return outliers
+
+            z_scores = np.abs((values - mean) / std)
+            outlier_mask = z_scores > threshold
+
+            for idx in values[outlier_mask].index:
+                outliers.append((idx, values[idx], z_scores[idx]))
+
+        elif method == 'iqr':
+            q1 = values.quantile(0.25)
+            q3 = values.quantile(0.75)
+            iqr = q3 - q1
+
+            lower_bound = q1 - 1.5 * iqr
+            upper_bound = q3 + 1.5 * iqr
+
+            outlier_mask = (values < lower_bound) | (values > upper_bound)
+
+            for idx in values[outlier_mask].index:
+                score = max(
+                    abs(values[idx] - lower_bound) / iqr if values[idx] < lower_bound else 0,
+                    abs(values[idx] - upper_bound) / iqr if values[idx] > upper_bound else 0
+                )
+                outliers.append((idx, values[idx], score))
+
+        return outliers
+```
+
+**4. Machine Learning-Based Anomaly Detection**
+```python
+from sklearn.ensemble import IsolationForest
+from sklearn.neighbors import LocalOutlierFactor
+from sklearn.preprocessing import StandardScaler
+
+class MLAnomalyDetector:
+    def __init__(self, contamination: float = 0.01):
+        self.contamination = contamination
+        self.scaler = StandardScaler()
+        self.model = None
+
+    def fit_isolation_forest(self, training_data: pd.DataFrame) -> 'MLAnomalyDetector':
+        """Train Isolation Forest on baseline data"""
+
+        # Standardize features
+        X_scaled = self.scaler.fit_transform(training_data)
+
+        # Train Isolation Forest
+        self.model = IsolationForest(
+            contamination=self.contamination,
+            random_state=42,
+            n_estimators=100
+        )
+        self.model.fit(X_scaled)
+
+        return self
+
+    def detect_anomalies(
+        self,
+        current_data: pd.DataFrame
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Detect anomalies in current data"""
+
+        if self.model is None:
+            raise ValueError("Model not trained. Call fit_isolation_forest first.")
+
+        # Standardize current data
+        X_scaled = self.scaler.transform(current_data)
+
+        # Predict anomalies (-1 = anomaly, 1 = normal)
+        predictions = self.model.predict(X_scaled)
+
+        # Get anomaly scores (lower = more anomalous)
+        scores = self.model.score_samples(X_scaled)
+
+        # Convert to anomaly flags
+        is_anomaly = predictions == -1
+
+        return is_anomaly, scores
+
+    def fit_local_outlier_factor(
+        self,
+        training_data: pd.DataFrame,
+        n_neighbors: int = 20
+    ) -> 'MLAnomalyDetector':
+        """Train Local Outlier Factor detector"""
+
+        X_scaled = self.scaler.fit_transform(training_data)
+
+        self.model = LocalOutlierFactor(
+            n_neighbors=n_neighbors,
+            contamination=self.contamination,
+            novelty=True  # For predicting on new data
+        )
+        self.model.fit(X_scaled)
+
+        return self
+```
+
+**5. Volume Anomaly Detection with Seasonality**
+```python
+from typing import Optional
+import pandas as pd
+
+class VolumeAnomalyDetector:
+    def __init__(self, historical_counts: pd.DataFrame):
+        """
+        Args:
+            historical_counts: DataFrame with datetime index and 'count' column
+        """
+        self.historical_counts = historical_counts
+        self._decompose_time_series()
+
+    def _decompose_time_series(self):
+        """Decompose time series into trend, seasonal, and residual components"""
+        from statsmodels.tsa.seasonal import seasonal_decompose
+
+        # Ensure datetime index
+        if not isinstance(self.historical_counts.index, pd.DatetimeIndex):
+            self.historical_counts.index = pd.to_datetime(self.historical_counts.index)
+
+        # Decompose (assumes daily frequency)
+        decomposition = seasonal_decompose(
+            self.historical_counts['count'],
+            model='additive',
+            period=7  # Weekly seasonality
+        )
+
+        self.trend = decomposition.trend
+        self.seasonal = decomposition.seasonal
+        self.residual = decomposition.resid
+
+        # Calculate residual statistics
+        self.residual_mean = self.residual.mean()
+        self.residual_std = self.residual.std()
+
+    def detect_volume_anomaly(
+        self,
+        current_date: datetime,
+        current_count: int,
+        threshold_std: float = 3.0
+    ) -> Optional[Anomaly]:
+        """Detect if current volume is anomalous accounting for trend and seasonality"""
+
+        # Get expected count based on trend and seasonality
+        # Use last known trend value if current date is beyond training data
+        if current_date in self.trend.index:
+            expected_trend = self.trend[current_date]
+        else:
+            expected_trend = self.trend.iloc[-1]
+
+        # Get seasonal component for this day of week
+        day_of_week = current_date.dayofweek
+        seasonal_pattern = self.seasonal.groupby(self.seasonal.index.dayofweek).mean()
+        expected_seasonal = seasonal_pattern.iloc[day_of_week] if day_of_week in seasonal_pattern.index else 0
+
+        # Expected count = trend + seasonal
+        expected_count = expected_trend + expected_seasonal
+
+        # Calculate residual for current observation
+        current_residual = current_count - expected_count
+
+        # Check if residual is anomalous
+        if abs(current_residual) > threshold_std * self.residual_std:
+            z_score = current_residual / self.residual_std
+
+            severity = 'critical' if abs(z_score) > 4 else 'warning'
+
+            return Anomaly(
+                metric_name='row_count',
+                column_name=None,
+                observed_value=current_count,
+                expected_value=expected_count,
+                expected_range=(
+                    expected_count - threshold_std * self.residual_std,
+                    expected_count + threshold_std * self.residual_std
+                ),
+                anomaly_score=abs(z_score),
+                severity=severity,
+                detection_method='seasonal_decomposition',
+                timestamp=current_date,
+                context={
+                    'trend': expected_trend,
+                    'seasonal': expected_seasonal,
+                    'residual': current_residual,
+                    'z_score': z_score
+                }
+            )
+
+        return None
+```
+
+## Structure
+
+### End-to-End Anomaly Detection Pipeline
+```python
+from typing import List
+from dataclasses import asdict
+
+def run_anomaly_detection_pipeline(
+    dataset_id: str,
+    current_df: pd.DataFrame,
+    config: dict
+) -> List[Anomaly]:
+    """Complete anomaly detection workflow"""
+
+    anomalies = []
+
+    # 1. Volume anomaly detection
+    if config.get('volume_monitoring', {}).get('enabled'):
+        current_count = len(current_df)
+        historical_counts = load_historical_counts(dataset_id, lookback_days=30)
+
+        volume_detector = VolumeAnomalyDetector(historical_counts)
+        volume_anomaly = volume_detector.detect_volume_anomaly(
+            current_date=datetime.utcnow(),
+            current_count=current_count,
+            threshold_std=config['volume_monitoring'].get('threshold', 3.0)
+        )
+
+        if volume_anomaly:
+            anomalies.append(volume_anomaly)
+
+    # 2. Value-based outlier detection
+    if config.get('outlier_detection', {}).get('enabled'):
+        baseline_df = load_baseline_data(dataset_id, lookback_days=30)
+        stat_detector = StatisticalAnomalyDetector(baseline_df, config)
+
+        for col_config in config['outlier_detection']['columns']:
+            col_name = col_config['name']
+            if col_name not in current_df.columns:
+                continue
+
+            # Detect outliers in current data
+            for method_config in col_config['methods']:
+                method = method_config['type']
+
+                if method == 'z_score':
+                    outliers = stat_detector.detect_value_outliers(
+                        col_name,
+                        current_df[col_name],
+                        method='z_score',
+                        threshold=method_config.get('threshold', 3.0)
+                    )
+
+                    # Log top outliers
+                    for idx, value, score in outliers[:10]:  # Top 10
+                        anomalies.append(Anomaly(
+                            metric_name=f'{col_name}_outlier',
+                            column_name=col_name,
+                            observed_value=value,
+                            expected_value=baseline_df[col_name].mean(),
+                            expected_range=(
+                                baseline_df[col_name].mean() - 3 * baseline_df[col_name].std(),
+                                baseline_df[col_name].mean() + 3 * baseline_df[col_name].std()
+                            ),
+                            anomaly_score=score,
+                            severity='warning',
+                            detection_method='z_score',
+                            timestamp=datetime.utcnow(),
+                            context={'row_index': idx}
+                        ))
+
+    # 3. Multivariate anomaly detection
+    if config.get('multivariate', {}).get('enabled'):
+        for feature_set in config['multivariate']['feature_sets']:
+            columns = feature_set['columns']
+            if not all(col in current_df.columns for col in columns):
+                continue
+
+            baseline_df = load_baseline_data(dataset_id, lookback_days=30)
+
+            ml_detector = MLAnomalyDetector(
+                contamination=feature_set.get('contamination', 0.01)
+            )
+
+            # Train on baseline
+            ml_detector.fit_isolation_forest(baseline_df[columns])
+
+            # Detect in current data
+            is_anomaly, scores = ml_detector.detect_anomalies(current_df[columns])
+
+            # Log anomalous rows
+            anomaly_indices = np.where(is_anomaly)[0]
+            for idx in anomaly_indices[:20]:  # Top 20
+                anomalies.append(Anomaly(
+                    metric_name=f"multivariate_{feature_set['name']}",
+                    column_name=','.join(columns),
+                    observed_value=scores[idx],
+                    expected_value=0.0,
+                    expected_range=(-0.5, 0.5),
+                    anomaly_score=abs(scores[idx]),
+                    severity='warning',
+                    detection_method='isolation_forest',
+                    timestamp=datetime.utcnow(),
+                    context={'row_index': int(idx), 'feature_set': feature_set['name']}
+                ))
+
+    # 4. Store anomalies in metadata store
+    for anomaly in anomalies:
+        store_anomaly(dataset_id, anomaly)
+
+    # 5. Send alerts for critical anomalies
+    critical_anomalies = [a for a in anomalies if a.severity == 'critical']
+    if critical_anomalies:
+        send_anomaly_alerts(dataset_id, critical_anomalies, config)
+
+    return anomalies
+```
+
+## Consequences
+
+### Benefits
+- **Automated Detection**: No manual threshold tuning required
+- **Early Warning**: Detect issues before human observation
+- **Adaptive**: Accounts for trends, seasonality, and natural variation
+- **Comprehensive**: Multiple detection methods catch different anomaly types
+- **Actionable**: Provides context for investigation and resolution
+
+### Drawbacks
+- **False Positives**: Legitimate unusual events trigger alerts
+- **Computational Cost**: ML models expensive on large datasets
+- **Baseline Dependency**: Quality depends on representative training data
+- **Interpretability**: ML anomaly scores less intuitive than simple thresholds
+- **Tuning Complexity**: Multiple hyperparameters to configure
+
+## Applicability
+
+**Use when**:
+- Data has complex patterns (seasonality, trends)
+- Manual thresholding is impractical
+- Early detection of quality issues is critical
+- Historical data provides meaningful baselines
+- Cost of false negatives exceeds cost of false positives
+
+**Avoid when**:
+- Data patterns are completely unpredictable
+- Simple threshold-based monitoring suffices
+- No historical baseline available
+- Alert fatigue is already a problem
+
+## Required Traits
+- **Historical Baselines**: Representative training data
+- **Statistical/ML Libraries**: Tools for anomaly detection
+- **Metadata Storage**: Track anomalies and baselines
+- **Alert System**: Notify stakeholders of anomalies
+
+## Related Patterns
+- **Complements**: `pat-drift-detection`, `pat-freshness-check`
+- **Requires**: Statistical profiling, time series analysis
+- **Enables**: Proactive data quality management
+- **Alternative**: Manual threshold-based monitoring
+
+## Tradeoffs
+| Aspect | ML-Based | Statistical | Threshold-Based |
+|--------|----------|------------|-----------------|
+| Setup Complexity | High | Medium | Low |
+| Adaptiveness | High | Medium | Low |
+| Interpretability | Low | Medium | High |
+| False Positives | Medium | Medium | High/Low |
+| Computation Cost | High | Medium | Low |
+
+## Checks
+```yaml
+checks:
+  - id: chk-anomaly-detection-enabled
+    type: configuration
+    description: Critical datasets should have anomaly detection
+    severity: warning
+    scope: production datasets
+
+  - id: chk-baseline-recent
+    type: validation
+    description: Anomaly baselines should be updated regularly
+    severity: warning
+    max_age_days: 30
+
+  - id: chk-detection-methods-configured
+    type: presence
+    description: At least one detection method must be configured
+    severity: error
+```
+
+## Metrics to Watch
+- `anomalies_detected_total` (counter) - Total anomalies detected
+- `anomaly_score_distribution` (histogram) - Distribution of anomaly scores
+- `false_positive_rate` (gauge) - Estimated false positive rate
+- `anomaly_detection_duration_seconds` (histogram) - Detection performance
+- `unacknowledged_anomalies_count` (gauge) - Pending anomalies
+- `anomaly_detection_coverage` (gauge) - Percentage of datasets monitored
+
+## Known Uses
+- **Fraud Detection**: Identify unusual transaction patterns
+- **Infrastructure Monitoring**: Detect traffic spikes and system anomalies
+- **Quality Assurance**: Catch data pipeline failures early
+- **Business Intelligence**: Alert on unexpected metric changes
+- **IoT Monitoring**: Identify sensor malfunctions and unusual readings
+
+## Implementation Examples
+
+### Airflow Anomaly Detection Task
+```python
+from airflow.decorators import task
+
+@task
+def detect_anomalies(dataset_id: str, **context):
+    """Airflow task for anomaly detection"""
+
+    # Load current data
+    df = context['task_instance'].xcom_pull(task_ids='load_data')
+
+    # Load configuration
+    config = load_anomaly_config(dataset_id)
+
+    # Run detection
+    anomalies = run_anomaly_detection_pipeline(dataset_id, df, config)
+
+    # Return summary
+    return {
+        'total_anomalies': len(anomalies),
+        'critical_anomalies': sum(1 for a in anomalies if a.severity == 'critical'),
+        'warning_anomalies': sum(1 for a in anomalies if a.severity == 'warning')
+    }
+```
+
+### Prophet-Based Volume Monitoring
+```python
+from fbprophet import Prophet
+
+def detect_volume_anomaly_with_prophet(
+    historical_df: pd.DataFrame,
+    current_count: int,
+    current_date: datetime
+) -> Optional[Anomaly]:
+    """Use Facebook Prophet for volume anomaly detection"""
+
+    # Prepare data for Prophet
+    prophet_df = historical_df.reset_index()
+    prophet_df.columns = ['ds', 'y']
+
+    # Train model
+    model = Prophet(
+        yearly_seasonality=True,
+        weekly_seasonality=True,
+        daily_seasonality=False,
+        uncertainty_samples=1000
+    )
+    model.fit(prophet_df)
+
+    # Create future dataframe for current date
+    future = pd.DataFrame({'ds': [current_date]})
+    forecast = model.predict(future)
+
+    # Extract prediction and uncertainty interval
+    expected = forecast['yhat'].iloc[0]
+    lower_bound = forecast['yhat_lower'].iloc[0]
+    upper_bound = forecast['yhat_upper'].iloc[0]
+
+    # Check if current count is outside prediction interval
+    if current_count < lower_bound or current_count > upper_bound:
+        deviation_pct = abs(current_count - expected) / expected * 100
+
+        severity = 'critical' if deviation_pct > 50 else 'warning'
+
+        return Anomaly(
+            metric_name='row_count',
+            column_name=None,
+            observed_value=current_count,
+            expected_value=expected,
+            expected_range=(lower_bound, upper_bound),
+            anomaly_score=deviation_pct,
+            severity=severity,
+            detection_method='prophet',
+            timestamp=current_date,
+            context={
+                'deviation_percent': deviation_pct,
+                'confidence_interval': 95
+            }
+        )
+
+    return None
+```
+
+## References
+- "Isolation Forest" (Liu, Ting, Zhou, 2008)
+- "LOF: Identifying Density-Based Local Outliers" (Breunig et al., 2000)
+- Facebook Prophet: https://facebook.github.io/prophet/
+- "Outlier Detection: A Survey" (Hodge & Austin, 2004)
+- AWS CloudWatch Anomaly Detection
+- Datadog Anomaly Detection Monitors

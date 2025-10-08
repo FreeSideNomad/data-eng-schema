@@ -1,0 +1,108 @@
+---
+uid: pat-deduplication
+name: Deduplication
+category: core
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Remove or identify duplicate records based on business keys to ensure data quality and correct counts in downstream analytics.
+
+context: |
+  Duplicate records arise from at-least-once delivery guarantees in streaming systems, retried batch jobs, source system bugs, or CDC capturing both initial state and subsequent changes. Deduplication is essential for maintaining accurate aggregations, preventing double-billing, and ensuring data quality.
+
+problem: |
+  Duplicate records corrupt analytics (inflated counts, wrong sums), violate business constraints (duplicate orders, payments), and waste storage. Without deduplication, downstream consumers cannot trust data accuracy.
+
+forces:
+  - Must define "duplicate" precisely (exact match? key-based? time-windowed?).
+  - Deduplication can be expensive at scale (requires shuffle/join).
+  - Timing matters: dedupe at ingestion vs. serving affects latency and complexity.
+  - State size for tracking seen records can grow unbounded.
+
+solution: |
+  Choose a deduplication strategy based on requirements:
+
+  **Exact Deduplication** (full row hash):
+  - Hash entire record and drop if hash exists.
+  - Use cases: idempotent writes, log deduplication.
+
+  **Key-Based Deduplication**:
+  - Define composite key (e.g., order_id + timestamp).
+  - Keep first or last occurrence based on business logic.
+  - Use window functions (ROW_NUMBER() OVER PARTITION BY key ORDER BY timestamp).
+
+  **Time-Windowed Deduplication**:
+  - Dedupe within sliding or tumbling window (e.g., last 1 hour).
+  - Reduces state size at cost of missing old duplicates.
+
+  **Merge/Upsert**:
+  - Use MERGE INTO or INSERT ... ON CONFLICT.
+  - Automatically dedupes on primary key.
+
+structure:
+  - Input: Stream or batch of records (may contain duplicates).
+  - Dedup Logic: Group by key, rank by timestamp/sequence, select first/last.
+  - State Store: Optional persistent dedup cache (for streaming).
+  - Output: Deduplicated dataset.
+
+consequences:
+  benefits:
+    - Accurate counts and aggregations in downstream analytics.
+    - Prevents duplicate transactions (orders, payments, events).
+    - Improves data quality and consumer trust.
+  drawbacks:
+    - Adds processing latency (shuffle, sort, window operations).
+    - Requires defining business keys correctly.
+    - State management for streaming dedup can be complex.
+    - May need to handle late arrivals (duplicates arriving after window closes).
+
+applicability:
+  use_when:
+    - Source system produces duplicates (at-least-once delivery).
+    - Retrying batch jobs that partially succeeded.
+    - CDC captures both snapshot and incremental changes.
+    - Accurate counts are critical for business logic.
+  avoid_when:
+    - Source guarantees exactly-once delivery.
+    - Duplicates are acceptable and filtered downstream.
+    - Performance cost of deduplication exceeds tolerance.
+
+tradeoffs:
+  - latency: Medium to high (depends on dedup strategy)
+  - accuracy: High (eliminates duplicates)
+  - complexity: Medium (window functions, state management)
+  - cost: Medium (additional compute for shuffle/sort)
+
+required_traits:
+  - pat-idempotent
+
+must_have_checks:
+  - chk-duplicate-rate
+
+metrics_to_watch:
+  - duplicate_records_dropped
+  - duplicate_rate_percent
+  - dedup_processing_time
+
+known_uses:
+  - context: E-commerce order stream with Kafka at-least-once delivery.
+    outcome: Deduped on (order_id, event_time) using ROW_NUMBER(); eliminated 5% duplicates.
+  - context: CDC capturing database snapshots and incremental updates.
+    outcome: Merged on primary key using Delta Lake MERGE; prevented double-counting in fact tables.
+
+related_patterns:
+  - uid: pat-idempotent
+    relationship: implements
+  - uid: pat-merge-upsert
+    relationship: alternative
+  - uid: pat-exactly-once
+    relationship: complements
+
+references:
+  - title: "Streaming Systems"
+    author: "Tyler Akidau et al."
+    year: 2018
+    url: "https://www.oreilly.com/library/view/streaming-systems/9781491983867/"
+    relevance: "Discusses deduplication strategies in streaming pipelines."

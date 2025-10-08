@@ -1,0 +1,300 @@
+---
+uid: pat-schema-enforcement
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [governance, validation, schema-on-write, data-quality]
+---
+
+# Schema Enforcement
+
+## Intent
+Validate data against a defined schema at write time, rejecting malformed data before it enters the system.
+
+## Context
+- Raw data from various sources has inconsistent structure
+- Schema violations cause downstream pipeline failures
+- Data quality issues are cheaper to fix at ingestion than later
+- Need to balance schema rigidity with data evolution
+
+## Problem
+How do we ensure data quality and prevent schema violations from corrupting our data lake/warehouse while allowing legitimate schema evolution?
+
+## Forces
+- **Data Quality vs. Availability**: Strict enforcement may reject valid data during schema transitions
+- **Early vs. Late Validation**: Catch errors early (at write) or late (at read)
+- **Schema Evolution**: Schemas change over time; enforcement must adapt
+- **Performance**: Validation adds latency to write path
+
+## Solution
+Implement schema validation at data ingestion with configurable enforcement levels.
+
+### Enforcement Modes
+
+**1. Strict (Reject on Violation)**
+```yaml
+schema_enforcement:
+  mode: strict
+  schema_registry: confluent_schema_registry
+  schema_version: latest
+  on_violation: reject
+  dead_letter_queue: raw_data_errors
+```
+
+**2. Coerce (Attempt Type Conversion)**
+```yaml
+schema_enforcement:
+  mode: coerce
+  schema_file: schemas/orders_v2.json
+  type_coercion:
+    - from: string
+      to: integer
+      on_failure: null  # or reject, default
+
+    - from: string
+      to: timestamp
+      format: "yyyy-MM-dd HH:mm:ss"
+      on_failure: reject
+```
+
+**3. Project (Select Schema-Conforming Columns)**
+```yaml
+schema_enforcement:
+  mode: project
+  strategy: select_valid_columns
+  allow_extra_columns: true
+  allow_missing_columns: false  # Required columns must exist
+  fill_missing_with: null
+```
+
+## Structure
+
+### Ingest with Schema Validation
+```yaml
+pipelines:
+  - id: pip-ingest-orders
+    stages:
+      - id: stg-validate-schema
+        schema:
+          source: schema_registry
+          subject: orders-value
+          version: latest
+          enforcement: strict
+
+        validation:
+          - type: required_fields
+            fields: [order_id, customer_id, amount, timestamp]
+            action: reject
+
+          - type: data_types
+            strict: true
+            action: reject
+
+          - type: constraints
+            rules:
+              - column: amount
+                min: 0
+                action: reject
+
+              - column: email
+                regex: "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$"
+                action: warn  # Log but don't reject
+
+        error_handling:
+          invalid_records_table: bronze_errors
+          error_logging: true
+          alert_threshold: 100  # Alert if >100 errors/hour
+```
+
+### Schema Evolution Handling
+```yaml
+schema_evolution:
+  compatibility_mode: backward  # or forward, full, none
+
+  allowed_changes:
+    - add_optional_column
+    - widen_type  # int -> long, float -> double
+
+  blocked_changes:
+    - remove_column
+    - narrow_type
+    - change_column_name
+
+  migration_strategy:
+    - new_version: v3
+      transition_period_days: 30
+      accept_both: [v2, v3]  # During transition
+      validation: warn_on_v2  # Encourage upgrade
+```
+
+## Consequences
+
+### Benefits
+- **Data Quality**: Prevent malformed data from entering system
+- **Early Error Detection**: Catch issues at source, not in production pipelines
+- **Clear Contracts**: Schema acts as documentation and contract
+- **Reduced Debugging**: Fewer "unexpected null" or type errors downstream
+
+### Drawbacks
+- **Write Latency**: Validation adds overhead to ingestion
+- **False Rejections**: Overly strict schemas may reject valid edge cases
+- **Evolution Friction**: Schema changes require coordination
+- **Operational Overhead**: DLQ monitoring and error handling
+
+## Applicability
+
+**Use when**:
+- Data sources are untrusted or poorly controlled
+- Downstream pipelines cannot handle schema variations
+- Data quality SLAs are strict
+- Cost of bad data exceeds cost of validation
+
+**Avoid when**:
+- Exploratory data analysis (schema unknown)
+- Schema is highly dynamic and unpredictable
+- Schema-on-read approach is more appropriate (data lake bronze layer)
+
+## Required Traits
+- **Schema Registry**: Central storage for schema definitions
+- **Versioning**: Schemas must be versioned
+- **Error Handling**: DLQ for rejected records
+- **Monitoring**: Track validation failures
+
+## Related Patterns
+- **Complements**: `pat-contract-testing`, `pat-catalog-registration`
+- **Conflicts with**: `apn-schema-on-read-abuse`
+- **Enables**: `pat-data-contract`, `pat-quality-checks-defaults`
+
+## Tradeoffs
+
+| Mode | Data Quality | Flexibility | Performance | Error Handling |
+|------|--------------|-------------|-------------|----------------|
+| **Strict** | Highest | Lowest | Slowest | Reject all |
+| **Coerce** | Medium | Medium | Medium | Convert or reject |
+| **Project** | Medium | Highest | Fastest | Select valid |
+| **None (Schema-on-Read)** | Lowest | Highest | Fastest | Defer to read time |
+
+## Checks
+```yaml
+checks:
+  - id: chk-schema-defined
+    type: presence
+    description: Ingestion pipelines must reference a schema
+    severity: error
+
+  - id: chk-enforcement-mode
+    type: configuration
+    description: Schema enforcement mode must be specified
+    severity: warning
+
+  - id: chk-dlq-configured
+    type: presence
+    description: Strict enforcement requires DLQ for rejected records
+    severity: error
+    condition: enforcement_mode == 'strict'
+```
+
+## Metrics to Watch
+- `schema_validation_failures_total` (counter)
+- `schema_validation_duration_ms` (histogram)
+- `dlq_records_total` (counter)
+- `schema_version_used` (gauge) - Track version distribution
+- `type_coercion_failures_total` (counter)
+
+## Known Uses
+- **API Ingestion**: Validate JSON payloads against OpenAPI/JSON Schema
+- **Kafka Ingest**: Use Avro/Protobuf with Schema Registry enforcement
+- **File Upload**: Validate CSV headers and data types before loading
+- **CDC Streams**: Enforce expected table schema from source databases
+
+## Implementation Examples
+
+### PySpark with Schema Enforcement
+```python
+from pyspark.sql.types import StructType, StructField, StringType, IntegerType, TimestampType
+
+# Define strict schema
+orders_schema = StructType([
+    StructField("order_id", StringType(), nullable=False),
+    StructField("customer_id", StringType(), nullable=False),
+    StructField("amount", IntegerType(), nullable=False),
+    StructField("timestamp", TimestampType(), nullable=False)
+])
+
+# Read with enforcement (strict mode)
+df = spark.read \
+    .schema(orders_schema) \
+    .option("mode", "FAILFAST") \  # Reject on mismatch
+    .json("s3://raw/orders/")
+
+# Or use permissive mode with error column
+df_permissive = spark.read \
+    .schema(orders_schema) \
+    .option("mode", "PERMISSIVE") \
+    .option("columnNameOfCorruptRecord", "_corrupt_record") \
+    .json("s3://raw/orders/")
+
+# Route bad records to DLQ
+df_permissive.filter(col("_corrupt_record").isNotNull()) \
+    .write.mode("append") \
+    .saveAsTable("bronze_errors")
+```
+
+### Kafka with Avro Schema Registry
+```python
+from confluent_kafka import DeserializingConsumer
+from confluent_kafka.schema_registry import SchemaRegistryClient
+from confluent_kafka.schema_registry.avro import AvroDeserializer
+
+schema_registry_client = SchemaRegistryClient({'url': 'http://schema-registry:8081'})
+
+avro_deserializer = AvroDeserializer(
+    schema_registry_client,
+    schema_str=None  # Fetch from registry
+)
+
+consumer = DeserializingConsumer({
+    'bootstrap.servers': 'kafka:9092',
+    'group.id': 'orders-consumer',
+    'value.deserializer': avro_deserializer,
+    'auto.register.schemas': False  # Strict: only use registered schemas
+})
+
+# Automatically enforces schema on deserialization
+msg = consumer.poll(1.0)
+if msg.value() is not None:
+    # Valid data per schema
+    process(msg.value())
+```
+
+### Great Expectations Validation
+```python
+import great_expectations as ge
+
+def enforce_schema(df):
+    ge_df = ge.from_pandas(df)
+
+    # Required columns
+    ge_df.expect_table_columns_to_match_ordered_list([
+        "order_id", "customer_id", "amount", "timestamp"
+    ])
+
+    # Data types and constraints
+    ge_df.expect_column_values_to_be_of_type("order_id", "str")
+    ge_df.expect_column_values_to_not_be_null("order_id")
+    ge_df.expect_column_values_to_be_between("amount", min_value=0)
+
+    # Validate
+    validation_result = ge_df.validate()
+    if not validation_result.success:
+        raise SchemaValidationError(validation_result)
+
+    return df
+```
+
+## References
+- Apache Iceberg: Schema Evolution
+- Confluent Schema Registry: Schema Validation
+- Delta Lake: Schema Enforcement and Evolution

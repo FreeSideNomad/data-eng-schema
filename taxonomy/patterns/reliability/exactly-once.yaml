@@ -1,0 +1,417 @@
+---
+uid: pat-exactly-once
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [reliability, exactly-once, idempotency, transactions]
+---
+
+# Exactly-Once Processing
+
+## Intent
+Guarantee that each record is processed exactly once, even in the presence of failures, retries, and network partitions, preventing both data loss and duplication.
+
+## Context
+- Distributed data pipelines are subject to failures at any stage
+- At-least-once delivery is common in messaging systems (Kafka, SQS, etc.)
+- Retries and reprocessing can lead to duplicate records
+- Some use cases (financial transactions, billing, inventory) cannot tolerate duplicates
+- Network partitions can cause ambiguous operation outcomes
+- Different systems provide different delivery guarantees (at-most-once, at-least-once, exactly-once)
+
+## Problem
+How do we ensure that data is processed exactly once, avoiding both data loss (missed records) and data duplication (double-processing), when:
+- Messages may be delivered multiple times (at-least-once semantics)
+- Processing may fail partway through
+- Retries are necessary for reliability
+- Multiple concurrent consumers exist
+- Network failures create ambiguous outcomes
+
+## Forces
+- **Delivery Guarantees**: Most systems provide at-least-once, not exactly-once
+- **Idempotency**: Not all operations are naturally idempotent
+- **Performance**: Strong consistency checks add latency
+- **State Management**: Requires coordinating processing state with output writes
+- **Distributed Coordination**: Multiple consumers need to coordinate
+- **Failure Scenarios**: Must handle crashes, network partitions, timeouts
+
+## Solution
+Achieve exactly-once semantics through a combination of:
+
+1. **Idempotent Processing**: Make operations naturally idempotent or add deduplication
+2. **Transactional Writes**: Atomically commit processing state and output
+3. **Unique Record IDs**: Track processed records to detect duplicates
+4. **Checkpointing**: Maintain durable state of what has been processed
+
+### Three Approaches
+
+**Approach 1: Transactional Exactly-Once (Best)**
+Atomically commit both the processing state (checkpoint) and output in a single transaction.
+
+**Approach 2: Idempotent Producer (Good)**
+Deduplicate at write time using unique keys; operations are safe to retry.
+
+**Approach 3: Explicit Deduplication (Fallback)**
+Track processed IDs in external state store; check before processing.
+
+## Structure
+
+### Transactional Exactly-Once Architecture
+```
+Producer → Message Queue → Consumer → [Transaction: Process + Checkpoint + Write Output]
+                                              ↓
+                                      Transactional Store
+```
+
+### Components
+- **Source System**: Assigns unique ID to each message/event
+- **Message Queue**: Delivers messages with at-least-once semantics
+- **Consumer**: Processes message and writes output
+- **State Store**: Tracks processed message IDs or offsets
+- **Transaction Coordinator**: Ensures atomic commit of state + output
+- **Output Sink**: Receives processed results
+
+## Implementation Examples
+
+### Kafka Exactly-Once with Flink
+```java
+// Flink job with exactly-once checkpointing
+StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+
+// Enable exactly-once checkpointing
+env.enableCheckpointing(60000, CheckpointingMode.EXACTLY_ONCE);
+env.getCheckpointConfig().setMinPauseBetweenCheckpoints(30000);
+env.getCheckpointConfig().setCheckpointTimeout(600000);
+
+// Kafka source with exactly-once guarantees
+KafkaSource<Order> source = KafkaSource.<Order>builder()
+    .setBootstrapServers("localhost:9092")
+    .setTopics("orders")
+    .setDeserializer(new OrderDeserializer())
+    .setProperty("isolation.level", "read_committed")  // Only read committed
+    .build();
+
+// Kafka sink with transactional writes
+KafkaSink<OrderResult> sink = KafkaSink.<OrderResult>builder()
+    .setBootstrapServers("localhost:9092")
+    .setRecordSerializer(new OrderResultSerializer())
+    .setDeliveryGuarantee(DeliveryGuarantee.EXACTLY_ONCE)
+    .setTransactionalIdPrefix("order-processor-")
+    .build();
+
+env.fromSource(source, WatermarkStrategy.noWatermarks(), "Kafka Source")
+    .map(order -> processOrder(order))
+    .sinkTo(sink);
+
+env.execute("Exactly-Once Order Processing");
+```
+
+### Spark Structured Streaming with Delta Lake
+```python
+from pyspark.sql import SparkSession
+from delta import *
+
+spark = SparkSession.builder \
+    .appName("ExactlyOnceProcessing") \
+    .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension") \
+    .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog") \
+    .getOrCreate()
+
+# Read from Kafka with checkpointing
+df = spark.readStream \
+    .format("kafka") \
+    .option("kafka.bootstrap.servers", "localhost:9092") \
+    .option("subscribe", "orders") \
+    .option("startingOffsets", "earliest") \
+    .load()
+
+# Process data
+processed = df.selectExpr("CAST(value AS STRING)") \
+    .select(from_json(col("value"), schema).alias("data")) \
+    .select("data.*") \
+    .withColumn("processed_at", current_timestamp())
+
+# Write to Delta Lake with exactly-once guarantees
+query = processed.writeStream \
+    .format("delta") \
+    .outputMode("append") \
+    .option("checkpointLocation", "/tmp/checkpoint/orders") \
+    .option("idempotentWrites", "true") \
+    .start("/data/orders_processed")
+
+query.awaitTermination()
+```
+
+### Manual Deduplication with PostgreSQL
+```python
+import psycopg2
+from contextlib import contextmanager
+
+@contextmanager
+def transaction(conn):
+    """Context manager for database transactions"""
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+def process_message_exactly_once(message):
+    """
+    Process message with exactly-once guarantees using DB transaction.
+    """
+    message_id = message['id']
+
+    conn = psycopg2.connect(database="mydb")
+
+    with transaction(conn):
+        cursor = conn.cursor()
+
+        # Try to insert message ID into processed table
+        # If it already exists, the INSERT will fail (UNIQUE constraint)
+        try:
+            cursor.execute(
+                """
+                INSERT INTO processed_messages (message_id, processed_at)
+                VALUES (%s, NOW())
+                """,
+                (message_id,)
+            )
+        except psycopg2.IntegrityError:
+            # Already processed, skip
+            print(f"Message {message_id} already processed, skipping")
+            return
+
+        # Process the message and write output
+        result = process_message(message)
+
+        cursor.execute(
+            """
+            INSERT INTO orders (order_id, customer_id, amount, created_at)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (result['order_id'], result['customer_id'], result['amount'], result['created_at'])
+        )
+
+        # Both operations committed atomically
+```
+
+### Schema: Deduplication Table
+```sql
+-- Track processed messages for exactly-once semantics
+CREATE TABLE processed_messages (
+    message_id VARCHAR(255) PRIMARY KEY,
+    processed_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    source_system VARCHAR(100),
+    partition_key VARCHAR(100)
+);
+
+-- Index for cleanup queries
+CREATE INDEX idx_processed_messages_timestamp
+ON processed_messages(processed_at);
+
+-- Cleanup job (archive old entries to prevent unbounded growth)
+-- Run periodically (e.g., daily)
+DELETE FROM processed_messages
+WHERE processed_at < NOW() - INTERVAL '30 days';
+```
+
+### AWS Lambda with DynamoDB Deduplication
+```python
+import boto3
+import json
+from datetime import datetime
+
+dynamodb = boto3.resource('dynamodb')
+processed_table = dynamodb.Table('ProcessedMessages')
+output_table = dynamodb.Table('Orders')
+
+def lambda_handler(event, context):
+    """
+    Lambda function with exactly-once processing using DynamoDB.
+    """
+    for record in event['Records']:
+        message = json.loads(record['body'])
+        message_id = record['messageId']
+
+        try:
+            # Atomic conditional write: only process if not seen before
+            processed_table.put_item(
+                Item={
+                    'message_id': message_id,
+                    'processed_at': datetime.utcnow().isoformat(),
+                    'ttl': int(datetime.utcnow().timestamp()) + 2592000  # 30 days
+                },
+                ConditionExpression='attribute_not_exists(message_id)'
+            )
+
+            # Process message
+            order = process_order(message)
+
+            # Write output
+            output_table.put_item(Item=order)
+
+        except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
+            # Already processed, skip
+            print(f"Message {message_id} already processed")
+            continue
+
+    return {'statusCode': 200}
+```
+
+### Kafka Transactions (Producer)
+```java
+Properties props = new Properties();
+props.put("bootstrap.servers", "localhost:9092");
+props.put("transactional.id", "order-processor-1");  // Unique per instance
+props.put("enable.idempotence", "true");
+
+KafkaProducer<String, String> producer = new KafkaProducer<>(props);
+
+// Initialize transactions
+producer.initTransactions();
+
+try {
+    // Begin transaction
+    producer.beginTransaction();
+
+    // Process input and produce output
+    ConsumerRecord<String, String> record = consumer.poll(Duration.ofMillis(100));
+    String result = processOrder(record.value());
+
+    // Send result
+    producer.send(new ProducerRecord<>("orders-processed", result));
+
+    // Commit consumer offset within the same transaction
+    Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>();
+    offsets.put(
+        new TopicPartition(record.topic(), record.partition()),
+        new OffsetAndMetadata(record.offset() + 1)
+    );
+    producer.sendOffsetsToTransaction(offsets, consumer.groupMetadata());
+
+    // Commit transaction (atomic)
+    producer.commitTransaction();
+
+} catch (Exception e) {
+    // Abort on failure
+    producer.abortTransaction();
+    throw e;
+}
+```
+
+## Consequences
+
+### Benefits
+- **Data Accuracy**: No duplicates, no missing records
+- **Correctness**: Critical for financial, billing, compliance use cases
+- **Simplicity**: Downstream consumers don't need deduplication logic
+- **Auditability**: Clear record of what was processed
+- **Fault Tolerance**: Safe retries without side effects
+
+### Drawbacks
+- **Complexity**: Requires careful design of transactions and state
+- **Performance**: Transactional overhead adds latency
+- **Scalability**: State store becomes bottleneck at high scale
+- **Storage**: Need to persist deduplication state
+- **Operational Cost**: More infrastructure components
+- **Limited Support**: Not all systems support exactly-once natively
+
+## Applicability
+
+**Use when**:
+- Processing financial transactions, billing, or payments
+- Duplicates would cause business impact (inventory, orders)
+- Regulatory compliance requires accurate record counts
+- Downstream systems cannot handle duplicates
+- Data quality requirements are strict
+
+**Avoid when**:
+- Data is append-only and duplicates are acceptable
+- At-least-once + idempotency is sufficient
+- Performance requirements prohibit transaction overhead
+- System scale makes deduplication state too expensive
+- Analytics use cases where approximate counts are acceptable
+
+## Required Traits
+- **Idempotent Operations**: Operations should be naturally idempotent when possible
+- **Unique IDs**: Every message/record must have a unique identifier
+- **Transactional Storage**: Need database or store with transaction support
+- **Durable Checkpointing**: State must survive failures
+- **Retry Logic**: Must retry on transient failures
+
+## Related Patterns
+- **Requires**: `pat-idempotent` (for operation safety)
+- **Complements**: `pat-retryable` (for fault tolerance)
+- **Complements**: `pat-outbox-cdc` (for transactional event publishing)
+- **Complements**: `pat-deduplication` (implements ID tracking)
+- **Alternative**: At-least-once + idempotency (simpler, often sufficient)
+
+## Tradeoffs
+
+| Aspect | Exactly-Once | At-Least-Once + Idempotency | At-Most-Once |
+|--------|-------------|----------------------------|--------------|
+| Data Accuracy | Perfect | Perfect (if idempotent) | Data loss possible |
+| Latency | Higher (transactions) | Medium | Lower |
+| Complexity | High | Medium | Low |
+| Storage Overhead | High (state) | Medium (dedup) | None |
+| Throughput | Lower | Higher | Highest |
+| Use Cases | Financial, billing | Most data pipelines | Logging, metrics |
+
+## Checks
+```yaml
+checks:
+  - id: chk-unique-message-ids
+    type: validation
+    description: All messages must have unique IDs
+    severity: error
+
+  - id: chk-checkpoint-configured
+    type: configuration
+    description: Streaming jobs must have checkpointing enabled
+    severity: error
+
+  - id: chk-transactional-sink
+    type: validation
+    description: Output sink must support transactions for exactly-once
+    severity: warning
+
+  - id: chk-dedup-state-cleanup
+    type: operation
+    description: Deduplication state must have TTL or cleanup job
+    severity: warning
+```
+
+## Metrics to Watch
+- `messages_processed_total` (counter)
+- `duplicate_messages_skipped_total` (counter)
+- `checkpoint_duration_seconds` (histogram)
+- `transaction_commit_success_rate` (gauge)
+- `transaction_abort_total` (counter)
+- `dedup_state_size_bytes` (gauge)
+- `processing_lag_seconds` (gauge)
+
+## Known Uses
+- **Payment Processing**: Ensure each payment transaction processed exactly once
+- **Order Management**: Prevent duplicate order creation from retries
+- **Inventory Updates**: Guarantee stock levels remain accurate
+- **Billing Systems**: Ensure customers charged exactly once per event
+- **Data Warehouse Ingestion**: Prevent duplicate facts in dimensional models
+
+## Implementation Notes
+- Use framework-native exactly-once when available (Flink, Spark Structured Streaming)
+- For custom implementations, use database transactions to coordinate state
+- Set appropriate TTL on deduplication state to prevent unbounded growth
+- Monitor duplicate rate to identify upstream issues
+- Test failure scenarios extensively (crashes, network partitions)
+- Consider using idempotency keys from clients for end-to-end guarantees
+
+## References
+- Jay Kreps: Exactly-Once Semantics in Kafka
+- Martin Kleppmann: Designing Data-Intensive Applications (Chapter 11)
+- Apache Flink: Fault Tolerance and Exactly-Once Semantics
+- AWS: Building Exactly-Once Processing Pipelines
+- Databricks: Exactly-Once Guarantees with Delta Lake

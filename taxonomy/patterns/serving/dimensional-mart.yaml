@@ -1,0 +1,722 @@
+---
+uid: pat-dimensional-mart
+name: Dimensional Data Mart
+category: serving
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [analytics, serving, star-schema, data-mart, olap]
+---
+
+# Dimensional Data Mart
+
+## Intent
+Build focused, denormalized analytical datasets optimized for specific business domains or user groups, enabling fast self-service analytics through simplified star schema structures.
+
+## Context
+- Business units need fast access to their domain-specific metrics
+- Central data warehouse contains comprehensive but complex normalized data
+- Different user groups have distinct analytical needs (finance, marketing, operations)
+- Query performance on central warehouse degrades with user growth
+- BI tools perform better against simplified schemas
+- Users require consistent, pre-calculated metrics and aggregations
+- Governed, production-grade serving layer needed between warehouse and analytics
+
+## Problem
+How do we provide business users with fast, intuitive access to analytical data without exposing them to the complexity of a central data warehouse while maintaining data governance and consistency?
+
+## Forces
+- **Performance vs. Freshness**: Pre-aggregated marts are fast but may be stale
+- **Denormalization vs. Storage**: Simplified schemas consume more storage
+- **Specialization vs. Reusability**: Domain-specific marts may duplicate data
+- **Governance vs. Autonomy**: Need balance between central control and business unit flexibility
+- **Complexity vs. Comprehensiveness**: Simple marts may lack detail for advanced analysis
+- **Build vs. Query Time**: Pre-compute aggregations or calculate on-demand
+
+## Solution
+Create specialized dimensional data marts as a serving layer between the data warehouse and business users. Each mart contains a focused subset of data organized in star schema with pre-joined dimensions and pre-calculated metrics.
+
+### Architecture
+```yaml
+data_architecture:
+  source_layer:
+    - central_data_warehouse
+    - enterprise_data_lake
+
+  transformation_layer:
+    - dimensional_modeling
+    - metric_calculation
+    - aggregation_tables
+
+  serving_layer:
+    data_marts:
+      - sales_mart
+      - marketing_mart
+      - finance_mart
+      - operations_mart
+
+  consumption_layer:
+    - bi_tools
+    - self_service_analytics
+    - embedded_analytics
+```
+
+### Star Schema Structure
+```sql
+-- Fact table: denormalized, pre-joined with key dimensions
+CREATE TABLE sales_mart.fact_daily_sales (
+    -- Time dimension (flattened)
+    sale_date DATE,
+    sale_year INT,
+    sale_quarter INT,
+    sale_month INT,
+    sale_week INT,
+    is_weekend BOOLEAN,
+    is_holiday BOOLEAN,
+
+    -- Product dimension (flattened)
+    product_id STRING,
+    product_name STRING,
+    product_category STRING,
+    product_subcategory STRING,
+    product_brand STRING,
+    product_sku STRING,
+
+    -- Customer dimension (flattened)
+    customer_id STRING,
+    customer_name STRING,
+    customer_segment STRING,
+    customer_region STRING,
+    customer_country STRING,
+    customer_city STRING,
+
+    -- Store dimension (flattened)
+    store_id STRING,
+    store_name STRING,
+    store_type STRING,
+    store_region STRING,
+
+    -- Pre-calculated metrics (measures)
+    total_quantity INT,
+    total_revenue DECIMAL(18,2),
+    total_cost DECIMAL(18,2),
+    total_profit DECIMAL(18,2),
+    total_discount DECIMAL(18,2),
+    total_tax DECIMAL(18,2),
+
+    -- Pre-calculated aggregations
+    avg_unit_price DECIMAL(10,2),
+    avg_discount_pct DECIMAL(5,2),
+    profit_margin_pct DECIMAL(5,2),
+
+    -- Counts
+    transaction_count INT,
+    unique_customers INT,
+
+    -- Metadata
+    mart_load_timestamp TIMESTAMP,
+    source_system STRING
+)
+PARTITIONED BY (sale_date)
+CLUSTERED BY (product_category, customer_segment) INTO 16 BUCKETS;
+```
+
+## Structure
+
+### Component Architecture
+
+**1. Source Warehouse Layer**
+- Central fact and dimension tables
+- Normalized or semi-normalized structure
+- Comprehensive historical data
+
+**2. Transformation Layer**
+- ETL/ELT pipelines
+- Dimensional modeling logic
+- Metric calculation engine
+- Aggregation builders
+
+**3. Data Mart Layer**
+- Domain-specific star schemas
+- Pre-joined dimensions
+- Pre-calculated metrics
+- Optimized partitioning and indexing
+
+**4. Access Layer**
+- BI tool connections
+- SQL query interface
+- API endpoints
+- Data catalog integration
+
+### Mart Types
+
+**Aggregate Marts**: Pre-calculated summaries
+```yaml
+aggregate_mart_sales_daily:
+  grain: one row per day per product per region
+  aggregation_level: daily
+  dimensions:
+    - date (day level)
+    - product (category level)
+    - region
+  measures:
+    - sum(revenue)
+    - count(transactions)
+    - count_distinct(customers)
+```
+
+**Denormalized Marts**: Fully flattened for performance
+```yaml
+denormalized_mart_customer360:
+  grain: one row per customer
+  structure: wide table
+  attributes:
+    - customer_demographics (50 columns)
+    - lifetime_metrics (30 columns)
+    - recent_behavior (40 columns)
+    - segment_scores (20 columns)
+```
+
+**Filtered Marts**: Subset for specific use case
+```yaml
+filtered_mart_active_customers:
+  grain: one row per active customer
+  filter: last_purchase_date > current_date - 180
+  purpose: operational analytics
+```
+
+## Implementation
+
+### Building Sales Data Mart
+
+**Step 1: Define Mart Schema**
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, sum, avg, count, countDistinct
+from pyspark.sql.functions import year, quarter, month, weekofyear
+
+spark = SparkSession.builder.appName("sales-mart").getOrCreate()
+
+def build_sales_mart(date_partition):
+    """
+    Build sales mart from warehouse fact and dimension tables
+    """
+    # Read from central warehouse
+    fact_sales = spark.read.table("warehouse.fact_sales") \
+        .filter(col("sale_date") == date_partition)
+
+    dim_product = spark.read.table("warehouse.dim_product") \
+        .filter(col("is_current") == True)
+
+    dim_customer = spark.read.table("warehouse.dim_customer") \
+        .filter(col("is_current") == True)
+
+    dim_store = spark.read.table("warehouse.dim_store")
+
+    dim_date = spark.read.table("warehouse.dim_date")
+
+    # Join and flatten dimensions
+    sales_mart = fact_sales \
+        .join(dim_date, fact_sales.sale_date == dim_date.date) \
+        .join(dim_product, fact_sales.product_key == dim_product.product_key) \
+        .join(dim_customer, fact_sales.customer_key == dim_customer.customer_key) \
+        .join(dim_store, fact_sales.store_key == dim_store.store_key) \
+        .select(
+            # Flattened date dimension
+            col("date").alias("sale_date"),
+            year("date").alias("sale_year"),
+            quarter("date").alias("sale_quarter"),
+            month("date").alias("sale_month"),
+            weekofyear("date").alias("sale_week"),
+            col("is_weekend"),
+            col("is_holiday"),
+
+            # Flattened product dimension
+            dim_product.product_id,
+            dim_product.product_name,
+            dim_product.product_category,
+            dim_product.product_subcategory,
+            dim_product.product_brand,
+
+            # Flattened customer dimension
+            dim_customer.customer_id,
+            dim_customer.customer_name,
+            dim_customer.customer_segment,
+            dim_customer.customer_region,
+            dim_customer.customer_country,
+
+            # Flattened store dimension
+            dim_store.store_id,
+            dim_store.store_name,
+            dim_store.store_type,
+            dim_store.store_region,
+
+            # Measures from fact
+            fact_sales.quantity,
+            fact_sales.revenue,
+            fact_sales.cost,
+            fact_sales.discount,
+            fact_sales.tax,
+
+            # Calculated measures
+            (fact_sales.revenue - fact_sales.cost).alias("profit"),
+            (fact_sales.revenue / fact_sales.quantity).alias("avg_unit_price"),
+            ((fact_sales.revenue - fact_sales.cost) / fact_sales.revenue * 100).alias("profit_margin_pct")
+        )
+
+    # Write to mart with optimizations
+    sales_mart.write \
+        .format("delta") \
+        .mode("overwrite") \
+        .partitionBy("sale_date") \
+        .option("overwriteSchema", "true") \
+        .option("optimizeWrite", "true") \
+        .option("autoCompact", "true") \
+        .saveAsTable(f"sales_mart.fact_daily_sales")
+
+    return sales_mart
+```
+
+**Step 2: Create Aggregate Tables**
+```python
+def build_sales_aggregates(source_mart):
+    """
+    Create pre-aggregated summary tables from base mart
+    """
+    # Daily aggregates by product category and region
+    daily_summary = source_mart.groupBy(
+        "sale_date",
+        "sale_year",
+        "sale_quarter",
+        "sale_month",
+        "product_category",
+        "customer_region"
+    ).agg(
+        sum("quantity").alias("total_quantity"),
+        sum("revenue").alias("total_revenue"),
+        sum("cost").alias("total_cost"),
+        sum("profit").alias("total_profit"),
+        avg("profit_margin_pct").alias("avg_profit_margin_pct"),
+        count("*").alias("transaction_count"),
+        countDistinct("customer_id").alias("unique_customers"),
+        countDistinct("product_id").alias("unique_products")
+    )
+
+    daily_summary.write \
+        .format("delta") \
+        .mode("overwrite") \
+        .partitionBy("sale_year", "sale_month") \
+        .saveAsTable("sales_mart.agg_daily_summary")
+
+    # Monthly rollup
+    monthly_summary = daily_summary.groupBy(
+        "sale_year",
+        "sale_month",
+        "product_category",
+        "customer_region"
+    ).agg(
+        sum("total_quantity").alias("total_quantity"),
+        sum("total_revenue").alias("total_revenue"),
+        sum("total_cost").alias("total_cost"),
+        sum("total_profit").alias("total_profit"),
+        avg("avg_profit_margin_pct").alias("avg_profit_margin_pct"),
+        sum("transaction_count").alias("transaction_count"),
+        sum("unique_customers").alias("unique_customers")
+    )
+
+    monthly_summary.write \
+        .format("delta") \
+        .mode("overwrite") \
+        .partitionBy("sale_year") \
+        .saveAsTable("sales_mart.agg_monthly_summary")
+```
+
+**Step 3: Incremental Updates**
+```python
+from delta.tables import DeltaTable
+from datetime import datetime, timedelta
+
+def incremental_mart_update():
+    """
+    Incrementally update mart with new data
+    """
+    # Get last successful load timestamp
+    last_load = spark.sql("""
+        SELECT MAX(mart_load_timestamp) as last_load
+        FROM sales_mart.fact_daily_sales
+    """).collect()[0].last_load
+
+    if last_load is None:
+        last_load = datetime(2020, 1, 1)
+
+    # Get new data since last load
+    new_sales = spark.read.table("warehouse.fact_sales") \
+        .filter(col("updated_at") > last_load)
+
+    if new_sales.count() == 0:
+        print("No new data to process")
+        return
+
+    # Build mart for new data (same logic as full build)
+    new_mart_data = build_sales_mart_logic(new_sales)
+
+    # Merge into existing mart
+    mart_table = DeltaTable.forName(spark, "sales_mart.fact_daily_sales")
+
+    mart_table.alias("target").merge(
+        new_mart_data.alias("source"),
+        "target.sale_date = source.sale_date AND " +
+        "target.product_id = source.product_id AND " +
+        "target.customer_id = source.customer_id"
+    ).whenMatchedUpdateAll() \
+     .whenNotMatchedInsertAll() \
+     .execute()
+
+    print(f"Mart updated with {new_mart_data.count()} records")
+```
+
+### dbt Implementation
+
+```yaml
+# models/marts/sales/fact_daily_sales.sql
+{{
+  config(
+    materialized='incremental',
+    unique_key=['sale_date', 'product_id', 'customer_id'],
+    partition_by={
+      'field': 'sale_date',
+      'data_type': 'date',
+      'granularity': 'day'
+    },
+    cluster_by=['product_category', 'customer_segment'],
+    incremental_strategy='merge'
+  )
+}}
+
+WITH fact_base AS (
+    SELECT * FROM {{ ref('fact_sales') }}
+    {% if is_incremental() %}
+    WHERE sale_date >= (SELECT MAX(sale_date) FROM {{ this }})
+    {% endif %}
+),
+
+enriched_sales AS (
+    SELECT
+        -- Time attributes
+        f.sale_date,
+        d.year AS sale_year,
+        d.quarter AS sale_quarter,
+        d.month AS sale_month,
+        d.week AS sale_week,
+        d.is_weekend,
+        d.is_holiday,
+
+        -- Product attributes (denormalized)
+        p.product_id,
+        p.product_name,
+        p.product_category,
+        p.product_subcategory,
+        p.product_brand,
+
+        -- Customer attributes (denormalized)
+        c.customer_id,
+        c.customer_name,
+        c.customer_segment,
+        c.customer_region,
+        c.customer_country,
+
+        -- Store attributes (denormalized)
+        s.store_id,
+        s.store_name,
+        s.store_type,
+        s.store_region,
+
+        -- Measures
+        f.quantity,
+        f.revenue,
+        f.cost,
+        f.discount,
+        f.tax,
+        f.revenue - f.cost AS profit,
+
+        -- Calculated metrics
+        SAFE_DIVIDE(f.revenue, f.quantity) AS avg_unit_price,
+        SAFE_DIVIDE(f.discount, f.revenue) * 100 AS discount_pct,
+        SAFE_DIVIDE(f.revenue - f.cost, f.revenue) * 100 AS profit_margin_pct,
+
+        CURRENT_TIMESTAMP() AS mart_load_timestamp
+
+    FROM fact_base f
+    INNER JOIN {{ ref('dim_date') }} d ON f.sale_date = d.date
+    INNER JOIN {{ ref('dim_product') }} p ON f.product_key = p.product_key
+    INNER JOIN {{ ref('dim_customer') }} c ON f.customer_key = c.customer_key AND c.is_current
+    INNER JOIN {{ ref('dim_store') }} s ON f.store_key = s.store_key
+)
+
+SELECT * FROM enriched_sales
+```
+
+### SQL Query Examples
+
+**Simple Aggregation Query**
+```sql
+-- No complex joins needed - dimensions already flattened
+SELECT
+    sale_year,
+    sale_quarter,
+    product_category,
+    customer_segment,
+    SUM(revenue) as total_revenue,
+    SUM(profit) as total_profit,
+    AVG(profit_margin_pct) as avg_margin,
+    COUNT(DISTINCT customer_id) as unique_customers
+FROM sales_mart.fact_daily_sales
+WHERE sale_year = 2025
+GROUP BY sale_year, sale_quarter, product_category, customer_segment
+ORDER BY total_revenue DESC;
+```
+
+**Trend Analysis**
+```sql
+-- Month-over-month growth by category
+WITH monthly_sales AS (
+    SELECT
+        sale_year,
+        sale_month,
+        product_category,
+        SUM(revenue) as monthly_revenue
+    FROM sales_mart.fact_daily_sales
+    GROUP BY sale_year, sale_month, product_category
+)
+SELECT
+    sale_year,
+    sale_month,
+    product_category,
+    monthly_revenue,
+    LAG(monthly_revenue) OVER (
+        PARTITION BY product_category
+        ORDER BY sale_year, sale_month
+    ) as prev_month_revenue,
+    (monthly_revenue - prev_month_revenue) / prev_month_revenue * 100 as growth_pct
+FROM monthly_sales
+ORDER BY sale_year, sale_month, product_category;
+```
+
+### Mart Refresh Orchestration
+
+```python
+# Airflow DAG for mart refresh
+from airflow import DAG
+from airflow.providers.databricks.operators.databricks import DatabricksSubmitRunOperator
+from datetime import datetime, timedelta
+
+default_args = {
+    'owner': 'data-platform',
+    'depends_on_past': False,
+    'start_date': datetime(2025, 1, 1),
+    'retries': 2,
+    'retry_delay': timedelta(minutes=5)
+}
+
+dag = DAG(
+    'sales_mart_refresh',
+    default_args=default_args,
+    schedule_interval='0 2 * * *',  # Daily at 2 AM
+    catchup=False
+)
+
+# Task 1: Refresh base mart
+refresh_base_mart = DatabricksSubmitRunOperator(
+    task_id='refresh_base_mart',
+    databricks_conn_id='databricks_default',
+    existing_cluster_id='{{ var.value.databricks_cluster_id }}',
+    notebook_task={
+        'notebook_path': '/Notebooks/marts/sales/refresh_base_mart',
+        'base_parameters': {
+            'date': '{{ ds }}'
+        }
+    },
+    dag=dag
+)
+
+# Task 2: Build aggregates
+build_aggregates = DatabricksSubmitRunOperator(
+    task_id='build_aggregates',
+    databricks_conn_id='databricks_default',
+    existing_cluster_id='{{ var.value.databricks_cluster_id }}',
+    notebook_task={
+        'notebook_path': '/Notebooks/marts/sales/build_aggregates',
+        'base_parameters': {
+            'date': '{{ ds }}'
+        }
+    },
+    dag=dag
+)
+
+# Task 3: Optimize tables
+optimize_tables = DatabricksSubmitRunOperator(
+    task_id='optimize_tables',
+    databricks_conn_id='databricks_default',
+    existing_cluster_id='{{ var.value.databricks_cluster_id }}',
+    notebook_task={
+        'notebook_path': '/Notebooks/marts/sales/optimize_tables'
+    },
+    dag=dag
+)
+
+# Task 4: Update data catalog
+update_catalog = DatabricksSubmitRunOperator(
+    task_id='update_catalog',
+    databricks_conn_id='databricks_default',
+    existing_cluster_id='{{ var.value.databricks_cluster_id }}',
+    notebook_task={
+        'notebook_path': '/Notebooks/common/update_catalog',
+        'base_parameters': {
+            'schema': 'sales_mart'
+        }
+    },
+    dag=dag
+)
+
+refresh_base_mart >> build_aggregates >> optimize_tables >> update_catalog
+```
+
+## Consequences
+
+### Benefits
+- **Query Performance**: 10-100x faster than querying central warehouse (pre-joined, pre-aggregated)
+- **User Productivity**: Business users can self-serve without deep technical knowledge
+- **Simplified Analytics**: Flattened schema eliminates complex joins
+- **Consistent Metrics**: Pre-calculated measures ensure consistent business logic
+- **Optimized Structure**: Partitioning and clustering tuned for specific query patterns
+- **Reduced Load**: Offloads query processing from central warehouse
+- **Domain Focus**: Each mart tailored to specific business unit needs
+
+### Drawbacks
+- **Storage Overhead**: Denormalization and aggregation duplicate data
+- **Staleness**: Marts may lag behind source warehouse (refresh latency)
+- **Maintenance Burden**: Multiple marts require ongoing ETL/ELT pipeline management
+- **Consistency Risk**: Different marts may have conflicting definitions
+- **Limited Flexibility**: Pre-aggregated data can't answer all ad-hoc questions
+- **Governance Complexity**: Harder to maintain lineage across multiple marts
+
+## Applicability
+
+### Use When
+- Business users need fast, self-service analytics
+- Query patterns are predictable and repetitive
+- Central warehouse queries are too slow or complex
+- BI tools are primary consumption method
+- Domain-specific optimizations provide significant value
+- Data freshness requirements allow for scheduled refreshes (hourly/daily)
+- Need to isolate analytical workloads from operational systems
+
+### Avoid When
+- Real-time/near-real-time analytics required (use streaming aggregates)
+- Query patterns are highly unpredictable (use data lake + query engine)
+- Storage costs prohibitive
+- Source data changes too frequently for practical refresh
+- User base is small and technically sophisticated (can query warehouse directly)
+- Data volume is small enough that warehouse performs well
+
+## Tradeoffs
+
+| Dimension | Data Mart | Central Warehouse | Data Lake |
+|-----------|-----------|-------------------|-----------|
+| Query Speed | Very Fast | Medium | Slow-Medium |
+| Flexibility | Low | Medium | High |
+| Storage Cost | Medium-High | Medium | Low |
+| Maintenance | High | Medium | Low |
+| Data Freshness | Delayed | Current | Varies |
+| User Skill Required | Low | Medium | High |
+
+## Required Traits
+- Clear grain definition for all fact tables
+- Consistent dimension attributes across marts
+- Documented refresh schedules and SLAs
+- Data quality checks before serving
+- Access control and governance policies
+
+## Must Have Checks
+
+```yaml
+checks:
+  - id: chk-mart-grain-documented
+    type: documentation
+    description: Mart fact tables must have documented grain
+    severity: error
+
+  - id: chk-mart-refresh-success
+    type: monitoring
+    description: Mart refresh must complete successfully within SLA
+    severity: error
+
+  - id: chk-mart-data-quality
+    type: validation
+    description: Mart data must pass quality checks before serving
+    severity: error
+    rules:
+      - no_null_measures
+      - positive_revenue
+      - valid_date_ranges
+
+  - id: chk-mart-freshness
+    type: freshness
+    description: Mart data must be refreshed within defined window
+    severity: warning
+    threshold: 24h
+
+  - id: chk-consistent-metrics
+    type: validation
+    description: Metrics across marts should reconcile
+    severity: warning
+```
+
+## Metrics to Watch
+- `mart_refresh_duration_seconds` (histogram) - Time to refresh mart
+- `mart_refresh_success_rate` (gauge) - Success rate of mart builds
+- `mart_query_latency_p95` (histogram) - Query performance on mart
+- `mart_storage_size_bytes` (gauge) - Storage consumed by mart
+- `mart_row_count` (gauge) - Number of rows in mart
+- `mart_data_freshness_lag_hours` (gauge) - Lag behind source warehouse
+- `mart_query_count_total` (counter) - Number of queries against mart
+- `mart_user_count_active` (gauge) - Active users querying mart
+
+## Known Uses
+
+- **E-commerce Analytics**: Separate marts for merchandising, marketing, finance teams
+  - Outcome: Query performance improved 50x, enabled self-service for 200+ business users
+
+- **Financial Services**: Customer 360 mart combining account, transaction, interaction data
+  - Outcome: Reduced customer query response time from 30s to <1s, enabled real-time dashboards
+
+- **Healthcare**: Patient care mart for clinical analytics
+  - Outcome: Simplified HIPAA-compliant access, 10x faster cohort analysis queries
+
+- **Retail Chain**: Store operations mart with inventory, sales, labor data
+  - Outcome: Store managers gained self-service access to daily performance metrics
+
+## Related Patterns
+- **Complements**: `pat-dimensional-modeling`, `pat-aggregate-tables`
+- **Requires**: `pat-scd-type2` (for dimension history)
+- **Alternative**: `pat-cqrs-read-model` (for operational analytics)
+- **Feeds Into**: `pat-olap-cube`, `pat-semantic-layer`
+
+## References
+- title: "The Data Warehouse Toolkit"
+  author: "Ralph Kimball & Margy Ross"
+  year: 2013
+  url: "https://www.kimballgroup.com/"
+  relevance: "Foundational guide to dimensional modeling and data mart design."
+
+- title: "Building the Data Lakehouse"
+  author: "Bill Inmon, Mary Levins"
+  year: 2021
+  relevance: "Modern approaches to serving layers in lakehouse architectures."
+
+- title: "Star Schema: The Complete Reference"
+  author: "Christopher Adamson"
+  year: 2010
+  relevance: "Comprehensive coverage of star schema design patterns for data marts."

@@ -1,0 +1,246 @@
+---
+uid: pat-batch-microbatch-continuum
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [architecture, tradeoffs, latency, throughput]
+---
+
+# Batch-Microbatch Continuum
+
+## Intent
+Choose the optimal processing frequency and batch size based on latency requirements, cost constraints, and operational complexity.
+
+## Context
+- Data processing exists on a continuum from true streaming (per-event) to daily batch
+- Different use cases have different latency tolerance
+- Processing frequency impacts cost, complexity, and resource utilization
+- Modern frameworks blur the line between batch and streaming
+
+## Problem
+How do we select the right processing cadence when there's no clear "batch vs. stream" dichotomy, but rather a spectrum of choices each with distinct trade-offs?
+
+## Forces
+- **Latency Requirements**: End-to-end time from event generation to result availability
+- **Cost Efficiency**: Larger batches amortize overhead across more data
+- **Operational Complexity**: Higher frequency means more jobs, more monitoring, more failure modes
+- **Resource Utilization**: Batch jobs achieve better throughput via vectorization
+- **State Management**: Frequent processing increases state operation overhead
+
+## Solution
+Treat processing frequency as a tunable parameter along a continuum, selecting the point that optimizes for your specific requirements.
+
+### The Continuum
+
+```
+Per-Event Processing ←――――――――――――――――――――――――――→ Daily Batch
+(True Streaming)        Microbatch        Mini-Batch      (Traditional ETL)
+
+Latency:    ms-seconds     seconds-minutes   minutes-hours    hours-days
+Batch Size: 1 event        100s-1000s        1000s-millions   millions-billions
+Frequency:  Continuous     Every 10s-5min    Every 15min-1hr  Daily/weekly
+Cost:       Highest        High              Medium           Lowest
+Complexity: Highest        High              Medium           Lowest
+```
+
+### Decision Framework
+
+**1. Start with Latency Requirements**
+```yaml
+use_cases:
+  - name: fraud_detection
+    latency_sla: <1s
+    recommended: true_streaming
+    batch_size: 1-10 events
+
+  - name: operational_dashboard
+    latency_sla: <5min
+    recommended: microbatch
+    batch_size: 1000-10000 events
+    frequency: every_30s
+
+  - name: daily_reporting
+    latency_sla: <24h
+    recommended: batch
+    batch_size: millions
+    frequency: daily
+```
+
+**2. Factor in Cost Constraints**
+```yaml
+cost_optimization:
+  # More frequent = higher cost due to:
+  - overhead_per_job: 30s startup + shutdown
+  - min_resource_allocation: 2 cores even for small batches
+  - state_operations: Frequent checkpointing
+
+  # Cost-effective batching:
+  batch_if_tolerable:
+    - combine_events: true
+    - min_batch_size: 10000
+    - max_wait_time: 300s  # 5 min
+```
+
+**3. Consider Operational Complexity**
+```yaml
+operational_factors:
+  streaming:
+    pros: [real_time_results, simpler_pipeline]
+    cons: [complex_state_mgmt, harder_debugging, more_monitoring]
+
+  microbatch:
+    pros: [near_real_time, batch_optimizations, easier_recovery]
+    cons: [tuning_complexity, watermark_management]
+
+  batch:
+    pros: [simple_operations, easy_debugging, high_throughput]
+    cons: [high_latency, large_resource_spikes]
+```
+
+## Structure
+
+### Adaptive Processing Frequency
+```yaml
+pipelines:
+  - id: pip-adaptive-processing
+    mode: microbatch
+    trigger:
+      type: hybrid
+      conditions:
+        # Process if either condition met:
+        - max_wait_time_seconds: 300     # 5 min elapsed
+        - min_batch_size: 10000           # Enough events accumulated
+        - max_batch_size: 100000          # Don't let batch grow too large
+
+    processing:
+      parallelism: auto  # Scale based on batch size
+      checkpoint_interval: per_batch
+```
+
+### Progressive Refinement (Lambda Architecture Variant)
+```yaml
+# Combine fast approximate results with accurate batch corrections
+pipelines:
+  - id: pip-speed-layer
+    mode: streaming
+    latency_target_ms: 1000
+    accuracy: approximate  # May have duplicates, late data issues
+
+  - id: pip-batch-layer
+    mode: batch
+    schedule: hourly
+    accuracy: exact  # Reprocess with complete data, fix speed layer errors
+
+  - id: pip-serving
+    merge_strategy: batch_overrides_speed
+    retention: 24h  # Keep both layers for 24h
+```
+
+## Consequences
+
+### Benefits
+- **Flexibility**: Tune latency/cost tradeoff without architecture changes
+- **Hybrid Approaches**: Combine streaming for low-latency with batch for cost-efficiency
+- **Incremental Migration**: Start with batch, move to microbatch, then streaming as needed
+- **Right-Sizing**: Match processing frequency to actual business requirements
+
+### Drawbacks
+- **Tuning Complexity**: Many parameters to optimize
+- **Hybrid Overhead**: Running multiple layers (speed + batch) increases complexity
+- **Monitoring Burden**: Different frequencies have different monitoring needs
+- **Framework Limitations**: Not all tools support all points on continuum
+
+## Applicability
+
+**Use when**:
+- Latency requirements are well-defined but may evolve
+- Cost optimization is important
+- Business can tolerate some latency for cost savings
+- Need flexibility to adjust frequency based on load
+
+**Avoid when**:
+- Requirements are clearly streaming (ms latency) or clearly batch (daily)
+- Simplicity is more important than optimization
+- Team lacks expertise to tune hybrid systems
+
+## Required Traits
+- Processing framework must support configurable triggers (Spark Structured Streaming, Flink, Beam)
+- Metrics to measure end-to-end latency and cost per event
+- Ability to backfill if switching between frequencies
+
+## Related Patterns
+- **Enables**: Cost optimization through right-sized processing
+- **Complements**: `pat-watermarking`, `pat-late-arrival-handling`
+- **Alternative to**: Strict batch vs. stream separation
+
+## Tradeoffs
+
+| Frequency | Latency | Cost | Complexity | Throughput | Use Case |
+|-----------|---------|------|------------|------------|----------|
+| **Per-Event** | ms | Very High | Very High | Low | Fraud detection, alerting |
+| **10s-1min** | seconds | High | High | Medium | Operational dashboards |
+| **5-15min** | minutes | Medium | Medium | High | Hourly rollups, near-RT analytics |
+| **1-6 hours** | hours | Low | Low | Very High | Daily aggregations, ETL |
+| **Daily** | 24h | Very Low | Very Low | Highest | Batch reporting, DWH loads |
+
+## Checks
+```yaml
+checks:
+  - id: chk-latency-sla-defined
+    type: presence
+    description: Pipeline must specify latency SLA
+    severity: warning
+
+  - id: chk-frequency-matches-sla
+    type: validation
+    description: Processing frequency must support latency SLA
+    severity: error
+    rule: trigger_interval_seconds < latency_sla_seconds
+
+  - id: chk-cost-analysis
+    type: documentation
+    description: Cost analysis for chosen frequency must be documented
+    severity: warning
+```
+
+## Metrics to Watch
+- `end_to_end_latency_seconds` (histogram)
+- `batch_size` (histogram)
+- `processing_frequency_seconds` (gauge)
+- `cost_per_event_usd` (gauge)
+- `resource_utilization_percent` (gauge)
+- `job_startup_overhead_seconds` (histogram)
+
+## Known Uses
+- **E-Commerce**: 5-min microbatch for inventory updates (balance freshness + cost)
+- **Clickstream Analytics**: 1-min microbatch for session aggregation
+- **Financial Reporting**: Daily batch for regulatory reports, hourly for operational
+- **IoT Telemetry**: 30s microbatch for device metrics (millions of devices)
+
+## Decision Guide
+
+### Choose True Streaming If:
+- SLA < 5 seconds
+- Per-event decisions required (fraud, alerts)
+- Cost is not primary concern
+- Team has streaming expertise
+
+### Choose Microbatch (10s-5min) If:
+- SLA between 10s-15min
+- Can accumulate 1000s of events
+- Cost-conscious but need near-real-time
+- Want batch optimizations + low latency
+
+### Choose Batch (hourly-daily) If:
+- SLA > 1 hour
+- Processing large volumes (TBs)
+- Cost optimization is critical
+- Simple operations are preferred
+
+## References
+- Jay Kreps: Questioning the Lambda Architecture
+- The Dataflow Model: Unifying Batch and Streaming
+- Databricks: Structured Streaming Programming Guide
+- AWS: Choosing Between Batch and Stream Processing

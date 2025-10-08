@@ -1,0 +1,253 @@
+---
+uid: apn-no-dlq
+name: No Dead Letter Queue for Error Handling
+severity: high
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Warns against processing data pipelines without dead letter queues, leading to silent data loss, poisoned pipelines, and inability to recover from errors.
+
+context: |
+  Data pipelines encounter errors from malformed data, schema mismatches, transient failures, and business logic violations. Teams often implement simple retry logic or ignore errors to keep pipelines running, avoiding the complexity of error handling infrastructure.
+
+problem: |
+  Without dead letter queues, failed records either block the entire pipeline (poison pill), get silently dropped (data loss), or cause infinite retry loops (resource exhaustion). There is no visibility into what failed, why it failed, or how to recover. Error investigation requires log diving, and failed data cannot be reprocessed once the source is gone.
+
+forces:
+  - Adding DLQ infrastructure seems like unnecessary complexity.
+  - Teams want pipelines to "just keep running" without manual intervention.
+  - Error handling is often an afterthought, not designed upfront.
+  - Pressure to meet delivery deadlines leads to skipping resilience features.
+  - Belief that "errors won't happen in production" or are rare edge cases.
+
+typical_implementation: |
+  **Anti-Pattern: Ignore Errors**
+  ```python
+  # ANTI-PATTERN 1: Silently drop failed records
+  def process_events(events):
+      for event in events:
+          try:
+              validate_and_transform(event)
+              write_to_silver(event)
+          except Exception as e:
+              logger.error(f"Failed to process event: {e}")
+              # ERROR IS LOGGED BUT DATA IS LOST FOREVER
+              continue
+  ```
+
+  **Anti-Pattern: Retry Forever**
+  ```python
+  # ANTI-PATTERN 2: Infinite retry blocks pipeline
+  @retry(wait=wait_exponential(max=60), stop=stop_never)
+  def process_event(event):
+      validate_and_transform(event)  # If this always fails, retries forever
+      write_to_silver(event)
+
+  # Pipeline gets stuck on single bad record, blocks all downstream processing
+  ```
+
+  **Anti-Pattern: Fail Entire Batch**
+  ```python
+  # ANTI-PATTERN 3: One bad record fails whole batch
+  def process_batch(batch):
+      # If any record fails, entire batch is rolled back
+      # Good records cannot proceed, pipeline stalls
+      for event in batch:
+          validate_and_transform(event)  # Exception fails entire batch
+          write_to_silver(event)
+  ```
+
+  **Failure Modes**:
+  - **Silent Data Loss**: Errors logged but data dropped, no way to recover.
+  - **Poison Pills**: Single bad record blocks entire queue/partition indefinitely.
+  - **Resource Exhaustion**: Infinite retries consume compute/memory until OOM.
+  - **No Observability**: Cannot answer "how many records failed today?" or "what % success rate?"
+  - **No Recovery**: Failed data lost forever once source data deleted/expired.
+  - **Cascade Failures**: Downstream systems miss expected data, triggering alerts and failures.
+
+consequences:
+  symptoms:
+    - Silent data loss where records disappear without clear indication.
+    - Pipelines stuck processing same record repeatedly, blocking new data.
+    - Intermittent pipeline failures requiring manual restarts.
+    - "How many records did we lose?" questions impossible to answer.
+    - Failed records cannot be reprocessed after fixing bugs.
+    - Alerts fire for downstream data freshness SLAs missed.
+    - Debugging requires diving through gigabytes of application logs.
+    - Data quality reports show missing data with no explanation.
+
+  impacts:
+    - Business decisions made on incomplete data (unknown % of records lost).
+    - Compliance violations when audit records are silently dropped.
+    - Customer complaints about missing transactions or events.
+    - SLA breaches when pipelines stall on poison pills.
+    - Engineering toil investigating and manually recovering lost data.
+    - Cannot measure or improve pipeline reliability without metrics.
+    - Incidents require emergency hotfixes with incomplete context.
+    - Trust in data platform eroded when data randomly goes missing.
+
+alternatives:
+  - uid: pat-dlq
+    why: "Route failed records to dead letter queue for visibility, analysis, and reprocessing."
+
+  - uid: pat-poison-pill-handling
+    why: "Detect and isolate poison pills to prevent blocking entire pipeline."
+
+  - uid: pat-exactly-once
+    why: "Ensure records are processed exactly once, with failure handling that prevents data loss."
+
+  - uid: pat-retryable
+    why: "Implement bounded retry logic with exponential backoff before sending to DLQ."
+
+  - uid: pat-circuit-breaker
+    why: "Fail fast on systematic errors instead of retrying forever and exhausting resources."
+
+detection:
+  indicators:
+    - Exception handling with only logging (no DLQ write).
+    - Retry logic with no maximum retry limit (infinite retries).
+    - Batch processing with no partial failure handling.
+    - No metrics tracking failed record count or error rates.
+    - Pipeline code with bare except: pass statements.
+    - No dead letter tables or queues in infrastructure.
+    - Frequent manual interventions to "unstick" pipelines.
+    - Data loss incidents with no root cause or recovery path.
+
+  queries:
+    - description: "Find exception handlers that don't write to DLQ"
+      example: |
+        # Code search for anti-pattern
+        grep -r "except.*:.*logger\." --include="*.py" | grep -v "dlq"
+
+    - description: "Identify infinite retry configurations"
+      example: |
+        # Search for retry decorators with no stop condition
+        grep -r "@retry.*stop=stop_never" --include="*.py"
+
+    - description: "Check for missing DLQ infrastructure"
+      example: |
+        # List tables/queues in data platform
+        SHOW TABLES LIKE '%_dlq';
+        SHOW TABLES LIKE '%_failed';
+        SHOW TABLES LIKE '%_errors';
+        -- If none found, DLQ pattern not implemented
+
+    - description: "Find pipelines with high error rates and no DLQ"
+      example: |
+        SELECT
+          pipeline_name,
+          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failures,
+          COUNT(*) as total
+        FROM pipeline_runs
+        WHERE run_date >= CURRENT_DATE - 7
+        GROUP BY pipeline_name
+        HAVING SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) > 10
+
+remediation:
+  steps:
+    - step: 1
+      action: "Audit all data pipelines to identify error handling patterns."
+      note: "Look for try/except blocks that log but don't route failures anywhere."
+
+    - step: 2
+      action: "Create DLQ infrastructure (tables, queues, or S3 buckets) for failed records."
+      note: "Schema: original_record, error_message, error_timestamp, pipeline_name, retry_count."
+
+    - step: 3
+      action: "Implement bounded retry logic with exponential backoff."
+      note: "Max 3-5 retries with exponential backoff (1s, 2s, 4s, 8s, 16s). After max retries, route to DLQ."
+
+    - step: 4
+      action: "Update exception handling to write failed records to DLQ."
+      note: "Capture full context: raw input, error message, stack trace, timestamp, retry count."
+
+    - step: 5
+      action: "Add metrics and monitoring for DLQ depth and error rates."
+      note: "Alert when DLQ depth crosses threshold (e.g., >100 records) or error rate spikes."
+
+    - step: 6
+      action: "Build DLQ reprocessing workflow for recovery."
+      note: "Allow manual or automated reprocessing of DLQ records after fixes deployed."
+
+    - step: 7
+      action: "Implement DLQ analysis dashboard for error pattern identification."
+      note: "Group by error type, affected pipeline, time range to identify systemic issues."
+
+    - step: 8
+      action: "Establish runbook for DLQ monitoring and remediation."
+      note: "Define SLAs for DLQ review, root cause analysis, and reprocessing."
+
+  effort: medium
+  risk: low
+
+known_incidents:
+  - context: "Payment processing pipeline ingested transaction events from Kafka. Malformed JSON occasionally appeared due to upstream bug. Pipeline had try/except that logged errors but continued processing."
+    outcome: "Over 3 months, 12,000 transactions (0.3% of volume) were silently dropped due to JSON parse errors. Discovered during financial audit when revenue reconciliation failed. Missing transactions worth $450K. No way to recover data as Kafka retention had expired."
+    lesson: "Implemented DLQ pattern. Malformed records routed to S3-based DLQ with full context. Downstream accounting system alerts when DLQ depth exceeds threshold. Recovered and reprocessed missed transactions after fixing parser bug."
+
+  - context: "E-commerce clickstream pipeline processed events with strict schema validation. Schema violations caused record to be skipped with log message. No DLQ infrastructure."
+    outcome: "Mobile app release changed event schema without notification. All mobile events (40% of traffic) failed validation and were silently dropped for 6 hours before detected. Marketing attribution completely broken, cannot reconstruct user journeys. Estimated impact: $200K in misattributed ad spend."
+    lesson: "Added DLQ for schema validation failures. Schema changes now caught immediately via DLQ depth alerts. Failed events reprocessed after schema registry updated."
+
+  - context: "IoT telemetry pipeline retried failed writes to database indefinitely. No retry limit configured. Transient DB outage caused backlog."
+    outcome: "Database was unavailable for 15 minutes due to maintenance. Pipeline retried same batch of 10M records for 4 hours, consuming all cluster memory and causing OOM. Pipeline crashed, lost 10M records that were in-flight. Required 2 days to backfill from raw logs."
+    lesson: "Implemented bounded retry (max 5 attempts) with DLQ fallback. Transient failures retry, persistent failures route to DLQ. Pipeline resilient to temporary outages without data loss."
+
+  - context: "Data warehouse ETL job processed daily batch files. Single malformed row in 100GB file caused entire batch to fail. No partial success handling."
+    outcome: "Single bad record in daily load prevented entire day's data from loading. ETL retry logic re-ran full 100GB load repeatedly, failing on same record. Downstream reports showed zero data for 2 days until manual intervention. SLA breach triggered contract penalties."
+    lesson: "Implemented row-level error handling with DLQ. Bad records isolated to error table, remaining 99.9999% of data loads successfully. DLQ reviewed daily, bad records fixed and reprocessed."
+
+  - context: "CDC pipeline replicated database changes to data warehouse. Schema evolution in source DB broke downstream transformation. Error logs showed failures but no DLQ."
+    outcome: "Source table added non-nullable column. CDC captured change, but warehouse transformation expected old schema and failed. Pipeline blocked on backlog of 5M change events. Took 8 hours to diagnose, fix transformation logic, and clear backlog. Data freshness SLA missed for multiple teams."
+    lesson: "Added DLQ for transformation failures. Schema change detected immediately via DLQ alert. Transformation updated and DLQ reprocessed in 30 minutes instead of 8 hours."
+
+  - context: "Real-time recommendation service consumed user behavior events from Kinesis. Poison pill record with infinite loop in business logic caused consumer to hang."
+    outcome: "Single malformed event caused consumer to hang indefinitely processing same record. Kinesis shard blocked, all downstream events for that user partition stuck. User experience degraded (no recommendations) for 2 hours until manual intervention skipped poison record."
+    lesson: "Implemented timeout-based poison pill detection. Records taking >30s to process automatically routed to DLQ and skipped. Consumer remains healthy, poison pills analyzed offline."
+
+related:
+  - uid: pat-dlq
+    relationship: solves
+
+  - uid: pat-poison-pill-handling
+    relationship: solves
+
+  - uid: pat-retryable
+    relationship: mitigates
+
+  - uid: pat-exactly-once
+    relationship: complements
+
+  - uid: apn-silent-drift
+    relationship: compounding
+
+  - uid: pat-circuit-breaker
+    relationship: solves
+
+references:
+  - title: "Enterprise Integration Patterns"
+    author: "Gregor Hohpe, Bobby Woolf"
+    year: 2003
+    url: "https://www.enterpriseintegrationpatterns.com/"
+    relevance: "Describes Invalid Message Channel (DLQ) pattern for handling message processing failures."
+
+  - title: "Release It! Design and Deploy Production-Ready Software"
+    author: "Michael Nygard"
+    year: 2018
+    url: "https://pragprog.com/titles/mnee2/release-it-second-edition/"
+    relevance: "Discusses circuit breakers, bulkheads, and error handling patterns for resilient systems."
+
+  - title: "AWS Well-Architected Framework - Reliability Pillar"
+    url: "https://docs.aws.amazon.com/wellarchitected/latest/reliability-pillar/welcome.html"
+    relevance: "Recommends DLQ pattern for asynchronous processing to prevent data loss and enable recovery."
+
+tags:
+  - error-handling
+  - resilience
+  - data-loss
+  - observability
+  - reliability
+  - dlq
+  - poison-pill

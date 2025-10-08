@@ -1,0 +1,660 @@
+---
+uid: pat-poison-pill-handling
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [reliability, error-handling, fault-tolerance, message-processing]
+---
+
+# Poison Pill Handling
+
+## Intent
+Detect and safely handle messages that consistently cause processing failures, preventing them from blocking the entire pipeline while preserving them for investigation and recovery.
+
+## Context
+- Message processing systems receive data from diverse sources
+- Some messages are malformed, violate schema, or trigger processing bugs
+- A single bad message can block an entire queue or partition
+- Failed messages may be retried indefinitely, wasting resources
+- Need to identify problematic messages without disrupting healthy processing
+- Different types of failures require different handling strategies
+
+## Problem
+How do we detect and handle "poison pill" messages that:
+- Cause consistent processing failures (not transient)
+- Block processing of subsequent valid messages
+- Consume resources through repeated retry attempts
+- May indicate upstream data quality issues or code bugs
+- Require investigation but should not halt the pipeline
+
+## Forces
+- **Pipeline Availability**: One bad message shouldn't stop everything
+- **Data Loss Prevention**: Can't simply drop failed messages
+- **Resource Efficiency**: Repeated retries waste compute and delay processing
+- **Root Cause Analysis**: Need full context to debug issues
+- **Automatic vs Manual**: Balance automation with human intervention
+- **Recovery**: Should be able to reprocess after fixing issues
+
+## Solution
+Implement a multi-layered approach to poison pill detection and handling:
+
+1. **Early Detection**: Identify messages that fail repeatedly
+2. **Isolation**: Route poison pills to DLQ after retry threshold
+3. **Pattern Analysis**: Detect common failure patterns
+4. **Circuit Breaking**: Stop processing if failure rate exceeds threshold
+5. **Graceful Degradation**: Continue processing valid messages
+6. **Investigation Tools**: Provide debugging context
+7. **Replay Capability**: Reprocess after fixes
+
+### Detection Strategies
+
+**Retry Counter**: Track per-message retry count, route to DLQ at threshold
+**Error Pattern Matching**: Identify specific error types (schema, validation)
+**Time-Based Detection**: Isolate messages that timeout consistently
+**Health Scoring**: Calculate message health score based on processing history
+
+## Structure
+
+### Poison Pill Detection Pipeline
+```
+Message → [Validation] → [Processing] → Success
+            ↓ Invalid       ↓ Exception
+         [Retry Counter Check]
+            ↓ < Max Retries  ↓ >= Max Retries
+         [Requeue]         [DLQ + Alert]
+```
+
+### Components
+- **Message Validator**: Pre-processing validation checks
+- **Retry Tracker**: Maintains retry count per message
+- **Error Classifier**: Categorizes failures (transient vs permanent)
+- **DLQ Router**: Sends poison pills to dead-letter queue
+- **Alert Manager**: Notifies on poison pill detection
+- **Analysis Dashboard**: Visualizes poison pill patterns
+
+## Implementation Examples
+
+### Basic Poison Pill Detection (Python)
+```python
+import json
+import logging
+from dataclasses import dataclass
+from typing import Optional
+from enum import Enum
+
+class ErrorType(Enum):
+    TRANSIENT = "transient"
+    PERMANENT = "permanent"
+    UNKNOWN = "unknown"
+
+@dataclass
+class ProcessingResult:
+    success: bool
+    error_type: Optional[ErrorType] = None
+    error_message: Optional[str] = None
+
+class PoisonPillHandler:
+    def __init__(self, max_retries=3):
+        self.max_retries = max_retries
+        self.retry_counts = {}  # In production, use Redis/DynamoDB
+
+    def process_message(self, message_id, message_body):
+        """Process message with poison pill detection"""
+
+        # Get current retry count
+        retry_count = self.retry_counts.get(message_id, 0)
+
+        # Pre-validation
+        validation_result = self.validate_message(message_body)
+        if not validation_result.success:
+            return self.handle_validation_failure(
+                message_id, message_body, validation_result
+            )
+
+        # Attempt processing
+        try:
+            result = self.process(message_body)
+
+            # Success - reset retry count
+            if message_id in self.retry_counts:
+                del self.retry_counts[message_id]
+
+            return result
+
+        except Exception as e:
+            # Classify error
+            error_type = self.classify_error(e)
+
+            if error_type == ErrorType.PERMANENT or retry_count >= self.max_retries:
+                # Poison pill detected
+                return self.handle_poison_pill(
+                    message_id, message_body, e, retry_count
+                )
+            else:
+                # Retryable error
+                self.retry_counts[message_id] = retry_count + 1
+                logging.warning(
+                    f"Retry {retry_count + 1}/{self.max_retries} for {message_id}: {e}"
+                )
+                raise  # Re-raise for retry
+
+    def validate_message(self, message_body) -> ProcessingResult:
+        """Validate message structure and content"""
+        try:
+            # Schema validation
+            if not isinstance(message_body, dict):
+                return ProcessingResult(
+                    success=False,
+                    error_type=ErrorType.PERMANENT,
+                    error_message="Invalid message format: not a dict"
+                )
+
+            # Required fields
+            required_fields = ['order_id', 'customer_id', 'items']
+            missing = [f for f in required_fields if f not in message_body]
+            if missing:
+                return ProcessingResult(
+                    success=False,
+                    error_type=ErrorType.PERMANENT,
+                    error_message=f"Missing required fields: {missing}"
+                )
+
+            # Data type validation
+            if not isinstance(message_body.get('items'), list):
+                return ProcessingResult(
+                    success=False,
+                    error_type=ErrorType.PERMANENT,
+                    error_message="Invalid items field: must be a list"
+                )
+
+            return ProcessingResult(success=True)
+
+        except Exception as e:
+            return ProcessingResult(
+                success=False,
+                error_type=ErrorType.UNKNOWN,
+                error_message=str(e)
+            )
+
+    def classify_error(self, error: Exception) -> ErrorType:
+        """Classify error as transient or permanent"""
+
+        # Permanent errors
+        permanent_errors = (
+            ValueError,
+            KeyError,
+            TypeError,
+            json.JSONDecodeError,
+        )
+        if isinstance(error, permanent_errors):
+            return ErrorType.PERMANENT
+
+        # Transient errors
+        transient_errors = (
+            TimeoutError,
+            ConnectionError,
+        )
+        if isinstance(error, transient_errors):
+            return ErrorType.TRANSIENT
+
+        # Check error message patterns
+        error_msg = str(error).lower()
+        if any(pattern in error_msg for pattern in ['timeout', 'connection', 'unavailable']):
+            return ErrorType.TRANSIENT
+
+        return ErrorType.UNKNOWN
+
+    def handle_poison_pill(self, message_id, message_body, error, retry_count):
+        """Handle detected poison pill message"""
+
+        poison_pill_data = {
+            'message_id': message_id,
+            'original_message': message_body,
+            'error_type': type(error).__name__,
+            'error_message': str(error),
+            'retry_count': retry_count,
+            'timestamp': datetime.utcnow().isoformat()
+        }
+
+        # Send to DLQ
+        self.send_to_dlq(poison_pill_data)
+
+        # Alert
+        self.send_alert(f"Poison pill detected: {message_id}")
+
+        # Log
+        logging.error(
+            f"Poison pill detected - Message: {message_id}, "
+            f"Error: {error}, Retries: {retry_count}"
+        )
+
+        # Clean up retry counter
+        if message_id in self.retry_counts:
+            del self.retry_counts[message_id]
+
+    def handle_validation_failure(self, message_id, message_body, result):
+        """Handle validation failures (immediate poison pill)"""
+
+        # Validation failures are typically permanent
+        # Skip retries and go straight to DLQ
+        poison_pill_data = {
+            'message_id': message_id,
+            'original_message': message_body,
+            'error_type': 'ValidationError',
+            'error_message': result.error_message,
+            'retry_count': 0,
+            'validation_failure': True,
+            'timestamp': datetime.utcnow().isoformat()
+        }
+
+        self.send_to_dlq(poison_pill_data)
+        self.send_alert(f"Validation failure: {message_id}")
+
+        logging.error(f"Validation failed for {message_id}: {result.error_message}")
+```
+
+### Kafka Consumer with Poison Pill Detection
+```java
+import org.apache.kafka.clients.consumer.*;
+import org.apache.kafka.clients.producer.*;
+import java.time.Duration;
+import java.util.*;
+
+public class PoisonPillConsumer {
+    private final Consumer<String, String> consumer;
+    private final Producer<String, String> dlqProducer;
+    private final Map<String, Integer> retryTracker = new HashMap<>();
+    private static final int MAX_RETRIES = 3;
+
+    public void pollAndProcess() {
+        while (true) {
+            ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(100));
+
+            for (ConsumerRecord<String, String> record : records) {
+                String messageId = record.key();
+
+                try {
+                    // Pre-validation
+                    ValidationResult validation = validateMessage(record.value());
+                    if (!validation.isValid()) {
+                        handlePoisonPill(record, validation.getError(), 0, "VALIDATION_FAILURE");
+                        consumer.commitSync();
+                        continue;
+                    }
+
+                    // Process message
+                    processMessage(record.value());
+
+                    // Success - commit and reset retries
+                    consumer.commitSync();
+                    retryTracker.remove(messageId);
+
+                } catch (PermanentException e) {
+                    // Immediate poison pill
+                    handlePoisonPill(record, e, 0, "PERMANENT_ERROR");
+                    consumer.commitSync();
+
+                } catch (Exception e) {
+                    // Check retry count
+                    int retries = retryTracker.getOrDefault(messageId, 0);
+
+                    if (retries >= MAX_RETRIES) {
+                        handlePoisonPill(record, e, retries, "RETRY_EXHAUSTED");
+                        consumer.commitSync();
+                        retryTracker.remove(messageId);
+                    } else {
+                        retryTracker.put(messageId, retries + 1);
+                        logger.warn("Retry {}/{} for message {}: {}",
+                            retries + 1, MAX_RETRIES, messageId, e.getMessage());
+                        // Don't commit - message will be redelivered
+                    }
+                }
+            }
+        }
+    }
+
+    private void handlePoisonPill(ConsumerRecord<String, String> record,
+                                   Throwable error,
+                                   int retryCount,
+                                   String poisonType) {
+        PoisonPillMessage poisonPill = PoisonPillMessage.builder()
+            .originalTopic(record.topic())
+            .partition(record.partition())
+            .offset(record.offset())
+            .key(record.key())
+            .value(record.value())
+            .timestamp(record.timestamp())
+            .errorType(error.getClass().getName())
+            .errorMessage(error.getMessage())
+            .stackTrace(getStackTrace(error))
+            .retryCount(retryCount)
+            .poisonType(poisonType)
+            .detectedAt(System.currentTimeMillis())
+            .build();
+
+        // Send to DLQ
+        ProducerRecord<String, String> dlqRecord = new ProducerRecord<>(
+            "poison-pill-dlq",
+            record.key(),
+            toJson(poisonPill)
+        );
+        dlqProducer.send(dlqRecord);
+
+        // Emit metric
+        metrics.counter("poison_pill_detected",
+            "type", poisonType,
+            "topic", record.topic()
+        ).increment();
+
+        // Alert if rate is high
+        checkPoisonPillRate();
+
+        logger.error("Poison pill detected: topic={}, offset={}, type={}, error={}",
+            record.topic(), record.offset(), poisonType, error.getMessage());
+    }
+
+    private ValidationResult validateMessage(String message) {
+        try {
+            Order order = parseOrder(message);
+
+            // Schema validation
+            if (order.getOrderId() == null || order.getOrderId().isEmpty()) {
+                return ValidationResult.invalid("Missing order_id");
+            }
+
+            if (order.getItems() == null || order.getItems().isEmpty()) {
+                return ValidationResult.invalid("Missing or empty items");
+            }
+
+            // Business rule validation
+            if (order.getTotalAmount() < 0) {
+                return ValidationResult.invalid("Negative total amount");
+            }
+
+            return ValidationResult.valid();
+
+        } catch (JsonParseException e) {
+            return ValidationResult.invalid("Invalid JSON: " + e.getMessage());
+        }
+    }
+}
+```
+
+### Circuit Breaker for Poison Pill Flood
+```python
+from datetime import datetime, timedelta
+from collections import deque
+
+class PoisonPillCircuitBreaker:
+    """
+    Circuit breaker to stop processing if poison pill rate is too high.
+    Prevents resource waste when systemic issues occur.
+    """
+
+    def __init__(self, failure_threshold=0.5, window_seconds=60, min_samples=10):
+        self.failure_threshold = failure_threshold
+        self.window_seconds = window_seconds
+        self.min_samples = min_samples
+        self.events = deque()  # (timestamp, is_failure)
+        self.state = "CLOSED"  # CLOSED, OPEN, HALF_OPEN
+
+    def record_success(self):
+        """Record successful message processing"""
+        self._add_event(False)
+        if self.state == "HALF_OPEN":
+            # Test passed, close circuit
+            self.state = "CLOSED"
+
+    def record_failure(self):
+        """Record poison pill detection"""
+        self._add_event(True)
+        self._evaluate_circuit()
+
+    def _add_event(self, is_failure):
+        now = datetime.utcnow()
+        self.events.append((now, is_failure))
+
+        # Remove events outside window
+        cutoff = now - timedelta(seconds=self.window_seconds)
+        while self.events and self.events[0][0] < cutoff:
+            self.events.popleft()
+
+    def _evaluate_circuit(self):
+        """Check if circuit should open"""
+        if len(self.events) < self.min_samples:
+            return
+
+        failures = sum(1 for _, is_failure in self.events if is_failure)
+        failure_rate = failures / len(self.events)
+
+        if failure_rate >= self.failure_threshold:
+            if self.state == "CLOSED":
+                self.state = "OPEN"
+                self._send_alert("Circuit breaker OPENED - high poison pill rate")
+
+    def allow_processing(self):
+        """Check if processing should continue"""
+        if self.state == "CLOSED":
+            return True
+        elif self.state == "OPEN":
+            # Try to recover after some time
+            if len(self.events) == 0:
+                self.state = "HALF_OPEN"
+                return True
+            return False
+        elif self.state == "HALF_OPEN":
+            # Allow one message to test recovery
+            return True
+
+        return False
+
+    def _send_alert(self, message):
+        logging.critical(message)
+        # Send to alerting system
+```
+
+### Pattern Analysis for Poison Pills
+```python
+from collections import Counter
+import re
+
+class PoisonPillAnalyzer:
+    """Analyze poison pill patterns to identify root causes"""
+
+    def __init__(self):
+        self.error_patterns = Counter()
+        self.field_patterns = Counter()
+        self.source_patterns = Counter()
+
+    def analyze_poison_pill(self, poison_pill):
+        """Extract patterns from poison pill"""
+
+        # Error type patterns
+        error_type = poison_pill.get('error_type', 'Unknown')
+        self.error_patterns[error_type] += 1
+
+        # Field-level issues
+        if 'validation_errors' in poison_pill:
+            for field_error in poison_pill['validation_errors']:
+                field = field_error.get('field', 'unknown')
+                self.field_patterns[field] += 1
+
+        # Source system patterns
+        source = poison_pill.get('source_system', 'unknown')
+        self.source_patterns[source] += 1
+
+    def get_top_issues(self, top_n=10):
+        """Get most common poison pill issues"""
+        return {
+            'error_types': self.error_patterns.most_common(top_n),
+            'problematic_fields': self.field_patterns.most_common(top_n),
+            'problematic_sources': self.source_patterns.most_common(top_n)
+        }
+
+    def suggest_fixes(self):
+        """Suggest potential fixes based on patterns"""
+        suggestions = []
+
+        # Schema issues
+        if any('schema' in error.lower() for error in self.error_patterns):
+            suggestions.append({
+                'issue': 'Schema validation failures',
+                'fix': 'Update schema or add backward compatibility'
+            })
+
+        # Specific field issues
+        for field, count in self.field_patterns.most_common(5):
+            if count > 10:
+                suggestions.append({
+                    'issue': f'Frequent failures on field: {field}',
+                    'fix': f'Review data quality for {field} upstream'
+                })
+
+        return suggestions
+```
+
+### Poison Pill Dashboard Query
+```sql
+-- Top poison pill patterns (last 24 hours)
+SELECT
+    error_type,
+    poison_type,
+    COUNT(*) AS occurrences,
+    COUNT(DISTINCT source_system) AS affected_sources,
+    MIN(detected_at) AS first_seen,
+    MAX(detected_at) AS last_seen,
+    ARRAY_AGG(DISTINCT SUBSTRING(error_message, 1, 100)) AS sample_errors
+FROM poison_pill_dlq
+WHERE detected_at > NOW() - INTERVAL '24 hours'
+GROUP BY error_type, poison_type
+ORDER BY occurrences DESC
+LIMIT 20;
+
+-- Poison pill rate over time
+SELECT
+    DATE_TRUNC('hour', detected_at) AS hour,
+    COUNT(*) AS poison_pills,
+    COUNT(*) * 100.0 / (
+        SELECT COUNT(*) FROM processed_messages
+        WHERE timestamp >= DATE_TRUNC('hour', poison_pill_dlq.detected_at)
+        AND timestamp < DATE_TRUNC('hour', poison_pill_dlq.detected_at) + INTERVAL '1 hour'
+    ) AS poison_pill_percentage
+FROM poison_pill_dlq
+WHERE detected_at > NOW() - INTERVAL '7 days'
+GROUP BY hour
+ORDER BY hour;
+```
+
+## Consequences
+
+### Benefits
+- **Pipeline Resilience**: Bad messages don't block processing
+- **Resource Efficiency**: Stop wasting compute on unprocessable messages
+- **Fast Detection**: Early identification of problematic messages
+- **Pattern Visibility**: Understand common failure modes
+- **Automatic Handling**: Minimal manual intervention required
+- **Debuggability**: Full context for investigation
+
+### Drawbacks
+- **Complexity**: Additional logic and infrastructure required
+- **False Positives**: May flag valid messages during code bugs
+- **Storage Overhead**: Need to persist poison pills
+- **Monitoring Required**: Must actively monitor and investigate
+- **Tuning Needed**: Retry thresholds require calibration
+
+## Applicability
+
+**Use when**:
+- Processing messages from diverse or untrusted sources
+- Message schema or format can vary
+- Single bad message can block entire queue/partition
+- Need high pipeline availability
+- Dealing with external data quality issues
+
+**Avoid when**:
+- All messages are from trusted, validated sources
+- Schema is strictly enforced at ingestion
+- Can tolerate occasional pipeline blocks
+- Messages are homogeneous and well-validated
+
+## Required Traits
+- **Retry Tracking**: Maintain retry count per message
+- **Error Classification**: Distinguish error types
+- **Dead-Letter Queue**: Storage for poison pills
+- **Validation Logic**: Pre-processing checks
+- **Monitoring**: Track poison pill rates and patterns
+
+## Related Patterns
+- **Implements**: `pat-dlq` (DLQ is storage for poison pills)
+- **Complements**: `pat-retryable` (retry before poison pill detection)
+- **Complements**: `pat-circuit-breaker` (prevent poison pill floods)
+- **Requires**: Schema validation and error handling
+
+## Tradeoffs
+
+| Aspect | Aggressive Detection | Conservative Detection |
+|--------|---------------------|----------------------|
+| False Positives | Higher | Lower |
+| Pipeline Protection | Better | Worse |
+| Manual Investigation | More | Less |
+| Processing Latency | Lower (fail fast) | Higher (more retries) |
+| Resource Usage | Lower | Higher |
+
+## Checks
+```yaml
+checks:
+  - id: chk-poison-pill-validation
+    type: validation
+    description: Message validation logic must be implemented
+    severity: error
+
+  - id: chk-poison-pill-dlq
+    type: configuration
+    description: DLQ must be configured for poison pills
+    severity: error
+
+  - id: chk-poison-pill-monitoring
+    type: observability
+    description: Poison pill rate must be monitored
+    severity: warning
+
+  - id: chk-circuit-breaker
+    type: validation
+    description: Circuit breaker for poison pill floods should exist
+    severity: warning
+```
+
+## Metrics to Watch
+- `poison_pills_detected_total` (counter) - by type, source
+- `poison_pill_rate` (gauge) - percentage of messages
+- `validation_failures_total` (counter) - by field, rule
+- `retry_exhausted_total` (counter)
+- `circuit_breaker_state` (gauge) - OPEN/CLOSED
+- `dlq_size` (gauge) - number of poison pills awaiting investigation
+
+## Known Uses
+- **Event Streaming**: Handling malformed events from external webhooks
+- **IoT Data Ingestion**: Dealing with corrupted sensor messages
+- **API Integration**: Processing responses with unexpected formats
+- **Log Aggregation**: Filtering unparseable log lines
+- **CDC Pipelines**: Handling schema evolution issues
+
+## Implementation Notes
+- Validate messages as early as possible (before heavy processing)
+- Use schema validation libraries (JSON Schema, Avro, Protobuf)
+- Implement comprehensive error classification logic
+- Set retry thresholds based on error type (lower for validation, higher for transient)
+- Monitor poison pill rates to detect systemic issues
+- Create dashboards showing poison pill patterns
+- Implement circuit breaker for poison pill floods
+- Have runbooks for common poison pill scenarios
+- Test with malformed messages during development
+
+## References
+- Enterprise Integration Patterns: Invalid Message Channel
+- AWS: Handling Message Failures in SQS
+- Martin Fowler: Circuit Breaker Pattern
+- Google SRE: Graceful Degradation
+- Kafka: Handling Poison Pills in Consumers

@@ -1,0 +1,290 @@
+---
+uid: pat-outbox-cdc
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [cdc, exactly-once, transactional, event-sourcing]
+---
+
+# Outbox Pattern for CDC
+
+## Intent
+Reliably capture and publish database changes as events, guaranteeing exactly-once delivery without dual-write anti-patterns.
+
+## Context
+- Applications need to update database AND publish events
+- Dual writes (DB + message queue) are not atomic - can lose events or double-publish
+- Traditional CDC captures all changes, not just business-relevant events
+- Microservices need to publish domain events for downstream consumers
+
+## Problem
+How do we atomically update a database and publish events without:
+- Losing events when message queue is unavailable
+- Publishing duplicate events on retries
+- Coordinating with distributed transaction coordinator (2PC complexity)
+
+## Forces
+- **Atomicity**: DB update and event publish must be atomic
+- **Exactly-Once**: Each event must be published exactly once
+- **Ordering**: Events must maintain causality order
+- **Performance**: Solution must not significantly impact transaction latency
+- **Operational Simplicity**: Avoid complex distributed transaction protocols
+
+## Solution
+Write business events to an "outbox" table within the same database transaction, then use CDC to reliably publish events from the outbox.
+
+### Architecture
+
+```
+Application → [Transaction: Update Entity + Insert Outbox] → Database
+                                                                  ↓
+                                                            CDC Connector
+                                                                  ↓
+                                                            Message Queue
+```
+
+### Outbox Table Schema
+```sql
+CREATE TABLE outbox (
+    id UUID PRIMARY KEY,
+    aggregate_type VARCHAR(255) NOT NULL,  -- e.g., 'Order', 'Payment'
+    aggregate_id VARCHAR(255) NOT NULL,     -- Business entity ID
+    event_type VARCHAR(255) NOT NULL,       -- e.g., 'OrderCreated'
+    payload JSON NOT NULL,                  -- Event data
+    created_at TIMESTAMP DEFAULT NOW(),
+    processed_at TIMESTAMP,                 -- When published
+    version INTEGER                         -- For ordering within aggregate
+);
+
+CREATE INDEX idx_outbox_unprocessed ON outbox(created_at) WHERE processed_at IS NULL;
+```
+
+## Structure
+
+### Application-Side: Transactional Outbox Write
+```java
+@Transactional
+public void createOrder(Order order) {
+    // 1. Update business entity
+    orderRepository.save(order);
+
+    // 2. Write event to outbox (same transaction)
+    OutboxEvent event = OutboxEvent.builder()
+        .id(UUID.randomUUID())
+        .aggregateType("Order")
+        .aggregateId(order.getId())
+        .eventType("OrderCreated")
+        .payload(toJson(order))
+        .version(order.getVersion())
+        .build();
+
+    outboxRepository.save(event);
+
+    // Both committed atomically
+}
+```
+
+### CDC Connector Configuration (Debezium)
+```yaml
+connector:
+  name: outbox-cdc-connector
+  config:
+    connector.class: io.debezium.connector.postgresql.PostgresConnector
+    database.hostname: postgres
+    database.dbname: orders_db
+    table.include.list: public.outbox
+
+    # Outbox transformation
+    transforms: outbox
+    transforms.outbox.type: io.debezium.transforms.outbox.EventRouter
+    transforms.outbox.table.field.event.id: id
+    transforms.outbox.table.field.event.key: aggregate_id
+    transforms.outbox.table.field.event.type: event_type
+    transforms.outbox.table.field.event.payload: payload
+    transforms.outbox.table.field.event.timestamp: created_at
+
+    # Route to topic based on aggregate type
+    transforms.outbox.route.topic.replacement: events.${routedByValue}.v1
+```
+
+### Downstream Consumer
+```yaml
+consumer:
+  topics:
+    - events.order.v1
+    - events.payment.v1
+
+  processing:
+    idempotency_key: event.id  # Outbox event ID
+    deduplication: true         # Handle exactly-once
+```
+
+## Consequences
+
+### Benefits
+- **Exactly-Once Guarantee**: DB transaction ensures atomicity
+- **No Dual-Write**: Single write to DB, CDC handles publishing
+- **Event Ordering**: Per-aggregate ordering maintained via version
+- **Auditability**: Complete event log in outbox table
+- **Resilience**: Events persist even if downstream is unavailable
+
+### Drawbacks
+- **CDC Dependency**: Requires CDC infrastructure (Debezium, etc.)
+- **Outbox Table Growth**: Needs periodic cleanup/archival
+- **Latency**: Extra hop through CDC adds delay (~100ms-1s)
+- **Schema Coupling**: Outbox schema must align with CDC connector
+
+## Applicability
+
+**Use when**:
+- Need exactly-once event delivery from transactional databases
+- Publishing domain events from microservices
+- Cannot tolerate event loss or duplication
+- Using CDC for data replication
+
+**Avoid when**:
+- Application has no database (stateless)
+- Event publishing can tolerate at-least-once (simpler patterns exist)
+- Performance requirements prohibit transaction overhead
+
+## Required Traits
+- **Transactional Database**: PostgreSQL, MySQL, SQL Server, Oracle
+- **CDC Connector**: Debezium or equivalent
+- **Idempotent Consumers**: Downstream must handle duplicate events (defense-in-depth)
+- **Outbox Cleanup**: Scheduled job to archive/delete processed events
+
+## Related Patterns
+- **Solves**: `apn-dual-write` (dual-write anti-pattern)
+- **Requires**: `pat-idempotent` (for consumers)
+- **Complements**: `pat-exactly-once`, `pat-event-sourcing`
+- **Alternative**: `pat-transaction-log-tailing` (direct CDC without outbox table)
+
+## Tradeoffs
+
+| Aspect | Outbox Pattern | Dual-Write | Direct CDC (All Tables) |
+|--------|---------------|------------|------------------------|
+| Atomicity | ✓ Guaranteed | ✗ Not atomic | ✓ Guaranteed |
+| Exactly-Once | ✓ Yes | ✗ No | ✓ Yes |
+| Event Filtering | ✓ Only business events | ✓ Custom | ✗ All changes |
+| Latency | Medium (CDC lag) | Low | Medium (CDC lag) |
+| Complexity | Medium | Low | High |
+
+## Checks
+```yaml
+checks:
+  - id: chk-outbox-table-exists
+    type: presence
+    description: Systems using outbox pattern must have outbox table
+    severity: error
+
+  - id: chk-cdc-connector-configured
+    type: configuration
+    description: CDC connector must be configured for outbox table
+    severity: error
+
+  - id: chk-outbox-cleanup-scheduled
+    type: operation
+    description: Outbox table must have cleanup job
+    severity: warning
+
+  - id: chk-consumer-idempotency
+    type: validation
+    description: Consumers must implement idempotency
+    severity: error
+```
+
+## Metrics to Watch
+- `outbox_events_written_total` (counter)
+- `outbox_events_published_total` (counter)
+- `outbox_lag_seconds` (gauge) - Time between write and publish
+- `outbox_table_size_rows` (gauge)
+- `cdc_connector_lag_seconds` (gauge)
+- `duplicate_events_detected_total` (counter) - at consumer
+
+## Known Uses
+- **E-Commerce Order Processing**: Atomically create order + publish OrderCreated event
+- **Payment Systems**: Ensure payment DB update + event emission are atomic
+- **Inventory Management**: Stock updates trigger inventory events
+- **User Service**: User registration triggers welcome email event
+
+## Implementation Examples
+
+### Spring Boot with Debezium Outbox
+```java
+@Entity
+@Table(name = "outbox")
+public class OutboxEvent {
+    @Id
+    private UUID id;
+
+    @Column(name = "aggregate_type")
+    private String aggregateType;
+
+    @Column(name = "aggregate_id")
+    private String aggregateId;
+
+    @Column(name = "event_type")
+    private String eventType;
+
+    @Column(columnDefinition = "jsonb")
+    private String payload;
+
+    @Column(name = "created_at")
+    private Instant createdAt = Instant.now();
+
+    private Integer version;
+}
+
+@Service
+public class OrderService {
+    @Transactional
+    public void createOrder(CreateOrderCommand cmd) {
+        Order order = new Order(cmd);
+        orderRepository.save(order);
+
+        outboxRepository.save(OutboxEvent.of(
+            "Order", order.getId(),
+            "OrderCreated", order,
+            order.getVersion()
+        ));
+    }
+}
+```
+
+### Outbox Cleanup Job
+```sql
+-- Archive and delete processed events older than 7 days
+WITH archived AS (
+    INSERT INTO outbox_archive
+    SELECT * FROM outbox
+    WHERE processed_at < NOW() - INTERVAL '7 days'
+    RETURNING id
+)
+DELETE FROM outbox
+WHERE id IN (SELECT id FROM archived);
+```
+
+### Consumer with Idempotency Check
+```python
+def handle_order_created(event):
+    event_id = event['id']
+
+    # Idempotency check using event ID
+    if processed_events.exists(event_id):
+        logger.info(f"Duplicate event {event_id}, skipping")
+        return
+
+    # Process event
+    order_data = event['payload']
+    create_shipment(order_data)
+
+    # Mark as processed
+    processed_events.add(event_id)
+```
+
+## References
+- Chris Richardson: Transactional Outbox Pattern
+- Debezium: Outbox Event Router
+- Martin Kleppmann: Designing Data-Intensive Applications (Chapter 11)

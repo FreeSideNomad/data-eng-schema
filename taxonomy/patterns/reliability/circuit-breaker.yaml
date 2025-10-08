@@ -1,0 +1,651 @@
+---
+uid: pat-circuit-breaker
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [reliability, fault-tolerance, resilience, failure-handling]
+---
+
+# Circuit Breaker
+
+## Intent
+Prevent cascading failures and resource exhaustion by automatically stopping calls to a failing service or operation, allowing it time to recover while failing fast for subsequent requests.
+
+## Context
+- Distributed systems depend on multiple external services (APIs, databases, message queues)
+- Services can become slow or unavailable due to failures, overload, or network issues
+- Retrying calls to failing services wastes resources and increases latency
+- Slow responses can exhaust connection pools and thread pools
+- Failures can cascade through dependent services
+- Need to detect failures quickly and recover automatically
+
+## Problem
+How do we prevent resource exhaustion and cascading failures when:
+- External services become slow or unresponsive
+- Repeated retries waste compute and delay processing
+- Timeout accumulation blocks threads and connections
+- Failures propagate to upstream services
+- Manual intervention is too slow to prevent outages
+- Need to allow service recovery without immediate load
+
+## Forces
+- **Failure Detection**: Need to quickly identify failing services
+- **Resource Protection**: Prevent exhaustion of threads, connections, memory
+- **Fast Failure**: Fail quickly rather than waiting for timeouts
+- **Recovery Testing**: Periodically test if service has recovered
+- **False Positives**: Avoid triggering circuit breaker on transient issues
+- **Graceful Degradation**: Provide fallback responses when circuit is open
+
+## Solution
+Wrap calls to external services with a circuit breaker that monitors for failures and has three states:
+
+### Circuit States
+
+**CLOSED (Normal Operation)**:
+- All requests pass through normally
+- Monitor failure rate and response time
+- Transition to OPEN if failure threshold exceeded
+
+**OPEN (Failing)**:
+- Requests fail immediately without calling service
+- Return error or fallback response
+- After timeout period, transition to HALF_OPEN to test recovery
+
+**HALF_OPEN (Testing Recovery)**:
+- Allow limited requests through to test if service recovered
+- If successful, transition back to CLOSED
+- If failed, return to OPEN state
+
+### State Transition Diagram
+```
+    Success rate OK
+CLOSED ──────────────────> CLOSED
+  │                           ▲
+  │ Failure threshold         │
+  │ exceeded                  │ Test requests
+  │                           │ succeed
+  ↓                           │
+OPEN ───────────────────> HALF_OPEN
+    After timeout period       │
+                              │ Test requests
+                              │ fail
+                              ↓
+                            OPEN
+```
+
+## Structure
+
+### Circuit Breaker Architecture
+```
+Client → [Circuit Breaker] → External Service
+              │
+              ├─ CLOSED: Pass through
+              ├─ OPEN: Fail fast / Fallback
+              └─ HALF_OPEN: Limited test calls
+```
+
+### Components
+- **Request Monitor**: Tracks success/failure rate and latency
+- **State Machine**: Manages circuit state transitions
+- **Failure Detector**: Determines when to open circuit
+- **Recovery Tester**: Probes service health in HALF_OPEN state
+- **Fallback Handler**: Provides alternative responses when circuit is open
+- **Metrics Collector**: Tracks circuit breaker events and state
+
+## Implementation Examples
+
+### Python Circuit Breaker
+```python
+import time
+import threading
+from enum import Enum
+from typing import Callable, Any, Optional
+from collections import deque
+from datetime import datetime, timedelta
+
+class CircuitState(Enum):
+    CLOSED = "CLOSED"
+    OPEN = "OPEN"
+    HALF_OPEN = "HALF_OPEN"
+
+class CircuitBreakerError(Exception):
+    """Raised when circuit breaker is open"""
+    pass
+
+class CircuitBreaker:
+    """
+    Circuit breaker implementation for protecting against cascading failures.
+    """
+
+    def __init__(
+        self,
+        failure_threshold: float = 0.5,  # 50% failure rate
+        success_threshold: int = 2,      # Successes needed to close
+        timeout: int = 60,               # Seconds before trying HALF_OPEN
+        window_size: int = 100,          # Rolling window size
+        expected_exception: type = Exception
+    ):
+        self.failure_threshold = failure_threshold
+        self.success_threshold = success_threshold
+        self.timeout = timeout
+        self.window_size = window_size
+        self.expected_exception = expected_exception
+
+        self.state = CircuitState.CLOSED
+        self.failure_count = 0
+        self.success_count = 0
+        self.last_failure_time = None
+
+        self.recent_calls = deque(maxlen=window_size)  # (timestamp, success)
+        self.lock = threading.RLock()
+
+    def call(self, func: Callable, *args, **kwargs) -> Any:
+        """
+        Execute function with circuit breaker protection.
+        """
+        with self.lock:
+            # Check if we should transition from OPEN to HALF_OPEN
+            if self.state == CircuitState.OPEN:
+                if self._should_attempt_reset():
+                    self.state = CircuitState.HALF_OPEN
+                    self.success_count = 0
+                else:
+                    raise CircuitBreakerError(
+                        f"Circuit breaker is OPEN. Last failure: {self.last_failure_time}"
+                    )
+
+        # Attempt the call
+        try:
+            result = func(*args, **kwargs)
+            self._on_success()
+            return result
+
+        except self.expected_exception as e:
+            self._on_failure()
+            raise
+
+    def _on_success(self):
+        """Record successful call"""
+        with self.lock:
+            self.recent_calls.append((datetime.utcnow(), True))
+
+            if self.state == CircuitState.HALF_OPEN:
+                self.success_count += 1
+                if self.success_count >= self.success_threshold:
+                    # Recovered - close circuit
+                    self._close()
+            elif self.state == CircuitState.CLOSED:
+                # Reset failure count on success
+                self.failure_count = 0
+
+    def _on_failure(self):
+        """Record failed call"""
+        with self.lock:
+            self.recent_calls.append((datetime.utcnow(), False))
+            self.failure_count += 1
+            self.last_failure_time = datetime.utcnow()
+
+            if self.state == CircuitState.HALF_OPEN:
+                # Failed during recovery test - back to OPEN
+                self._open()
+            elif self.state == CircuitState.CLOSED:
+                # Check if failure threshold exceeded
+                failure_rate = self._calculate_failure_rate()
+                if failure_rate >= self.failure_threshold:
+                    self._open()
+
+    def _calculate_failure_rate(self) -> float:
+        """Calculate failure rate from recent calls"""
+        if not self.recent_calls:
+            return 0.0
+
+        failures = sum(1 for _, success in self.recent_calls if not success)
+        return failures / len(self.recent_calls)
+
+    def _should_attempt_reset(self) -> bool:
+        """Check if enough time passed to try HALF_OPEN"""
+        if self.last_failure_time is None:
+            return False
+
+        elapsed = (datetime.utcnow() - self.last_failure_time).total_seconds()
+        return elapsed >= self.timeout
+
+    def _open(self):
+        """Transition to OPEN state"""
+        self.state = CircuitState.OPEN
+        print(f"Circuit breaker OPENED at {datetime.utcnow()}")
+        # Emit metric
+        self._emit_metric("circuit_breaker_opened")
+
+    def _close(self):
+        """Transition to CLOSED state"""
+        self.state = CircuitState.CLOSED
+        self.failure_count = 0
+        self.success_count = 0
+        print(f"Circuit breaker CLOSED at {datetime.utcnow()}")
+        # Emit metric
+        self._emit_metric("circuit_breaker_closed")
+
+    def get_state(self) -> CircuitState:
+        """Get current circuit state"""
+        return self.state
+
+# Usage example
+def unreliable_api_call():
+    """Simulated API call that might fail"""
+    import random
+    if random.random() < 0.3:  # 30% failure rate
+        raise Exception("API call failed")
+    return {"status": "success"}
+
+# Create circuit breaker
+breaker = CircuitBreaker(
+    failure_threshold=0.5,
+    success_threshold=2,
+    timeout=60,
+    window_size=10
+)
+
+# Use circuit breaker
+for i in range(20):
+    try:
+        result = breaker.call(unreliable_api_call)
+        print(f"Call {i}: Success - {breaker.get_state().value}")
+    except CircuitBreakerError:
+        print(f"Call {i}: Circuit OPEN - failing fast")
+    except Exception as e:
+        print(f"Call {i}: Failed - {breaker.get_state().value}")
+    time.sleep(1)
+```
+
+### Java Circuit Breaker with Resilience4j
+```java
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.vavr.control.Try;
+import java.time.Duration;
+
+public class DataPipelineCircuitBreaker {
+
+    private final CircuitBreaker circuitBreaker;
+
+    public DataPipelineCircuitBreaker() {
+        // Configure circuit breaker
+        CircuitBreakerConfig config = CircuitBreakerConfig.custom()
+            .failureRateThreshold(50)                    // 50% failure rate
+            .slowCallRateThreshold(50)                   // 50% slow call rate
+            .slowCallDurationThreshold(Duration.ofSeconds(2))
+            .waitDurationInOpenState(Duration.ofSeconds(60))
+            .permittedNumberOfCallsInHalfOpenState(3)    // Test calls
+            .minimumNumberOfCalls(10)                     // Min calls before evaluation
+            .slidingWindowSize(100)
+            .build();
+
+        CircuitBreakerRegistry registry = CircuitBreakerRegistry.of(config);
+        this.circuitBreaker = registry.circuitBreaker("externalApiBreaker");
+
+        // Register event listeners
+        circuitBreaker.getEventPublisher()
+            .onStateTransition(event ->
+                logger.info("Circuit breaker state changed: {} -> {}",
+                    event.getStateTransition().getFromState(),
+                    event.getStateTransition().getToState()))
+            .onError(event ->
+                logger.error("Circuit breaker recorded error: {}",
+                    event.getThrowable().getMessage()))
+            .onSuccess(event ->
+                logger.debug("Circuit breaker recorded success"));
+    }
+
+    public OrderResult processOrder(String orderId) {
+        // Decorate the call with circuit breaker
+        Try<OrderResult> result = Try.ofSupplier(
+            CircuitBreaker.decorateSupplier(circuitBreaker, () ->
+                externalApiCall(orderId)
+            )
+        );
+
+        return result
+            .recover(CallNotPermittedException.class, ex -> {
+                // Circuit is OPEN - use fallback
+                logger.warn("Circuit breaker is OPEN, using fallback for order: {}", orderId);
+                return getFallbackResponse(orderId);
+            })
+            .recover(Exception.class, ex -> {
+                // Other exceptions
+                logger.error("Error processing order: {}", orderId, ex);
+                throw new ProcessingException("Failed to process order", ex);
+            })
+            .get();
+    }
+
+    private OrderResult externalApiCall(String orderId) {
+        // Actual API call that might fail
+        RestTemplate restTemplate = new RestTemplate();
+        return restTemplate.getForObject(
+            "https://api.example.com/orders/" + orderId,
+            OrderResult.class
+        );
+    }
+
+    private OrderResult getFallbackResponse(String orderId) {
+        // Return cached data or default response
+        return OrderResult.builder()
+            .orderId(orderId)
+            .status("PENDING")
+            .message("Service temporarily unavailable")
+            .cached(true)
+            .build();
+    }
+}
+```
+
+### Spark Streaming with Circuit Breaker
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import udf, col
+from pyspark.sql.types import StructType, StringType
+import requests
+
+class APICircuitBreaker:
+    """Circuit breaker for external API calls in Spark"""
+
+    def __init__(self):
+        self.breaker = CircuitBreaker(
+            failure_threshold=0.5,
+            timeout=60,
+            window_size=100
+        )
+
+    def enrich_with_api(self, record_id):
+        """Call external API with circuit breaker protection"""
+        try:
+            return self.breaker.call(self._api_call, record_id)
+        except CircuitBreakerError:
+            # Circuit open - return fallback
+            return {"status": "unavailable", "cached": True}
+        except Exception as e:
+            # Other errors
+            return {"status": "error", "message": str(e)}
+
+    def _api_call(self, record_id):
+        """Actual API call"""
+        response = requests.get(
+            f"https://api.example.com/enrich/{record_id}",
+            timeout=5
+        )
+        response.raise_for_status()
+        return response.json()
+
+# Create UDF with circuit breaker
+breaker = APICircuitBreaker()
+enrich_udf = udf(lambda x: breaker.enrich_with_api(x), StringType())
+
+# Use in Spark streaming
+df = spark.readStream \
+    .format("kafka") \
+    .option("kafka.bootstrap.servers", "localhost:9092") \
+    .option("subscribe", "orders") \
+    .load()
+
+# Apply enrichment with circuit breaker protection
+enriched_df = df.withColumn("enrichment", enrich_udf(col("record_id")))
+
+query = enriched_df.writeStream \
+    .format("delta") \
+    .option("checkpointLocation", "/tmp/checkpoint") \
+    .start("/data/enriched_orders")
+```
+
+### Circuit Breaker Metrics Dashboard
+```sql
+-- Circuit breaker state over time
+SELECT
+    DATE_TRUNC('minute', timestamp) AS minute,
+    circuit_name,
+    state,
+    COUNT(*) AS state_changes
+FROM circuit_breaker_events
+WHERE timestamp > NOW() - INTERVAL '24 hours'
+  AND event_type = 'STATE_TRANSITION'
+GROUP BY minute, circuit_name, state
+ORDER BY minute DESC;
+
+-- Failure rates by circuit
+SELECT
+    circuit_name,
+    COUNT(*) FILTER (WHERE outcome = 'success') AS successes,
+    COUNT(*) FILTER (WHERE outcome = 'failure') AS failures,
+    COUNT(*) FILTER (WHERE outcome = 'rejected') AS rejected,
+    ROUND(
+        100.0 * COUNT(*) FILTER (WHERE outcome = 'failure') /
+        NULLIF(COUNT(*) FILTER (WHERE outcome IN ('success', 'failure')), 0),
+        2
+    ) AS failure_rate_pct
+FROM circuit_breaker_calls
+WHERE timestamp > NOW() - INTERVAL '1 hour'
+GROUP BY circuit_name
+ORDER BY failure_rate_pct DESC;
+
+-- Circuit breaker effectiveness
+SELECT
+    circuit_name,
+    SUM(prevented_calls) AS total_prevented_calls,
+    SUM(timeout_savings_ms) / 1000.0 AS timeout_savings_seconds,
+    SUM(resource_savings) AS resources_saved
+FROM circuit_breaker_metrics
+WHERE date = CURRENT_DATE
+GROUP BY circuit_name;
+```
+
+### Terraform: AWS Lambda with Circuit Breaker
+```hcl
+# Lambda function with circuit breaker configuration
+resource "aws_lambda_function" "order_processor" {
+  function_name = "order-processor"
+  handler       = "index.handler"
+  runtime       = "python3.9"
+
+  environment {
+    variables = {
+      CIRCUIT_BREAKER_ENABLED          = "true"
+      CIRCUIT_BREAKER_FAILURE_THRESHOLD = "0.5"
+      CIRCUIT_BREAKER_TIMEOUT          = "60"
+      CIRCUIT_BREAKER_WINDOW_SIZE      = "100"
+      EXTERNAL_API_ENDPOINT            = var.api_endpoint
+    }
+  }
+
+  # CloudWatch alarms for circuit breaker
+  depends_on = [aws_cloudwatch_log_group.lambda_logs]
+}
+
+resource "aws_cloudwatch_metric_alarm" "circuit_breaker_open" {
+  alarm_name          = "circuit-breaker-open-${var.environment}"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "CircuitBreakerOpen"
+  namespace           = "CustomMetrics/OrderProcessor"
+  period              = 60
+  statistic           = "Sum"
+  threshold           = 0
+  alarm_description   = "Circuit breaker has opened"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+```
+
+### Circuit Breaker with Fallback Cache
+```python
+import redis
+import json
+from functools import wraps
+
+class CachedCircuitBreaker:
+    """Circuit breaker with Redis cache fallback"""
+
+    def __init__(self, redis_client, cache_ttl=3600):
+        self.breaker = CircuitBreaker()
+        self.cache = redis_client
+        self.cache_ttl = cache_ttl
+
+    def with_cache_fallback(self, cache_key_func):
+        """Decorator for circuit breaker with cache fallback"""
+        def decorator(func):
+            @wraps(func)
+            def wrapper(*args, **kwargs):
+                cache_key = cache_key_func(*args, **kwargs)
+
+                try:
+                    # Try to call with circuit breaker
+                    result = self.breaker.call(func, *args, **kwargs)
+
+                    # Cache successful result
+                    self.cache.setex(
+                        cache_key,
+                        self.cache_ttl,
+                        json.dumps(result)
+                    )
+                    return result
+
+                except CircuitBreakerError:
+                    # Circuit open - try cache
+                    cached = self.cache.get(cache_key)
+                    if cached:
+                        result = json.loads(cached)
+                        result['_from_cache'] = True
+                        return result
+                    else:
+                        raise Exception("Service unavailable and no cache available")
+
+            return wrapper
+        return decorator
+
+# Usage
+redis_client = redis.Redis(host='localhost', port=6379)
+cached_breaker = CachedCircuitBreaker(redis_client)
+
+@cached_breaker.with_cache_fallback(lambda user_id: f"user:{user_id}")
+def get_user_profile(user_id):
+    """Get user profile with circuit breaker and cache fallback"""
+    response = requests.get(f"https://api.example.com/users/{user_id}")
+    response.raise_for_status()
+    return response.json()
+```
+
+## Consequences
+
+### Benefits
+- **Prevents Cascading Failures**: Stops failures from propagating
+- **Resource Protection**: Prevents exhaustion of threads, connections
+- **Fast Failure**: Fails immediately when circuit is open
+- **Automatic Recovery**: Tests service health and recovers automatically
+- **Reduced Latency**: Avoids waiting for timeouts on failing services
+- **System Stability**: Maintains overall system health during partial failures
+
+### Drawbacks
+- **Complexity**: Additional state management and configuration
+- **False Positives**: May open circuit during brief transient issues
+- **Tuning Required**: Thresholds and timeouts need calibration
+- **Degraded Functionality**: Users see errors or fallback responses
+- **Monitoring Overhead**: Need to track circuit states and transitions
+- **Testing Challenges**: Difficult to test all state transitions
+
+## Applicability
+
+**Use when**:
+- Calling external services that can fail or become slow
+- Resource exhaustion is a concern (threads, connections)
+- Cascading failures must be prevented
+- Can provide fallback responses or graceful degradation
+- Latency spikes from failing services impact user experience
+
+**Avoid when**:
+- Service calls are critical and have no fallback
+- Failure rates are extremely low and predictable
+- Immediate consistency is required for all requests
+- Circuit breaker overhead exceeds benefit
+
+## Required Traits
+- **Failure Detection**: Monitor success/failure rate and latency
+- **Timeout Configuration**: Set appropriate timeouts for service calls
+- **Fallback Strategy**: Provide alternative responses when circuit opens
+- **Metrics and Monitoring**: Track circuit state and events
+- **Testing Strategy**: Verify behavior in all states
+
+## Related Patterns
+- **Complements**: `pat-retryable` (retry before opening circuit)
+- **Complements**: `pat-dlq` (handle permanently failed requests)
+- **Complements**: Bulkhead pattern (isolate resources)
+- **Alternative**: Timeout pattern (simpler, less sophisticated)
+
+## Tradeoffs
+
+| Aspect | Circuit Breaker | Simple Retry | No Protection |
+|--------|----------------|--------------|---------------|
+| Resource Protection | Excellent | Poor | None |
+| Fast Failure | Yes (when open) | No | No |
+| Cascading Failure Prevention | Yes | No | No |
+| Complexity | High | Low | None |
+| Automatic Recovery | Yes | No | N/A |
+| Fallback Support | Yes | No | No |
+
+## Checks
+```yaml
+checks:
+  - id: chk-circuit-breaker-external-calls
+    type: validation
+    description: External service calls should use circuit breaker
+    severity: warning
+
+  - id: chk-circuit-breaker-monitoring
+    type: observability
+    description: Circuit breaker state must be monitored
+    severity: error
+
+  - id: chk-circuit-breaker-fallback
+    type: validation
+    description: Circuit breaker should have fallback strategy
+    severity: warning
+
+  - id: chk-circuit-breaker-tuning
+    type: configuration
+    description: Circuit breaker thresholds should be tuned per service
+    severity: info
+```
+
+## Metrics to Watch
+- `circuit_breaker_state` (gauge) - Current state (0=CLOSED, 1=OPEN, 2=HALF_OPEN)
+- `circuit_breaker_state_transitions_total` (counter) - by from/to state
+- `circuit_breaker_calls_total` (counter) - by outcome (success, failure, rejected)
+- `circuit_breaker_failure_rate` (gauge) - Current failure rate
+- `circuit_breaker_rejected_calls_total` (counter) - Calls blocked by open circuit
+- `circuit_breaker_latency_seconds` (histogram)
+
+## Known Uses
+- **API Gateway**: Protect against failing upstream services
+- **Data Enrichment Pipelines**: Handle unavailable enrichment services
+- **Microservices**: Prevent cascading failures between services
+- **Database Connections**: Protect against database overload
+- **Third-Party Integrations**: Handle unreliable external APIs
+
+## Implementation Notes
+- Tune failure threshold based on service SLA and acceptable error rate
+- Set timeout based on typical recovery time for service
+- Use sliding window for failure rate calculation (not fixed window)
+- Implement different circuit breakers for different failure types
+- Provide meaningful fallback responses (cached data, defaults)
+- Monitor circuit breaker state transitions closely
+- Test all state transitions thoroughly
+- Consider using proven libraries (Resilience4j, Polly, pybreaker)
+- Document expected behavior for each circuit state
+
+## References
+- Michael Nygard: Release It! - Circuit Breaker Pattern
+- Martin Fowler: CircuitBreaker
+- Netflix Hystrix: Circuit Breaker Implementation (now in maintenance)
+- Resilience4j: Modern Circuit Breaker Library
+- AWS: Implementing Circuit Breaker Pattern
+- Google SRE: Handling Cascading Failures

@@ -1,0 +1,528 @@
+---
+# Pattern Conformance Rules
+# Ensures correct usage of taxonomy patterns and pattern-specific requirements
+
+meta:
+  id: pattern-rules
+  name: Pattern Rules
+  description: Rules tying patterns to required checks, transforms, and configurations
+  version: 1.0.0
+  authors:
+    - name: Data Architecture Team
+      email: data-architecture@example.com
+  created: 2025-10-08
+  last_updated: 2025-10-08
+  tags: [patterns, taxonomy, best-practices]
+
+rules:
+  # ===== MEDALLION ARCHITECTURE =====
+  - id: pat-medallion-layers
+    name: Medallion Architecture Must Use Bronze/Silver/Gold Layers
+    description: |
+      Pipelines using medallion/lakehouse patterns must organize datasets
+      into bronze (raw), silver (clean), and gold (curated) layers.
+
+    severity: warning
+    tags: [medallion, lakehouse, layers]
+
+    selector:
+      type: pipeline
+      conditions:
+        - field: stages[*].uses_patterns
+          contains: pat-medallion-lakehouse
+
+    assertions:
+      - type: any_of
+        checks:
+          - type: datasets_tagged_with_layers
+            layers: [bronze, silver, gold]
+          - type: datasets_follow_naming
+            pattern: ".*-(bronze|silver|gold)"
+
+    message: |
+      Pipeline {entity.id} uses medallion pattern but datasets aren't organized into layers.
+
+      Medallion Architecture Layers:
+      - Bronze: Raw, unprocessed data as-is from sources
+      - Silver: Validated, cleaned, deduplicated data
+      - Gold: Business-level aggregates and curated datasets
+
+      Solution: Tag or name datasets by layer:
+
+      datasets:
+        - id: ds-orders-bronze
+          tags: [bronze, raw]
+        - id: ds-orders-silver
+          tags: [silver, clean]
+        - id: ds-orders-gold
+          tags: [gold, curated]
+
+  # ===== CDC PATTERNS =====
+  - id: pat-cdc-watermarking
+    name: CDC Patterns Should Use Watermarking
+    description: |
+      CDC-based ingestion should use watermarking to handle out-of-order
+      events and track event time vs. processing time.
+
+    severity: warning
+    tags: [cdc, watermarking]
+
+    selector:
+      type: stage
+      conditions:
+        - field: uses_patterns
+          contains_any: [pat-cdc-log-based, pat-cdc-change-tables]
+
+    assertions:
+      - type: any_of
+        checks:
+          - type: uses_pattern
+            pattern: pat-watermarking
+          - type: transform_config_exists
+            config_field: watermark_column
+
+    message: |
+      Stage {entity.id} uses CDC pattern but doesn't implement watermarking.
+
+      Impact: Without watermarking on CDC:
+      - Out-of-order events may be lost
+      - Cannot distinguish event time from ingestion time
+      - Difficult to handle late-arriving changes
+
+      Recommendation: Add watermarking:
+
+      stages:
+        - id: {entity.id}
+          uses_patterns:
+            - pat-cdc-log-based
+            - pat-watermarking  # Add this
+          transforms:
+            - type: custom
+              config:
+                watermark_column: event_timestamp
+                watermark_delay: 1h
+
+  # ===== SCD TYPE 2 =====
+  - id: pat-scd2-effective-dates
+    name: SCD Type 2 Must Track Effective Dates
+    description: |
+      Stages implementing SCD Type 2 pattern must track effective_from,
+      effective_to, and is_current fields.
+
+    severity: error
+    tags: [scd-type2, dimensional-modeling]
+
+    selector:
+      type: stage
+      conditions:
+        - field: uses_patterns
+          contains: pat-scd-type2
+
+    assertions:
+      - type: any_of
+        checks:
+          - type: output_dataset_has_fields
+            fields: [effective_from, effective_to, is_current]
+          - type: transform_exists
+            type: scd-type2
+            config_has: version_columns
+
+    message: |
+      Stage {entity.id} uses SCD Type 2 pattern but doesn't track version history.
+
+      SCD Type 2 Requirements:
+      - effective_from: When this version became active
+      - effective_to: When this version expired (null for current)
+      - is_current: Boolean indicating current version
+
+      Solution: Ensure output dataset has these fields:
+
+      datasets:
+        - id: {output_dataset}
+          schema:
+            fields:
+              - name: effective_from
+                type: timestamp
+                nullable: false
+              - name: effective_to
+                type: timestamp
+                nullable: true
+              - name: is_current
+                type: boolean
+                nullable: false
+
+  # ===== DIMENSIONAL MODELING =====
+  - id: pat-dimensional-fact-dimensions
+    name: Dimensional Models Must Have Fact and Dimension Tables
+    description: |
+      Pipelines using dimensional modeling pattern should produce both
+      fact tables (metrics) and dimension tables (attributes).
+
+    severity: warning
+    tags: [dimensional-modeling, star-schema]
+
+    selector:
+      type: pipeline
+      conditions:
+        - field: stages[*].uses_patterns
+          contains: pat-dimensional-modeling
+
+    assertions:
+      - type: outputs_include_both
+        tags_required:
+          - [fact]
+          - [dimension]
+
+    message: |
+      Pipeline {entity.id} uses dimensional modeling but doesn't produce both facts and dimensions.
+
+      Dimensional Modeling Components:
+      - Fact tables: Measurable events/transactions (orders, clicks, sales)
+      - Dimension tables: Descriptive attributes (customers, products, time)
+
+      Solution: Tag datasets appropriately:
+
+      datasets:
+        - id: ds-fact-orders
+          tags: [fact, gold]
+        - id: ds-dim-customers
+          tags: [dimension, gold]
+        - id: ds-dim-products
+          tags: [dimension, gold]
+
+  # ===== DEDUPLICATION =====
+  - id: pat-dedup-config
+    name: Deduplication Pattern Requires Dedup Key
+    description: |
+      Stages using deduplication pattern must configure dedup keys
+      and keep strategy.
+
+    severity: error
+    tags: [deduplication]
+
+    selector:
+      type: stage
+      conditions:
+        - field: uses_patterns
+          contains: pat-deduplication
+
+    assertions:
+      - type: transform_exists
+        type: deduplication
+        config_has: dedup_key
+
+    message: |
+      Stage {entity.id} uses deduplication pattern but transform lacks dedup_key config.
+
+      Solution: Configure deduplication properly:
+
+      transforms:
+        - id: trf-dedupe
+          type: deduplication
+          config:
+            dedup_key: [id, timestamp]  # Fields for deduplication
+            keep: last  # or 'first'
+            watermark_column: event_time  # For streaming
+
+  # ===== WINDOWED AGGREGATIONS =====
+  - id: pat-windowed-config
+    name: Windowed Aggregations Must Specify Window Type
+    description: |
+      Stages performing windowed aggregations must specify window type
+      (tumbling, sliding, session) and parameters.
+
+    severity: error
+    tags: [windowing, aggregation]
+
+    selector:
+      type: transform
+      conditions:
+        - field: type
+          equals: window
+
+    assertions:
+      - type: field_exists
+        path: config.window_type
+      - type: field_in
+        path: config.window_type
+        values: [tumbling, sliding, session]
+      - type: any_of
+        checks:
+          - type: field_exists
+            path: config.window_size
+          - type: field_exists
+            path: config.session_gap
+
+    message: |
+      Transform {entity.id} is a window but doesn't specify window configuration.
+
+      Window Types:
+      - tumbling: Fixed, non-overlapping windows
+      - sliding: Fixed-size windows that slide by interval
+      - session: Dynamic windows based on activity gaps
+
+      Solution: Configure window parameters:
+
+      For tumbling:
+      config:
+        window_type: tumbling
+        window_size: 5m
+        watermark_delay: 1m
+
+      For sliding:
+      config:
+        window_type: sliding
+        window_size: 5m
+        slide_interval: 1m
+
+      For session:
+      config:
+        window_type: session
+        session_gap: 30m
+
+  # ===== MERGE/UPSERT =====
+  - id: pat-merge-upsert-mode
+    name: Merge/Upsert Must Specify Update Strategy
+    description: |
+      Stages using merge/upsert pattern must specify which columns to update
+      on conflict.
+
+    severity: warning
+    tags: [merge, upsert]
+
+    selector:
+      type: stage
+      conditions:
+        - field: uses_patterns
+          contains: pat-merge-upsert
+
+    assertions:
+      - type: transform_exists
+        type: upsert
+        config_has: update_columns
+
+    message: |
+      Stage {entity.id} uses merge/upsert pattern but doesn't specify update columns.
+
+      Impact: Without update column specification:
+      - Unclear which fields are updated vs. inserted
+      - May update fields that shouldn't change
+      - Difficult to understand merge behavior
+
+      Recommendation: Specify update columns:
+
+      transforms:
+        - type: upsert
+          config:
+            merge_key: order_id
+            update_columns: [status, updated_at, total_amount]
+            # Columns not in this list won't be updated on conflict
+
+  # ===== PARTITIONING STRATEGIES =====
+  - id: pat-partitioning-spec
+    name: Partitioned Datasets Must Specify Strategy
+    description: |
+      Datasets using partitioning patterns should specify partitioning
+      strategy (daily, monthly, hash, range).
+
+    severity: warning
+    tags: [partitioning, performance]
+
+    selector:
+      type: dataset
+      conditions:
+        - field: partitioning
+          exists: true
+
+    assertions:
+      - type: field_exists
+        path: partitioning.strategy
+      - type: field_in
+        path: partitioning.strategy
+        values: [daily, monthly, yearly, hash, range, custom]
+
+    message: |
+      Dataset {entity.id} has partitioning but doesn't specify strategy.
+
+      Partitioning Strategies:
+      - daily: Partition by date (most common)
+      - monthly: Partition by month (for historical data)
+      - hash: Partition by hash of key (for even distribution)
+      - range: Partition by value ranges
+
+      Solution: Specify strategy:
+
+      partitioning:
+        columns: [event_date]
+        strategy: daily
+
+  # ===== REPLAY/BACKFILL =====
+  - id: pat-replay-idempotency
+    name: Replay/Backfill Patterns Must Be Idempotent
+    description: |
+      Pipelines designed for replay or backfill must be idempotent to
+      ensure safe reprocessing.
+
+    severity: error
+    tags: [replay, backfill, idempotency]
+
+    selector:
+      type: pipeline
+      conditions:
+        - field: stages[*].uses_patterns
+          contains_any: [pat-replay-backfill, pat-backfill]
+
+    assertions:
+      - type: any_of
+        checks:
+          - type: field_contains
+            path: traits
+            value: idempotent
+          - type: uses_pattern
+            pattern: pat-idempotent
+
+    message: |
+      Pipeline {entity.id} uses replay/backfill pattern but isn't idempotent.
+
+      Problem: Non-idempotent backfills can:
+      - Duplicate data
+      - Corrupt aggregations
+      - Produce inconsistent results
+
+      Solution: Make pipeline idempotent:
+
+      1. Add idempotent trait:
+         traits: [idempotent]
+
+      2. Use merge/upsert instead of append
+      3. Use deduplication
+      4. Ensure deterministic transformations
+
+  # ===== FEATURE STORE =====
+  - id: pat-feature-store-metadata
+    name: Feature Store Patterns Must Include Feature Metadata
+    description: |
+      Datasets used in feature stores should include feature metadata
+      like feature type, serving strategy, and update frequency.
+
+    severity: warning
+    tags: [feature-store, ml]
+
+    selector:
+      type: dataset
+      conditions:
+        - field: tags
+          contains: feature-store
+
+    assertions:
+      - type: field_exists
+        path: feature_metadata
+
+    message: |
+      Dataset {entity.id} is a feature store but lacks feature metadata.
+
+      Impact: Without feature metadata:
+      - Unclear how features are computed
+      - Cannot optimize serving strategy
+      - Difficult to understand freshness requirements
+
+      Recommendation: Add feature metadata:
+
+      feature_metadata:
+        feature_type: batch  # or streaming, on-demand
+        serving_strategy: precomputed  # or real-time
+        update_frequency: hourly
+        features:
+          - name: customer_lifetime_value
+            dtype: float
+            description: Total customer spend
+          - name: days_since_last_purchase
+            dtype: int
+            description: Recency metric
+
+  # ===== LINEAGE CAPTURE =====
+  - id: pat-lineage-required
+    name: Complex Pipelines Should Capture Lineage
+    description: |
+      Pipelines with multiple stages and transformations should document
+      data lineage for traceability.
+
+    severity: warning
+    tags: [lineage, traceability]
+
+    selector:
+      type: pipeline
+      conditions:
+        - field: stages
+          count_greater_than: 2
+
+    assertions:
+      - type: related_exists
+        entity_type: lineage
+
+    message: |
+      Pipeline {entity.id} has {entity.stages.length} stages but no lineage documentation.
+
+      Impact: Without lineage:
+      - Difficult to trace data flow
+      - Cannot perform impact analysis
+      - Hard to debug data quality issues
+
+      Recommendation: Document lineage relationships:
+
+      lineage:
+        - id: lin-stage1-to-stage2
+          upstream: ds-input
+          downstream: ds-intermediate
+          transform: trf-process-1
+          relationship: one-to-one
+
+        - id: lin-stage2-to-output
+          upstream: ds-intermediate
+          downstream: ds-output
+          transform: trf-aggregate
+          relationship: many-to-one
+
+  # ===== TRANSACTIONAL OUTBOX =====
+  - id: pat-outbox-exactly-once
+    name: Transactional Outbox Must Guarantee Exactly-Once
+    description: |
+      Stages using transactional outbox pattern must configure exactly-once
+      semantics with transaction-aware connectors.
+
+    severity: error
+    tags: [outbox, exactly-once, transactions]
+
+    selector:
+      type: stage
+      conditions:
+        - field: uses_patterns
+          contains: pat-transactional-outbox
+
+    assertions:
+      - type: transform_config_exists
+        config_field: exactly_once
+        expected_value: true
+
+    message: |
+      Stage {entity.id} uses transactional outbox but doesn't enable exactly-once.
+
+      Problem: Without exactly-once:
+      - May produce duplicate events
+      - Breaks transactional guarantees
+      - Defeats purpose of outbox pattern
+
+      Solution: Enable exactly-once in transform config:
+
+      transforms:
+        - type: cdc-extract
+          config:
+            connector: debezium
+            table: payment_outbox
+            exactly_once: true
+            offset_storage: kafka-transactions
+
+config:
+  fail_fast: false
+  max_violations_per_rule: 50
+  suggest_autofixes: false  # Pattern rules are complex, suggest manually

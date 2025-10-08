@@ -1,0 +1,489 @@
+---
+uid: pat-lineage-capture
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [observability, governance, metadata, traceability]
+---
+
+# Lineage Capture
+
+## Intent
+Automatically capture and track data lineage across pipelines, enabling impact analysis, debugging, compliance, and data quality root cause analysis.
+
+## Context
+- Data flows through multiple transformations across systems
+- Need to answer "where did this data come from?" and "what uses this data?"
+- Compliance requires audit trails (GDPR, SOX, HIPAA)
+- Data quality issues need root cause analysis
+- Manual documentation becomes stale quickly
+
+## Problem
+How do we automatically capture complete data lineage (sources, transformations, consumers) without requiring manual documentation or significant overhead?
+
+## Forces
+- **Granularity**: Table-level vs. column-level vs. row-level lineage
+- **Accuracy**: Automated capture vs. manual annotation
+- **Performance**: Lineage collection must not slow pipelines significantly
+- **Storage**: Graph storage grows with pipeline complexity
+- **Tooling**: Multiple data processing engines require integration
+- **Privacy**: Lineage metadata may contain sensitive information
+
+## Solution
+Implement automated lineage capture using metadata extraction, instrumentation, and centralized lineage storage.
+
+### Lineage Graph Structure
+```yaml
+lineage:
+  entities:
+    - type: dataset
+      id: ds://prod/orders_raw
+      properties:
+        platform: s3
+        location: s3://data-lake/raw/orders/
+        format: parquet
+
+    - type: dataset
+      id: ds://prod/orders_enriched
+      properties:
+        platform: delta_lake
+        location: s3://data-lake/silver/orders/
+        format: delta
+
+    - type: transformation
+      id: tx://job/enrich_orders_v2
+      properties:
+        engine: spark
+        code_location: git://repo/jobs/enrich_orders.py
+        schedule: "0 * * * *"
+
+  relationships:
+    - from: ds://prod/orders_raw
+      to: tx://job/enrich_orders_v2
+      type: reads
+      metadata:
+        columns: [order_id, customer_id, amount, timestamp]
+
+    - from: tx://job/enrich_orders_v2
+      to: ds://prod/orders_enriched
+      type: writes
+      metadata:
+        columns: [order_id, customer_id, amount, timestamp, customer_name, customer_segment]
+        lineage:
+          customer_name: ds://prod/customers_raw.customer_name
+          customer_segment: derived(customer_name, amount)
+```
+
+## Structure
+
+### Pipeline with Lineage Hooks
+```yaml
+pipelines:
+  - id: pip-enrich-orders
+    lineage:
+      enabled: true
+      backend: openlineage
+      namespace: production
+      capture_level: column  # or table, row
+
+    stages:
+      - id: stg-read-orders
+        source:
+          type: delta_table
+          path: s3://data-lake/bronze/orders
+        lineage:
+          dataset_name: orders_raw
+          facets:
+            schema:
+              fields: [order_id, customer_id, amount, timestamp]
+            dataSource:
+              name: pos_system
+              uri: jdbc://pos-db/orders
+
+      - id: stg-enrich
+        transform: |
+          SELECT
+            o.order_id,
+            o.customer_id,
+            o.amount,
+            o.timestamp,
+            c.customer_name,  -- Column lineage to customers table
+            CASE
+              WHEN o.amount > 1000 THEN 'premium'
+              ELSE 'standard'
+            END as customer_segment  -- Derived column
+          FROM orders o
+          LEFT JOIN customers c ON o.customer_id = c.customer_id
+        lineage:
+          inputs:
+            - dataset: orders_raw
+              columns: [order_id, customer_id, amount, timestamp]
+            - dataset: customers_dim
+              columns: [customer_id, customer_name]
+          outputs:
+            - dataset: orders_enriched
+              columns:
+                - name: order_id
+                  derived_from: [orders_raw.order_id]
+                - name: customer_name
+                  derived_from: [customers_dim.customer_name]
+                - name: customer_segment
+                  derived_from: [orders_raw.amount]
+                  transformation: case_when
+
+      - id: stg-write
+        sink:
+          type: delta_table
+          path: s3://data-lake/silver/orders_enriched
+          mode: append
+```
+
+### OpenLineage Event
+```json
+{
+  "eventType": "COMPLETE",
+  "eventTime": "2025-10-08T12:00:00Z",
+  "run": {
+    "runId": "run-123-456",
+    "facets": {
+      "nominalTime": {
+        "nominalStartTime": "2025-10-08T11:00:00Z"
+      }
+    }
+  },
+  "job": {
+    "namespace": "production",
+    "name": "enrich_orders_v2",
+    "facets": {
+      "sql": {
+        "query": "SELECT o.order_id, ... FROM orders o LEFT JOIN customers c ..."
+      }
+    }
+  },
+  "inputs": [
+    {
+      "namespace": "s3://data-lake",
+      "name": "bronze.orders",
+      "facets": {
+        "schema": {
+          "fields": [
+            {"name": "order_id", "type": "string"},
+            {"name": "customer_id", "type": "string"},
+            {"name": "amount", "type": "long"}
+          ]
+        },
+        "dataSource": {
+          "name": "pos_system",
+          "uri": "jdbc://pos-db/orders"
+        }
+      }
+    },
+    {
+      "namespace": "s3://data-lake",
+      "name": "bronze.customers",
+      "facets": {
+        "schema": {
+          "fields": [
+            {"name": "customer_id", "type": "string"},
+            {"name": "customer_name", "type": "string"}
+          ]
+        }
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "namespace": "s3://data-lake",
+      "name": "silver.orders_enriched",
+      "facets": {
+        "schema": {
+          "fields": [
+            {"name": "order_id", "type": "string"},
+            {"name": "customer_name", "type": "string"},
+            {"name": "customer_segment", "type": "string"}
+          ]
+        },
+        "columnLineage": {
+          "fields": {
+            "customer_name": {
+              "inputFields": [
+                {
+                  "namespace": "s3://data-lake",
+                  "name": "bronze.customers",
+                  "field": "customer_name"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+## Consequences
+
+### Benefits
+- **Impact Analysis**: Identify downstream consumers before changes
+- **Root Cause Analysis**: Trace data quality issues to source
+- **Compliance**: Audit trails for regulatory requirements
+- **Discoverability**: Understand data flows across organization
+- **Change Management**: Assess blast radius of schema/logic changes
+
+### Drawbacks
+- **Overhead**: Lineage capture adds processing time (typically 1-5%)
+- **Storage**: Lineage graphs grow over time, require pruning
+- **Complexity**: Column-level lineage requires SQL parsing
+- **Tool Integration**: Each data engine needs integration
+- **Maintenance**: Lineage backends require operational support
+
+## Applicability
+
+**Use when**:
+- Multiple teams share data across pipelines
+- Regulatory compliance requires audit trails
+- Data quality issues are difficult to trace
+- Frequent schema or logic changes
+- Large-scale data platforms (100+ pipelines)
+
+**Avoid when**:
+- Single-team, simple pipelines (< 10 tables)
+- No regulatory requirements
+- Exploratory/ad-hoc analysis only
+- Performance constraints prohibit overhead
+
+## Required Traits
+- **Instrumentation**: Pipeline framework supports lineage hooks
+- **Metadata Backend**: Graph database or lineage-specific storage (DataHub, Amundsen, Marquez)
+- **Parser**: SQL/DataFrame parser for column-level lineage
+- **Standardization**: Consistent naming conventions across systems
+
+## Related Patterns
+- **Complements**: `pat-catalog-registration`, `pat-data-observability`
+- **Requires**: `pat-metadata-extraction`
+- **Enables**: `pat-impact-analysis`, `pat-data-quality-attribution`
+- **Part of**: Data Governance framework
+
+## Tradeoffs
+
+| Aspect | Table-Level | Column-Level | Row-Level |
+|--------|-------------|--------------|-----------|
+| Granularity | Low | Medium | High |
+| Accuracy | Medium | High | Highest |
+| Overhead | Minimal (<1%) | Low (1-3%) | High (5-10%) |
+| Storage | Small | Medium | Large |
+| Use Case | Compliance | Impact analysis | Debug specific records |
+
+## Checks
+```yaml
+checks:
+  - id: chk-lineage-enabled
+    type: configuration
+    description: Production pipelines must enable lineage capture
+    severity: warning
+    condition: environment == 'production'
+
+  - id: chk-lineage-backend
+    type: presence
+    description: Lineage backend must be configured
+    severity: error
+
+  - id: chk-dataset-names
+    type: validation
+    description: Dataset names must follow naming convention
+    severity: warning
+    pattern: "^[a-z_]+\\.[a-z_]+$"
+
+  - id: chk-column-lineage
+    type: configuration
+    description: Critical datasets should have column-level lineage
+    severity: warning
+    condition: dataset.criticality >= 'high'
+```
+
+## Metrics to Watch
+- `lineage_events_captured_total` (counter)
+- `lineage_capture_duration_ms` (histogram)
+- `lineage_graph_nodes_total` (gauge) - Datasets and transformations
+- `lineage_graph_edges_total` (gauge) - Relationships
+- `lineage_capture_failures_total` (counter)
+- `column_lineage_coverage_percent` (gauge)
+
+## Known Uses
+- **Impact Analysis**: Identify all consumers before schema change
+- **Data Quality**: Trace anomaly to upstream source
+- **GDPR Compliance**: Data deletion impact analysis
+- **Cost Attribution**: Track which teams use which data
+- **Data Discovery**: Find upstream sources for specific columns
+
+## Implementation Examples
+
+### Spark with OpenLineage
+```python
+from openlineage.spark import SparkOpenLineageConfig
+from pyspark.sql import SparkSession
+
+# Configure OpenLineage integration
+spark = SparkSession.builder \
+    .appName("enrich_orders") \
+    .config("spark.extraListeners", "io.openlineage.spark.agent.OpenLineageSparkListener") \
+    .config("spark.openlineage.transport.type", "http") \
+    .config("spark.openlineage.transport.url", "http://marquez:5000") \
+    .config("spark.openlineage.namespace", "production") \
+    .getOrCreate()
+
+# Lineage automatically captured for all reads/writes
+orders = spark.read.format("delta").load("s3://data-lake/bronze/orders")
+customers = spark.read.format("delta").load("s3://data-lake/bronze/customers")
+
+enriched = orders.join(customers, "customer_id").select(
+    orders.order_id,
+    orders.amount,
+    customers.customer_name
+)
+
+enriched.write.format("delta").mode("append").save("s3://data-lake/silver/orders_enriched")
+# OpenLineage event emitted with full lineage
+```
+
+### Airflow with Lineage Backend
+```python
+from airflow import DAG
+from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
+from airflow.lineage.entities import File
+
+with DAG('enrich_orders', schedule_interval='@hourly') as dag:
+    enrich_task = SparkSubmitOperator(
+        task_id='enrich_orders',
+        application='/opt/jobs/enrich_orders.py',
+        # Lineage metadata
+        inlets=[
+            File(url='s3://data-lake/bronze/orders'),
+            File(url='s3://data-lake/bronze/customers')
+        ],
+        outlets=[
+            File(url='s3://data-lake/silver/orders_enriched')
+        ]
+    )
+```
+
+### dbt with Column Lineage
+```yaml
+# models/silver/orders_enriched.yml
+version: 2
+
+models:
+  - name: orders_enriched
+    description: Orders with customer enrichment
+    columns:
+      - name: order_id
+        description: Unique order identifier
+        meta:
+          lineage:
+            source: bronze.orders.order_id
+
+      - name: customer_name
+        description: Customer full name
+        meta:
+          lineage:
+            source: bronze.customers.customer_name
+
+      - name: customer_segment
+        description: Customer segment (premium/standard)
+        meta:
+          lineage:
+            derived_from: [bronze.orders.amount]
+            transformation: case_when
+```
+
+### Manual Lineage API Call
+```python
+import requests
+from datetime import datetime
+
+def emit_lineage(job_name, inputs, outputs):
+    lineage_event = {
+        "eventType": "COMPLETE",
+        "eventTime": datetime.utcnow().isoformat() + "Z",
+        "job": {
+            "namespace": "production",
+            "name": job_name
+        },
+        "inputs": [
+            {
+                "namespace": "s3://data-lake",
+                "name": inp["table"],
+                "facets": {"schema": {"fields": inp.get("columns", [])}}
+            }
+            for inp in inputs
+        ],
+        "outputs": [
+            {
+                "namespace": "s3://data-lake",
+                "name": out["table"],
+                "facets": {"schema": {"fields": out.get("columns", [])}}
+            }
+            for out in outputs
+        ]
+    }
+
+    response = requests.post(
+        "http://marquez:5000/api/v1/lineage",
+        json=lineage_event
+    )
+    response.raise_for_status()
+
+# Usage
+emit_lineage(
+    job_name="enrich_orders",
+    inputs=[
+        {"table": "bronze.orders", "columns": ["order_id", "customer_id", "amount"]},
+        {"table": "bronze.customers", "columns": ["customer_id", "customer_name"]}
+    ],
+    outputs=[
+        {"table": "silver.orders_enriched", "columns": ["order_id", "customer_name"]}
+    ]
+)
+```
+
+### Lineage Query Example
+```python
+# Query lineage graph using DataHub API
+from datahub.emitter.mce_builder import make_dataset_urn
+from datahub.ingestion.graph.client import DatahubClientConfig, DataHubGraph
+
+graph = DataHubGraph(DatahubClientConfig(server="http://datahub:8080"))
+
+# Find upstream dependencies
+dataset_urn = make_dataset_urn(platform="delta", name="silver.orders_enriched")
+upstream = graph.get_related_entities(
+    entity_urn=dataset_urn,
+    relationship_types=["DownstreamOf"],
+    direction="INCOMING"
+)
+
+print("Upstream datasets:")
+for entity in upstream:
+    print(f"  - {entity.urn}")
+
+# Find downstream consumers
+downstream = graph.get_related_entities(
+    entity_urn=dataset_urn,
+    relationship_types=["DownstreamOf"],
+    direction="OUTGOING"
+)
+
+print("Downstream datasets:")
+for entity in downstream:
+    print(f"  - {entity.urn}")
+```
+
+## References
+- OpenLineage Specification: https://openlineage.io
+- Marquez: Open-Source Metadata Service
+- DataHub: LinkedIn's Metadata Platform
+- Amundsen: Lyft's Data Discovery & Metadata
+- Apache Atlas: Metadata and Governance

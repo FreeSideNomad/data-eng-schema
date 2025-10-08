@@ -1,0 +1,254 @@
+---
+uid: pat-late-arrival-handling
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [streaming, windowing, completeness, out-of-order]
+---
+
+# Late Arrival Handling
+
+## Intent
+Manage events that arrive after their designated processing window has closed, ensuring data completeness while maintaining system performance.
+
+## Context
+- Events in distributed systems arrive out-of-order
+- Network delays, system outages, and clock skew cause late arrivals
+- Windows must eventually close to emit results and free resources
+- Late data can represent significant business value that shouldn't be lost
+
+## Problem
+What should we do with events that arrive after their window has been processed and results published - discard them, reprocess the entire window, or handle them specially?
+
+## Forces
+- **Data Completeness**: Late events may contain critical business data
+- **Result Stability**: Downstream consumers expect immutable results
+- **State Management**: Keeping windows open indefinitely consumes resources
+- **Downstream Impact**: Updating published results requires downstream coordination
+- **SLA Adherence**: Results must be available within defined latency bounds
+
+## Solution
+Implement a multi-tier late data handling strategy based on business requirements.
+
+### Handling Strategies
+
+**1. Discard (Simplest)**
+```yaml
+late_data_policy:
+  action: discard
+  allowed_lateness_seconds: 0
+  log_discarded: true
+  alert_threshold_percent: 5  # Alert if >5% late
+```
+
+**2. Side Output / Dead Letter Queue**
+```yaml
+late_data_policy:
+  action: side_output
+  allowed_lateness_seconds: 3600  # 1 hour
+  output:
+    table: late_arrivals_table
+    partition_by: [arrival_date, window_date]
+  downstream_notification: true
+```
+
+**3. Update-in-Place (Mutable Results)**
+```yaml
+late_data_policy:
+  action: update
+  allowed_lateness_seconds: 7200  # 2 hours
+  update_strategy: merge
+  versioning: true
+  changelog_table: window_updates_log
+```
+
+**4. Dual Output (Immutable + Corrections)**
+```yaml
+late_data_policy:
+  action: dual_output
+  primary_output: ds-metrics-v1  # Immutable, on-time data
+  correction_output: ds-metrics-corrections-v1  # Late arrivals
+  allowed_lateness_seconds: 86400  # 24 hours
+  consumer_merge_strategy: union_with_dedup
+```
+
+## Structure
+
+### Streaming Pipeline with Late Data Handling
+```yaml
+pipelines:
+  - id: pip-windowed-metrics
+    stages:
+      - id: stg-window-aggregate
+        window:
+          type: tumbling
+          size_seconds: 300  # 5-min windows
+
+        watermark:
+          delay_seconds: 60  # 1-min watermark lag
+
+        late_data:
+          # Data arriving 1-15 min late
+          allowed_lateness_seconds: 900  # 15 min total
+          action: side_output
+          late_output: ds-late-metrics
+
+      - id: stg-reconciliation
+        trigger: hourly
+        reconcile:
+          primary: ds-metrics
+          late_data: ds-late-metrics
+          output: ds-metrics-corrected
+```
+
+### Late Data Monitoring
+```yaml
+observability:
+  metrics:
+    - name: late_arrival_rate
+      type: gauge
+      description: Percentage of events arriving after watermark
+
+    - name: late_arrival_delay_seconds
+      type: histogram
+      description: How late are late events
+
+  alerts:
+    - name: high_late_arrival_rate
+      condition: late_arrival_rate > 10
+      severity: warning
+      action: investigate_source_delays
+```
+
+## Consequences
+
+### Benefits
+- **Completeness**: Can incorporate late data for business-critical accuracy
+- **Flexibility**: Different strategies for different use cases
+- **Visibility**: Late data is tracked, not silently lost
+- **Auditability**: Corrections are logged and traceable
+
+### Drawbacks
+- **Complexity**: Multiple output tables and reconciliation logic
+- **State Overhead**: Extended allowed lateness increases state retention
+- **Downstream Coordination**: Consumers must handle updates/corrections
+- **Operational Burden**: Monitoring late data patterns requires additional metrics
+
+## Applicability
+
+**Use when**:
+- Late data represents significant business value
+- Downstream systems can handle updates or corrections
+- Source systems have known delay patterns
+- Completeness is more important than low latency
+
+**Avoid when**:
+- Results must be immutable once published
+- State retention for late data is cost-prohibitive
+- Downstream systems cannot handle retractions/updates
+- Late data is negligible (<0.1% of total)
+
+## Required Traits
+- Watermarking enabled (`pat-watermarking`)
+- Event-time processing (not processing-time only)
+- State backend supports TTL for old windows
+- Monitoring for late data metrics
+
+## Related Patterns
+- **Requires**: `pat-watermarking`
+- **Complements**: `pat-windowed-aggregation`, `pat-exactly-once`
+- **Alternative**: `pat-batch-reprocessing` (if lateness is extreme)
+
+## Tradeoffs
+
+| Strategy | Completeness | Complexity | State Cost | Downstream Impact |
+|----------|--------------|------------|------------|-------------------|
+| **Discard** | Low | Very Low | Minimal | None |
+| **Side Output** | High | Medium | Medium | Medium (separate processing) |
+| **Update** | High | High | High | High (mutable results) |
+| **Dual Output** | High | High | High | Medium (union logic) |
+
+## Checks
+```yaml
+checks:
+  - id: chk-late-data-policy-defined
+    type: presence
+    description: Windowed operations must define late data policy
+    severity: warning
+
+  - id: chk-allowed-lateness-bounded
+    type: validation
+    description: Allowed lateness must be bounded (prevent unbounded state)
+    severity: error
+    rule: allowed_lateness_seconds < 86400  # Max 24 hours
+
+  - id: chk-late-data-monitoring
+    type: observability
+    description: Late data metrics must be tracked
+    severity: warning
+```
+
+## Metrics to Watch
+- `late_events_total` (counter)
+- `late_events_discarded_total` (counter)
+- `late_arrival_delay_seconds` (histogram)
+- `window_updates_total` (counter) - if using update strategy
+- `late_data_state_size_bytes` (gauge)
+
+## Known Uses
+- **Ad Tech**: 24h late data window for impression/click reconciliation
+- **Financial Settlement**: 2h late window for trade corrections
+- **IoT Telemetry**: 1h late window for intermittent connectivity devices
+- **Web Analytics**: Dual output for real-time + batch-corrected metrics
+
+## Implementation Examples
+
+### Apache Flink - Side Output
+```java
+SingleOutputStreamOperator<WindowedMetrics> mainStream = stream
+    .keyBy(...)
+    .window(TumblingEventTimeWindows.of(Time.minutes(5)))
+    .allowedLateness(Time.minutes(15))
+    .sideOutputLateData(lateDataTag)
+    .aggregate(...);
+
+DataStream<Event> lateStream = mainStream.getSideOutput(lateDataTag);
+lateStream.addSink(new LateDataSink());
+```
+
+### Spark Structured Streaming - Update Mode
+```python
+windowed_df = (df
+    .withWatermark("event_time", "1 minute")
+    .groupBy(window("event_time", "5 minutes"))
+    .agg(count("*").alias("count"))
+)
+
+# Update mode: late data updates existing windows
+windowed_df.writeStream \
+    .outputMode("update") \
+    .option("checkpointLocation", "/checkpoints") \
+    .table("metrics_table")
+```
+
+### Apache Beam - Allowed Lateness
+```python
+(events
+ | beam.WindowInto(
+     FixedWindows(5 * 60),  # 5 min windows
+     trigger=AfterWatermark(
+         early=AfterProcessingTime(60),  # Early firings
+         late=AfterCount(1)  # Fire on each late element
+     ),
+     allowed_lateness=15 * 60  # 15 min lateness
+ )
+ | beam.CombinePerKey(sum)
+)
+```
+
+## References
+- Streaming Systems (O'Reilly) - Chapter 3: Watermarks
+- Apache Flink: Allowed Lateness
+- Google Dataflow: Handling Late Data

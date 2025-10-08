@@ -1,0 +1,59 @@
+---
+version: 0.1.0
+status: draft
+last_updated: 2025-10-08
+---
+
+# Minimal valid example
+
+system:
+  id: sys-minimal-example
+  name: Minimal Example System
+  description: Smallest possible valid model instance
+  owners:
+    - team: data-platform
+      contact: platform@example.com
+  domains:
+    - dom-example
+
+domains:
+  - id: dom-example
+    name: Example Domain
+    description: Minimal domain
+    owners:
+      - team: data-platform
+        contact: platform@example.com
+    pipelines:
+      - pip-example
+
+pipelines:
+  - id: pip-example
+    name: Example Pipeline
+    description: Minimal pipeline with one stage
+    mode: batch
+    schedule:
+      id: sch-daily
+      type: cron
+      cron_expression: "0 2 * * *"
+    stages:
+      - id: stg-load
+        name: Load Data
+        uses_patterns:
+          - pat-idempotent
+        inputs: []
+        outputs:
+          - ds-example-output
+        transforms:
+          - id: trf-copy
+            type: custom
+            description: Copy data from source
+
+datasets:
+  - id: ds-example-output
+    name: Example Output Dataset
+    description: Minimal dataset
+    type: table
+    format: parquet
+    location: s3://bucket/data/example/
+    classification: internal
+    contains_pii: false

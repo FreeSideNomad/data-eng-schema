@@ -1,0 +1,168 @@
+---
+uid: pat-api-pull
+name: REST API Pull Ingestion
+category: ingestion
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Periodically pull data from REST APIs with proper pagination, rate limiting, incremental extraction, and error handling to ingest SaaS application data into data platforms.
+
+context: |
+  SaaS applications (Salesforce, Stripe, HubSpot, Google Analytics, social media platforms) expose data via REST APIs but don't push updates. Data teams need to extract this data regularly for analytics, reporting, and ML. APIs have rate limits, pagination requirements, and varying update frequencies.
+
+problem: |
+  Full API extracts are slow and wasteful. Naive polling hits rate limits and wastes API quotas. Missing data occurs when pagination is handled incorrectly. Transient errors cause job failures. Need reliable, efficient way to incrementally extract data from third-party APIs without overwhelming them or our systems.
+
+forces:
+  - APIs enforce rate limits (requests/second, requests/day, concurrent connections).
+  - Data volumes require pagination (page size limits, cursor-based or offset-based).
+  - Incremental extraction needed to avoid re-fetching unchanged data.
+  - APIs may be unreliable (timeouts, 500 errors, throttling).
+  - Different endpoints have different update frequencies.
+  - Schema changes by API providers must be detected.
+  - Costs scale with API calls (some charge per request).
+
+solution: |
+  Implement scheduled or continuous API polling with intelligent incremental extraction:
+
+  **Incremental Strategies**:
+  - Timestamp-based: Query with `modified_since` or `created_after` filters.
+  - Cursor-based: Use API-provided cursors for pagination and resumption.
+  - Watermarking: Track last successful extraction point per endpoint.
+  - Delta APIs: Use vendor-specific delta/changes endpoints.
+
+  **Pagination Handling**:
+  - Offset/limit: Track page number or record offset (avoid for large datasets - skips are expensive).
+  - Cursor/token: Follow `next_page` tokens (preferred - efficient and reliable).
+  - Link headers: Parse RFC 5988 Link headers for next/prev URLs.
+  - Keyset pagination: Use `after_id` with sorted results.
+
+  **Rate Limiting**:
+  - Exponential backoff on 429 responses.
+  - Respect `Retry-After` headers.
+  - Token bucket or leaky bucket algorithm for request throttling.
+  - Distribute load across time windows.
+
+  **Error Handling**:
+  - Retry transient errors (timeouts, 5xx) with backoff.
+  - Skip and log client errors (4xx except 429).
+  - Checkpoint after each successful page to enable resumption.
+  - Alert on prolonged failures or schema changes.
+
+structure:
+  - Scheduler: Airflow, Prefect, cron, or event trigger
+  - API Client: HTTP library with retry/backoff (requests, httpx, aiohttp)
+  - State Store: Database or key-value store for watermarks and cursors
+  - Rate Limiter: Token bucket or API client middleware
+  - Parser: JSON/XML to structured format, schema validation
+  - Sink: Data lake (S3, GCS), staging tables, or message queue
+  - Monitoring: API quota usage, error rates, freshness
+
+consequences:
+  benefits:
+    - Access to rich SaaS data for analytics and ML.
+    - Incremental extraction reduces API calls and costs.
+    - Scheduled execution provides predictable freshness.
+    - Decouples from source system changes (API acts as contract).
+    - Can backfill historical data by adjusting watermarks.
+  drawbacks:
+    - API rate limits constrain throughput and freshness.
+    - Polling creates delay (vs. real-time webhooks).
+    - API changes can break extraction pipelines.
+    - Complex pagination logic prone to bugs (missing or duplicate records).
+    - High API costs at scale.
+    - Authentication token management adds complexity.
+
+applicability:
+  use_when:
+    - Need to ingest data from SaaS platforms without webhook support.
+    - API provides incremental query capabilities (timestamp filters, delta endpoints).
+    - Hourly to daily freshness is acceptable.
+    - Data volume justifies automated extraction (vs. manual exports).
+  avoid_when:
+    - Real-time data required (use webhooks if available).
+    - API lacks incremental extraction (full exports may be more efficient).
+    - Data rarely changes (manual exports or longer intervals preferred).
+    - API costs prohibitive at required polling frequency.
+
+tradeoffs:
+  - latency: Medium to high (poll interval + processing time)
+  - cost: Variable (depends on API pricing model)
+  - complexity: Medium (pagination, rate limiting, state management)
+  - reliability: Medium (depends on API stability)
+  - freshness: Bounded by poll frequency and rate limits
+
+required_traits:
+  - pat-idempotent
+  - pat-retryable
+  - pat-watermarking
+
+must_have_checks:
+  - chk-api-rate-limit-utilization
+  - chk-pagination-completeness
+  - chk-watermark-progress
+  - chk-api-schema-drift
+  - chk-authentication-token-expiry
+
+metrics_to_watch:
+  - api_requests_per_minute
+  - api_error_rate_4xx_5xx
+  - api_quota_remaining_percent
+  - records_extracted_per_run
+  - extraction_duration_seconds
+  - watermark_lag_hours
+  - rate_limit_backoff_seconds
+
+known_uses:
+  - context: Marketing team ingesting campaign data from Google Ads, Facebook Ads, and LinkedIn APIs for multi-channel attribution.
+    outcome: Hourly incremental pulls with cursor pagination; reduced API costs by 70% vs. full extracts; detected schema change via validation before breaking dashboards.
+
+  - context: Finance team pulling transaction data from Stripe API for revenue analytics.
+    outcome: Used Stripe's incremental events API with watermarking; achieved 15-minute freshness within rate limits; implemented exponential backoff to handle peak load throttling.
+
+  - context: Sales operations ingesting Salesforce objects (Accounts, Opportunities, Contacts) to data warehouse.
+    outcome: Leveraged Salesforce Bulk API for large objects, REST API for incremental updates; parallelized extraction across objects; reduced nightly batch from 4 hours to 45 minutes.
+
+  - context: Product analytics team extracting user behavior from Mixpanel API.
+    outcome: Implemented date-based partitioning with overlap window for late-arriving events; caught duplicate events via idempotency checks; maintained 1-hour freshness SLA.
+
+related_patterns:
+  - uid: pat-webhook-sink
+    relationship: alternative
+  - uid: pat-watermarking
+    relationship: requires
+  - uid: pat-idempotent
+    relationship: requires
+  - uid: pat-retryable
+    relationship: requires
+  - uid: pat-schema-enforcement
+    relationship: complements
+  - uid: pat-rate-limiting
+    relationship: requires
+
+references:
+  - title: "REST API Design Rulebook"
+    author: "Mark Masse"
+    year: 2011
+    url: "https://www.oreilly.com/library/view/rest-api-design/9781449317904/"
+    relevance: "Best practices for pagination, rate limiting, and incremental queries in REST APIs."
+
+  - title: "RFC 5988 - Web Linking"
+    url: "https://tools.ietf.org/html/rfc5988"
+    relevance: "Standard for Link headers used in API pagination."
+
+  - title: "Stripe API - Pagination"
+    url: "https://stripe.com/docs/api/pagination"
+    relevance: "Example of cursor-based pagination and incremental extraction best practices."
+
+  - title: "The Fundamentals of API Integration"
+    url: "https://airbyte.com/blog/api-integration-best-practices"
+    relevance: "Practical guide to building reliable API connectors for data ingestion."
+
+  - title: "Designing Data-Intensive Applications"
+    author: "Martin Kleppmann"
+    year: 2017
+    url: "https://dataintensive.net/"
+    relevance: "Chapter on batch processing discusses API polling and incremental extraction patterns."

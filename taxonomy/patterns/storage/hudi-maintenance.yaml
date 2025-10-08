@@ -1,0 +1,795 @@
+---
+uid: pat-hudi-maintenance
+name: Hudi Maintenance Operations
+category: storage
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [hudi, clustering, compaction, cleaning, maintenance, storage-optimization]
+---
+
+# Hudi Maintenance Operations
+
+## Intent
+Maintain Apache Hudi table health through clustering, compaction, and cleaning operations to optimize query performance, manage storage costs, and ensure efficient upsert operations.
+
+## Context
+- Hudi supports two table types: Copy-on-Write (CoW) and Merge-on-Read (MoR)
+- MoR tables separate base files (parquet) from log files (avro) for fast writes
+- Log files accumulate and must be compacted into base files periodically
+- Clustering reorganizes data layout for better query performance
+- Cleaning removes old file versions after commits
+- Hudi maintains timeline metadata for all operations
+- Production systems balance write speed, query performance, and storage cost
+
+## Problem
+How do we maintain optimal performance for both writes and reads in Hudi tables while managing the tradeoffs between write latency, query speed, and storage efficiency across different table types?
+
+## Forces
+- **Write Speed vs. Query Performance**: MoR optimizes writes, but uncompacted logs slow reads
+- **Compaction Frequency vs. Resource Usage**: Frequent compaction improves reads but costs compute
+- **Clustering vs. Write Amplification**: Better data layout requires rewriting data
+- **Cleaning Aggressiveness vs. Incremental Queries**: Aggressive cleaning limits query history
+- **Inline vs. Async Operations**: Inline ensures consistency but adds latency
+- **File Group Size vs. Parallelism**: Larger file groups reduce file count but limit parallelism
+
+## Solution
+Implement a comprehensive Hudi maintenance strategy using clustering for data layout optimization, compaction for MoR tables to merge log files, and cleaning to remove old file versions, balanced according to workload characteristics.
+
+### Core Maintenance Operations
+
+**1. Clustering**
+Reorganizes data layout by rewriting file groups for better query performance.
+
+**2. Compaction (MoR only)**
+Merges log files into base parquet files to improve read performance.
+
+**3. Cleaning**
+Removes old file versions to reclaim storage.
+
+**4. Archive**
+Moves old timeline metadata to archive for faster metadata operations.
+
+### Maintenance Patterns
+
+**Pattern 1: MoR Table for Streaming Upserts**
+```yaml
+maintenance:
+  mor_streaming_table:
+    compaction:
+      inline: false
+      async:
+        enabled: true
+        trigger: num_commits
+        num_commits: 5  # Compact every 5 commits
+
+      strategy: log_file_size
+      target_io_mb: 512
+      max_delta_commits: 10
+
+    clustering:
+      enabled: true
+      inline: false
+      async:
+        enabled: true
+        trigger: num_commits
+        num_commits: 10
+
+      strategy: size_based
+      target_file_size_mb: 512
+      sort_columns: [user_id, timestamp]
+
+    cleaning:
+      policy: keep_latest_commits
+      commits_retained: 10
+      async: true
+```
+
+**Pattern 2: CoW Table for Batch Updates**
+```yaml
+maintenance:
+  cow_batch_table:
+    clustering:
+      enabled: true
+      inline: false
+      schedule: "0 2 * * *"  # Daily
+
+      strategy: spatial_curve
+      sort_columns: [customer_id, order_date]
+      target_file_size_mb: 1024
+
+    cleaning:
+      policy: keep_latest_file_versions
+      file_versions_retained: 3
+      schedule: "0 4 * * *"
+```
+
+**Pattern 3: Near Real-time Analytics (MoR)**
+```yaml
+maintenance:
+  nrt_table:
+    compaction:
+      inline: false
+      schedule: "0 */2 * * *"  # Every 2 hours
+      strategy: log_file_num
+      max_delta_commits: 4
+
+    clustering:
+      enabled: true
+      async: true
+      plan_strategy: day_based
+      target_partitions: recent  # Last 7 days
+      sort_columns: [event_type, user_id]
+
+    cleaning:
+      policy: keep_latest_commits
+      commits_retained: 24  # ~2 days at hourly commits
+      incremental_cleaning: true
+```
+
+## Structure
+
+### Hudi Table Configuration
+```yaml
+tables:
+  - id: tbl-user-events
+    name: user_events
+    format: hudi
+    table_type: MERGE_ON_READ
+    base_path: s3://data-lake/hudi/user_events/
+
+    partitioning:
+      path_field: dt
+      key_generator: COMPLEX
+
+    record_keys: [event_id]
+    precombine_field: event_timestamp
+
+    write_options:
+      # File sizing
+      hoodie.parquet.max.file.size: 1073741824  # 1GB
+      hoodie.parquet.small.file.limit: 104857600  # 100MB
+
+      # Write behavior
+      hoodie.datasource.write.operation: upsert
+      hoodie.datasource.write.insert.drop.duplicates: true
+
+    maintenance:
+      compaction:
+        enabled: true
+        inline: false  # Run async for better write performance
+
+        async_config:
+          hoodie.compact.inline.max.delta.commits: 5
+          hoodie.compact.schedule.inline: false
+          hoodie.compaction.trigger.strategy: num_commits
+
+        strategy_config:
+          hoodie.compaction.strategy: org.apache.hudi.table.action.compact.strategy.LogFileSizeBasedCompactionStrategy
+          hoodie.compaction.logfile.size.threshold: 1073741824  # 1GB
+          hoodie.compaction.target.io: 536870912  # 512MB per compaction
+
+        execution:
+          hoodie.compaction.max.num.delta.commits.when.pending: 10
+          hoodie.compaction.daybased.target.partitions: 10
+
+      clustering:
+        enabled: true
+        inline: false
+
+        async_config:
+          hoodie.clustering.inline: false
+          hoodie.clustering.async.enabled: true
+          hoodie.clustering.async.max.commits: 4
+
+        strategy:
+          hoodie.clustering.plan.strategy.class: org.apache.hudi.client.clustering.plan.strategy.SparkSizeBasedClusteringPlanStrategy
+          hoodie.clustering.plan.strategy.target.file.max.bytes: 1073741824  # 1GB
+          hoodie.clustering.plan.strategy.small.file.limit: 629145600  # 600MB
+
+        execution:
+          hoodie.clustering.plan.strategy.sort.columns: user_id,event_timestamp
+          hoodie.clustering.plan.strategy.max.num.groups: 30
+          hoodie.clustering.updates.strategy: SparkRejectUpdateStrategy  # Reject updates during clustering
+
+      cleaning:
+        enabled: true
+        async: true
+
+        policy:
+          hoodie.cleaner.policy: KEEP_LATEST_COMMITS
+          hoodie.cleaner.commits.retained: 10
+          hoodie.cleaner.incremental.mode: true
+
+        execution:
+          hoodie.cleaner.parallelism: 200
+          hoodie.cleaner.policy.failed.writes: LAZY
+
+        archive:
+          hoodie.keep.min.commits: 20
+          hoodie.keep.max.commits: 30
+          hoodie.commits.archival.batch: 10
+
+      monitoring:
+        metrics_enabled: true
+        track_compaction_lag: true
+        track_clustering_lag: true
+        alert_on_failures: true
+```
+
+### Compaction Implementation (MoR)
+```python
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName("hudi-compaction") \
+    .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer") \
+    .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.hudi.catalog.HoodieCatalog") \
+    .getOrCreate()
+
+hudi_options = {
+    'hoodie.table.name': 'user_events',
+    'hoodie.datasource.write.recordkey.field': 'event_id',
+    'hoodie.datasource.write.partitionpath.field': 'dt',
+    'hoodie.datasource.write.table.type': 'MERGE_ON_READ',
+    'hoodie.datasource.write.precombine.field': 'event_timestamp',
+
+    # Compaction configuration
+    'hoodie.compact.inline': 'false',
+    'hoodie.compact.inline.max.delta.commits': '5',
+    'hoodie.compaction.strategy': 'org.apache.hudi.table.action.compact.strategy.LogFileSizeBasedCompactionStrategy',
+    'hoodie.compaction.logfile.size.threshold': '1073741824',
+    'hoodie.compaction.target.io': '536870912',
+}
+
+# Schedule compaction (creates compaction plan)
+from pyspark.sql.functions import lit
+
+spark.read.format("hudi") \
+    .load("s3://data-lake/hudi/user_events/") \
+    .limit(0) \
+    .write.format("hudi") \
+    .options(**hudi_options) \
+    .option("hoodie.compact.schedule.inline", "true") \
+    .mode("append") \
+    .save("s3://data-lake/hudi/user_events/")
+
+# Execute compaction (runs scheduled compaction)
+spark.read.format("hudi") \
+    .load("s3://data-lake/hudi/user_events/") \
+    .limit(0) \
+    .write.format("hudi") \
+    .options(**hudi_options) \
+    .option("hoodie.compact.inline", "true") \
+    .mode("append") \
+    .save("s3://data-lake/hudi/user_events/")
+
+# Run compaction via spark-submit
+# bin/spark-submit \
+#   --class org.apache.hudi.utilities.HoodieCompactor \
+#   --master yarn \
+#   --deploy-mode cluster \
+#   hudi-utilities-bundle.jar \
+#   --base-path s3://data-lake/hudi/user_events/ \
+#   --table-name user_events \
+#   --schema-file s3://schemas/user_events.avsc \
+#   --instant-time <timestamp> \
+#   --parallelism 200 \
+#   --spark-memory 4g
+```
+
+### Clustering Implementation
+```python
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName("hudi-clustering") \
+    .getOrCreate()
+
+hudi_options = {
+    'hoodie.table.name': 'user_events',
+    'hoodie.datasource.write.recordkey.field': 'event_id',
+    'hoodie.datasource.write.partitionpath.field': 'dt',
+    'hoodie.datasource.write.precombine.field': 'event_timestamp',
+
+    # Clustering configuration
+    'hoodie.clustering.inline': 'false',
+    'hoodie.clustering.async.enabled': 'true',
+    'hoodie.clustering.async.max.commits': '4',
+
+    # Clustering strategy
+    'hoodie.clustering.plan.strategy.class': 'org.apache.hudi.client.clustering.plan.strategy.SparkSizeBasedClusteringPlanStrategy',
+    'hoodie.clustering.plan.strategy.target.file.max.bytes': '1073741824',
+    'hoodie.clustering.plan.strategy.small.file.limit': '629145600',
+    'hoodie.clustering.plan.strategy.sort.columns': 'user_id,event_timestamp',
+
+    # Update handling during clustering
+    'hoodie.clustering.updates.strategy': 'org.apache.hudi.client.clustering.update.strategy.SparkRejectUpdateStrategy',
+}
+
+# Schedule clustering
+df = spark.read.format("hudi").load("s3://data-lake/hudi/user_events/")
+df.limit(0).write.format("hudi") \
+    .options(**hudi_options) \
+    .option("hoodie.clustering.schedule.inline", "true") \
+    .mode("append") \
+    .save("s3://data-lake/hudi/user_events/")
+
+# Execute clustering
+df.limit(0).write.format("hudi") \
+    .options(**hudi_options) \
+    .option("hoodie.clustering.inline", "true") \
+    .mode("append") \
+    .save("s3://data-lake/hudi/user_events/")
+
+# Run clustering via HoodieClusteringJob
+# bin/spark-submit \
+#   --class org.apache.hudi.utilities.HoodieClusteringJob \
+#   --master yarn \
+#   hudi-utilities-bundle.jar \
+#   --base-path s3://data-lake/hudi/user_events/ \
+#   --table-name user_events \
+#   --instant-time <timestamp> \
+#   --parallelism 200 \
+#   --spark-memory 4g
+```
+
+### Cleaning Implementation
+```python
+# Cleaning is typically automatic based on configuration
+hudi_options = {
+    'hoodie.table.name': 'user_events',
+    'hoodie.datasource.write.recordkey.field': 'event_id',
+    'hoodie.datasource.write.partitionpath.field': 'dt',
+    'hoodie.datasource.write.precombine.field': 'event_timestamp',
+
+    # Cleaning policy
+    'hoodie.cleaner.policy': 'KEEP_LATEST_COMMITS',
+    'hoodie.cleaner.commits.retained': '10',
+    'hoodie.clean.async': 'true',
+    'hoodie.clean.automatic': 'true',
+
+    # Archive configuration
+    'hoodie.keep.min.commits': '20',
+    'hoodie.keep.max.commits': '30',
+    'hoodie.commits.archival.batch': '10',
+}
+
+# Cleaning runs automatically during writes
+# To trigger manual cleaning:
+from pyspark.sql.functions import lit
+
+df = spark.read.format("hudi").load("s3://data-lake/hudi/user_events/")
+df.limit(0).write.format("hudi") \
+    .options(**hudi_options) \
+    .option("hoodie.clean.automatic", "true") \
+    .mode("append") \
+    .save("s3://data-lake/hudi/user_events/")
+```
+
+## Consequences
+
+### Benefits
+- **Optimized Write Performance**: MoR with async compaction enables fast upserts
+- **Improved Query Performance**: Clustering and compaction optimize read patterns
+- **Storage Efficiency**: Cleaning removes old versions, reducing storage costs
+- **Flexible Tradeoffs**: Inline vs. async operations balance latency and consistency
+- **ACID Guarantees**: Timeline ensures consistency across all operations
+- **Incremental Processing**: Supports incremental queries even during maintenance
+- **Automatic Operations**: Built-in scheduling reduces operational overhead
+- **Fine-grained Control**: Extensive configuration for tuning performance
+
+### Drawbacks
+- **Complexity**: Many configuration options require careful tuning
+- **Resource Intensive**: Compaction and clustering consume significant compute
+- **Write Amplification**: Data is rewritten multiple times
+- **Coordination Overhead**: Timeline management adds metadata operations
+- **Blocking Operations**: Clustering can block updates to file groups
+- **MoR Read Overhead**: Uncompacted log files slow queries
+- **Learning Curve**: Understanding MoR vs. CoW tradeoffs takes time
+
+## Applicability
+
+**Use when**:
+- High-velocity upsert workloads (CDC, streaming updates)
+- Need to balance write speed with query performance
+- Using MoR tables for fast ingestion
+- Incremental query patterns are common
+- Storage costs need optimization
+- Data layout impacts query performance
+
+**Avoid when**:
+- Append-only workloads (no updates/deletes)
+- Tables are rarely queried
+- Operational simplicity is paramount
+- Write volume is very low
+- No specific data layout requirements
+
+## Required Traits
+- `pat-compaction` - File consolidation strategies
+- `pat-merge-upsert` - Upsert operation semantics
+- `pat-idempotent` - Safe retry of maintenance operations
+- `pat-monitoring-observability` - Track maintenance metrics
+
+## Related Patterns
+- **Complements**: `pat-delta-lake-maintenance`, `pat-iceberg-maintenance`
+- **Requires**: `pat-merge-upsert`, `pat-partitioning-strategies`
+- **Solves**: Write/read tradeoff, storage bloat, query performance
+- **Alternative**: Delta Lake OPTIMIZE, Iceberg compaction
+
+## Tradeoffs
+
+| Dimension | MoR with Aggressive Maintenance | CoW | MoR with Minimal Maintenance |
+|-----------|-------------------------------|-----|------------------------------|
+| Write Latency | Low | High | Very Low |
+| Query Performance | Good | Excellent | Poor |
+| Compute Cost | High | Medium | Low |
+| Storage Cost | Low | Medium | High |
+| Operational Complexity | High | Low | Low |
+| Data Freshness | High | High | Very High |
+
+## Checks
+```yaml
+checks:
+  - id: chk-compaction-scheduled
+    type: configuration
+    description: MoR tables must have compaction configured
+    severity: error
+    condition: |
+      table.table_type == 'MERGE_ON_READ' AND
+      table.maintenance.compaction.enabled == true
+
+  - id: chk-compaction-lag
+    type: metric
+    description: Monitor delta commits since last compaction
+    severity: warning
+    threshold:
+      max_delta_commits: 10
+
+  - id: chk-clustering-frequency
+    type: configuration
+    description: High-query tables should have clustering enabled
+    severity: warning
+    condition: |
+      table.query_frequency == 'high' AND
+      table.maintenance.clustering.enabled == true
+
+  - id: chk-cleaning-retention
+    type: validation
+    description: Ensure sufficient commits retained for incremental queries
+    severity: error
+    condition: |
+      table.maintenance.cleaning.commits_retained >= 10
+
+  - id: chk-file-size-distribution
+    type: metric
+    description: Monitor file size after clustering
+    severity: warning
+    threshold:
+      small_files_percent: 20
+
+  - id: chk-maintenance-success-rate
+    type: metric
+    description: Maintenance operations should succeed
+    severity: error
+    threshold:
+      success_rate: 95
+```
+
+## Metrics to Watch
+- `hudi_compaction_scheduled` (counter) - Compaction plans created
+- `hudi_compaction_completed` (counter) - Compaction executions finished
+- `hudi_compaction_duration_seconds` (histogram)
+- `hudi_compaction_lag_commits` (gauge) - Delta commits since last compaction
+- `hudi_clustering_scheduled` (counter)
+- `hudi_clustering_completed` (counter)
+- `hudi_clustering_duration_seconds` (histogram)
+- `hudi_cleaning_files_deleted` (counter)
+- `hudi_cleaning_bytes_reclaimed` (counter)
+- `hudi_file_group_count` (gauge)
+- `hudi_file_size_distribution` (histogram)
+- `hudi_read_merge_duration_seconds` (histogram) - Time to merge log files
+- `hudi_storage_cost_usd_daily` (gauge)
+
+## Known Uses
+
+**Use Case 1: Ride-Sharing Platform CDC**
+- Context: Real-time trip updates from PostgreSQL via Debezium, 100K updates/sec
+- Table Type: MoR with async compaction every 5 commits
+- Outcome: <10ms write latency, 50x faster queries vs. uncompacted
+
+**Use Case 2: E-commerce Inventory System**
+- Context: Product inventory updates from multiple warehouses
+- Table Type: MoR with hourly clustering by product_id, warehouse_id
+- Outcome: 20x faster product lookup queries, 40% storage reduction
+
+**Use Case 3: Financial Transactions Ledger**
+- Context: Daily batch updates for reconciliation, append-heavy with occasional corrections
+- Table Type: CoW with weekly clustering by account_id, transaction_date
+- Outcome: Consistent query performance, simplified operations
+
+## Implementation Examples
+
+### Comprehensive Maintenance Framework
+```python
+from pyspark.sql import SparkSession
+from datetime import datetime
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+class HudiMaintenanceJob:
+    def __init__(self, spark, base_path, table_name, table_type='MERGE_ON_READ'):
+        self.spark = spark
+        self.base_path = base_path
+        self.table_name = table_name
+        self.table_type = table_type
+
+    def get_base_options(self):
+        """
+        Base Hudi configuration
+        """
+        return {
+            'hoodie.table.name': self.table_name,
+            'hoodie.datasource.write.table.type': self.table_type,
+            'hoodie.datasource.write.recordkey.field': 'record_id',
+            'hoodie.datasource.write.partitionpath.field': 'dt',
+            'hoodie.datasource.write.precombine.field': 'timestamp',
+        }
+
+    def schedule_compaction(self):
+        """
+        Schedule compaction for MoR table
+        """
+        if self.table_type != 'MERGE_ON_READ':
+            logger.info("Compaction only applies to MoR tables")
+            return
+
+        logger.info(f"Scheduling compaction for {self.table_name}")
+
+        options = self.get_base_options()
+        options.update({
+            'hoodie.compact.schedule.inline': 'true',
+            'hoodie.compact.inline': 'false',
+            'hoodie.compaction.strategy': 'org.apache.hudi.table.action.compact.strategy.LogFileSizeBasedCompactionStrategy',
+            'hoodie.compaction.target.io': '536870912',  # 512MB
+        })
+
+        df = self.spark.read.format("hudi").load(self.base_path)
+        df.limit(0).write.format("hudi") \
+            .options(**options) \
+            .mode("append") \
+            .save(self.base_path)
+
+        logger.info("Compaction scheduled")
+
+    def run_compaction(self):
+        """
+        Execute scheduled compaction
+        """
+        if self.table_type != 'MERGE_ON_READ':
+            return
+
+        logger.info(f"Executing compaction for {self.table_name}")
+
+        options = self.get_base_options()
+        options.update({
+            'hoodie.compact.inline': 'true',
+            'hoodie.compaction.strategy': 'org.apache.hudi.table.action.compact.strategy.LogFileSizeBasedCompactionStrategy',
+            'hoodie.compaction.target.io': '536870912',
+        })
+
+        start_time = datetime.now()
+        df = self.spark.read.format("hudi").load(self.base_path)
+        df.limit(0).write.format("hudi") \
+            .options(**options) \
+            .mode("append") \
+            .save(self.base_path)
+
+        duration = (datetime.now() - start_time).total_seconds()
+        logger.info(f"Compaction completed in {duration:.2f}s")
+
+    def schedule_clustering(self, sort_columns=None):
+        """
+        Schedule clustering operation
+        """
+        logger.info(f"Scheduling clustering for {self.table_name}")
+
+        options = self.get_base_options()
+        options.update({
+            'hoodie.clustering.schedule.inline': 'true',
+            'hoodie.clustering.inline': 'false',
+            'hoodie.clustering.plan.strategy.class': 'org.apache.hudi.client.clustering.plan.strategy.SparkSizeBasedClusteringPlanStrategy',
+            'hoodie.clustering.plan.strategy.target.file.max.bytes': '1073741824',
+            'hoodie.clustering.plan.strategy.small.file.limit': '629145600',
+        })
+
+        if sort_columns:
+            options['hoodie.clustering.plan.strategy.sort.columns'] = ','.join(sort_columns)
+
+        df = self.spark.read.format("hudi").load(self.base_path)
+        df.limit(0).write.format("hudi") \
+            .options(**options) \
+            .mode("append") \
+            .save(self.base_path)
+
+        logger.info("Clustering scheduled")
+
+    def run_clustering(self, sort_columns=None):
+        """
+        Execute scheduled clustering
+        """
+        logger.info(f"Executing clustering for {self.table_name}")
+
+        options = self.get_base_options()
+        options.update({
+            'hoodie.clustering.inline': 'true',
+            'hoodie.clustering.plan.strategy.class': 'org.apache.hudi.client.clustering.plan.strategy.SparkSizeBasedClusteringPlanStrategy',
+            'hoodie.clustering.plan.strategy.target.file.max.bytes': '1073741824',
+        })
+
+        if sort_columns:
+            options['hoodie.clustering.plan.strategy.sort.columns'] = ','.join(sort_columns)
+
+        start_time = datetime.now()
+        df = self.spark.read.format("hudi").load(self.base_path)
+        df.limit(0).write.format("hudi") \
+            .options(**options) \
+            .mode("append") \
+            .save(self.base_path)
+
+        duration = (datetime.now() - start_time).total_seconds()
+        logger.info(f"Clustering completed in {duration:.2f}s")
+
+    def get_table_stats(self):
+        """
+        Get table statistics from timeline
+        """
+        timeline_path = f"{self.base_path}/.hoodie"
+
+        # Read commits metadata
+        commits = self.spark.read.format("json") \
+            .option("multiline", "true") \
+            .load(f"{timeline_path}/*.commit")
+
+        commit_count = commits.count()
+
+        logger.info(f"Table has {commit_count} commits")
+
+        return {
+            'table': self.table_name,
+            'commit_count': commit_count,
+            'base_path': self.base_path
+        }
+
+    def run_full_maintenance(self, sort_columns=None):
+        """
+        Execute complete maintenance routine
+        """
+        logger.info(f"Starting full maintenance for {self.table_name}")
+
+        if self.table_type == 'MERGE_ON_READ':
+            # MoR: Compaction then clustering
+            logger.info("Step 1: Running compaction (MoR table)")
+            self.schedule_compaction()
+            self.run_compaction()
+
+        # Clustering (both CoW and MoR)
+        logger.info("Step 2: Running clustering")
+        self.schedule_clustering(sort_columns)
+        self.run_clustering(sort_columns)
+
+        # Cleaning runs automatically based on configuration
+
+        logger.info("Step 3: Collecting statistics")
+        stats = self.get_table_stats()
+
+        logger.info(f"Full maintenance completed for {self.table_name}")
+        return stats
+
+# Usage
+spark = SparkSession.builder \
+    .appName("hudi-maintenance") \
+    .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer") \
+    .getOrCreate()
+
+# MoR table maintenance
+mor_job = HudiMaintenanceJob(
+    spark=spark,
+    base_path="s3://data-lake/hudi/user_events/",
+    table_name="user_events",
+    table_type="MERGE_ON_READ"
+)
+
+mor_job.run_full_maintenance(sort_columns=['user_id', 'event_timestamp'])
+
+# CoW table maintenance
+cow_job = HudiMaintenanceJob(
+    spark=spark,
+    base_path="s3://data-lake/hudi/orders/",
+    table_name="orders",
+    table_type="COPY_ON_WRITE"
+)
+
+cow_job.run_clustering(sort_columns=['customer_id', 'order_date'])
+```
+
+### Airflow DAG for Hudi Maintenance
+```python
+from airflow import DAG
+from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
+from datetime import datetime, timedelta
+
+default_args = {
+    'owner': 'data-platform',
+    'depends_on_past': False,
+    'start_date': datetime(2025, 10, 1),
+    'email_on_failure': True,
+    'retries': 2,
+    'retry_delay': timedelta(minutes=5)
+}
+
+with DAG(
+    'hudi_maintenance',
+    default_args=default_args,
+    description='Hudi table maintenance',
+    schedule_interval='0 */6 * * *',  # Every 6 hours
+    catchup=False,
+    tags=['hudi', 'maintenance', 'storage']
+) as dag:
+
+    # MoR table: Compaction
+    compact_user_events = SparkSubmitOperator(
+        task_id='compact_user_events',
+        application='/opt/scripts/hudi_compaction.py',
+        application_args=[
+            '--base-path', 's3://data-lake/hudi/user_events/',
+            '--table-name', 'user_events',
+            '--target-io-mb', '512'
+        ]
+    )
+
+    # Clustering for both tables
+    cluster_user_events = SparkSubmitOperator(
+        task_id='cluster_user_events',
+        application='/opt/scripts/hudi_clustering.py',
+        application_args=[
+            '--base-path', 's3://data-lake/hudi/user_events/',
+            '--table-name', 'user_events',
+            '--sort-columns', 'user_id,event_timestamp'
+        ]
+    )
+
+    cluster_orders = SparkSubmitOperator(
+        task_id='cluster_orders',
+        application='/opt/scripts/hudi_clustering.py',
+        application_args=[
+            '--base-path', 's3://data-lake/hudi/orders/',
+            '--table-name', 'orders',
+            '--sort-columns', 'customer_id,order_date'
+        ]
+    )
+
+    # Dependencies: Compaction before clustering for MoR
+    compact_user_events >> cluster_user_events
+```
+
+## References
+- title: "Apache Hudi: Table Management"
+  url: "https://hudi.apache.org/docs/table_management"
+  relevance: "Official documentation for Hudi maintenance operations"
+
+- title: "Apache Hudi: Compaction"
+  url: "https://hudi.apache.org/docs/compaction"
+  relevance: "Compaction strategies and configuration"
+
+- title: "Apache Hudi: Clustering"
+  url: "https://hudi.apache.org/docs/clustering"
+  relevance: "Data layout optimization through clustering"
+
+- title: "Apache Hudi: Cleaning"
+  url: "https://hudi.apache.org/docs/cleaning"
+  relevance: "Storage reclamation policies and configuration"

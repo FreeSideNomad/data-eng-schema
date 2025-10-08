@@ -1,0 +1,109 @@
+---
+# Pattern Template - Copy this file to create new patterns
+# See /docs/60-how-to-author-patterns.md for detailed instructions
+
+uid: pat-{kebab-case-name}
+name: Human-Readable Pattern Name
+category: core|ingestion|transformation|storage|serving|governance|observability|reliability|cost
+version: 0.1.0
+status: draft
+---
+
+# One-sentence summary of what this pattern achieves.
+intent: |
+  Replace with clear, concise intent statement.
+
+# When and where this pattern is applicable.
+context: |
+  Describe the typical scenarios, systems, or architectures where this pattern fits.
+  Include scale, latency, and technology considerations.
+
+# The specific challenge this pattern addresses.
+problem: |
+  What pain point does this pattern solve?
+  Why are alternative approaches insufficient?
+
+# Constraints and considerations that shape the solution.
+forces:
+  - Constraint or tradeoff 1
+  - Constraint or tradeoff 2
+  - Constraint or tradeoff 3
+
+# Core mechanism and approach.
+solution: |
+  Explain the pattern's approach in 2-3 paragraphs.
+  Focus on the "how" and "why" this works.
+
+# Key components and their relationships (optional).
+structure:
+  - Component A: description
+  - Component B: description and interaction with A
+  - Component C: description
+
+# Results of applying this pattern.
+consequences:
+  benefits:
+    - Benefit 1
+    - Benefit 2
+    - Benefit 3
+  drawbacks:
+    - Drawback or cost 1
+    - Drawback or cost 2
+
+# When to use and when to avoid this pattern.
+applicability:
+  use_when:
+    - Condition 1 favoring this pattern
+    - Condition 2 favoring this pattern
+  avoid_when:
+    - Condition 1 making this pattern unsuitable
+    - Condition 2 making this pattern unsuitable
+
+# Explicit tradeoffs.
+tradeoffs:
+  - dimension: value (e.g., latency: high, cost: low)
+  - dimension: value
+
+# Traits that must be present (UIDs of related core patterns).
+required_traits:
+  - pat-example-trait-1
+  - pat-example-trait-2
+
+# Checks that should be enforced when using this pattern.
+must_have_checks:
+  - chk-example-check-1
+  - chk-example-check-2
+
+# Suggested observability metrics.
+metrics_to_watch:
+  - metric_name_1
+  - metric_name_2
+  - metric_name_3
+
+# Real-world examples of this pattern in use.
+known_uses:
+  - context: Description of scenario 1
+    outcome: Result or lesson learned
+
+  - context: Description of scenario 2
+    outcome: Result or lesson learned
+
+# Cross-references to related patterns.
+related_patterns:
+  - uid: pat-related-pattern-1
+    relationship: complements|conflicts|alternative|solves
+
+  - uid: pat-related-pattern-2
+    relationship: complements|conflicts|alternative|solves
+
+# External sources and further reading.
+references:
+  - title: "Reference Title"
+    author: "Author Name"
+    year: 2023
+    url: "https://example.com"
+    relevance: "Why this reference is relevant to this pattern."
+
+  - title: "Another Reference"
+    url: "https://example.com"
+    relevance: "Description of relevance."

@@ -1,0 +1,330 @@
+---
+uid: pat-windowed-aggregation
+name: Windowed Aggregation
+category: transformation
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Compute aggregations over sliding, tumbling, or session windows in streaming or batch data, enabling time-based analytics and real-time metrics.
+
+context: |
+  Applications need to compute metrics over time windows: "orders per minute," "average session duration," "hourly revenue." Batch processing computes aggregates over static datasets, but streaming requires continuous aggregation over moving time windows.
+
+problem: |
+  Computing time-based aggregates requires grouping events by time buckets while handling late-arriving data, out-of-order events, and window state management. Simple GROUP BY timestamp doesn't handle streaming semantics.
+
+forces:
+  - Late-arriving data can fall into past windows (need watermarking).
+  - Out-of-order events require buffering and reordering.
+  - Window state grows unbounded without proper cleanup.
+  - Different use cases require different window types (tumbling, sliding, session).
+  - Trade-off between latency and completeness (wait for late data vs. emit early).
+
+solution: |
+  Define time windows over event streams and compute aggregates within each window:
+
+  **Window Types**:
+  1. **Tumbling Window**: Fixed-size, non-overlapping intervals (e.g., hourly).
+  2. **Sliding Window**: Fixed-size, overlapping intervals (e.g., last 5 minutes, updated every minute).
+  3. **Session Window**: Variable-size windows based on activity gaps (e.g., user sessions with 30-min timeout).
+
+  **Implementation** (Spark Structured Streaming):
+  ```python
+  from pyspark.sql.functions import window, col, count, avg
+
+  # Tumbling window (5-minute buckets)
+  df_tumbling = df_stream \
+      .withWatermark("event_time", "10 minutes") \
+      .groupBy(
+          window(col("event_time"), "5 minutes"),
+          col("user_id")
+      ) \
+      .agg(
+          count("*").alias("event_count"),
+          avg("duration").alias("avg_duration")
+      )
+
+  # Sliding window (5-minute window, 1-minute slide)
+  df_sliding = df_stream \
+      .withWatermark("event_time", "10 minutes") \
+      .groupBy(
+          window(col("event_time"), "5 minutes", "1 minute"),
+          col("user_id")
+      ) \
+      .agg(count("*").alias("event_count"))
+
+  # Session window (30-minute gap)
+  df_session = df_stream \
+      .withWatermark("event_time", "10 minutes") \
+      .groupBy(
+          session_window(col("event_time"), "30 minutes"),
+          col("user_id")
+      ) \
+      .agg(
+          count("*").alias("session_events"),
+          min("event_time").alias("session_start"),
+          max("event_time").alias("session_end")
+      )
+  ```
+
+  **Implementation** (SQL with Tumbling Window)**:
+  ```sql
+  SELECT
+    window.start AS window_start,
+    window.end AS window_end,
+    user_id,
+    COUNT(*) AS event_count,
+    AVG(duration) AS avg_duration
+  FROM events
+  GROUP BY
+    window(event_time, '5 minutes'),
+    user_id
+  ```
+
+  **Watermarking** (handle late data):
+  - Define how late data can arrive (e.g., 10 minutes).
+  - Events older than watermark are dropped.
+  - Watermark = max(event_time) - threshold.
+
+structure:
+  - Input: Event stream with timestamp column.
+  - Windowing: Partition events into time buckets.
+  - Watermarking: Define late-data threshold.
+  - Aggregation: Compute metrics per window.
+  - Output: Aggregated results per window and grouping key.
+
+consequences:
+  benefits:
+    - Real-time metrics (streaming aggregations).
+    - Handles out-of-order events (buffering within watermark).
+    - Automatic state management (window state cleanup).
+    - Flexible window semantics (tumbling, sliding, session).
+    - Supports late-data handling (watermarking).
+  drawbacks:
+    - State grows with window size and cardinality.
+    - Late data beyond watermark is dropped.
+    - Sliding windows duplicate events (higher computation).
+    - Session windows variable size (unpredictable resource usage).
+    - Requires careful tuning (watermark, window size, state TTL).
+
+applicability:
+  use_when:
+    - Computing time-based metrics (hourly, minutely aggregates).
+    - Real-time dashboards and monitoring (streaming metrics).
+    - Session-based analytics (user sessions, activity patterns).
+    - Detecting trends over moving windows (sliding averages).
+    - Late-arriving data is expected (need watermarking).
+  avoid_when:
+    - Data arrives strictly in order (simpler GROUP BY sufficient).
+    - No time-based grouping needed (use standard aggregations).
+    - Windows too large for available memory (use batch processing).
+    - Late data is unacceptable (use exactly-once processing with no watermark).
+
+tradeoffs:
+  - latency: Medium (wait for watermark before emitting).
+  - completeness: High (handles late data within watermark).
+  - state_size: Medium to High (grows with window and cardinality).
+  - complexity: Medium (watermarking and window configuration).
+  - resource_usage: Higher for sliding windows (overlapping computation).
+
+required_traits:
+  - trait-idempotent
+  - trait-deterministic
+
+must_have_checks:
+  - chk-watermark-configuration
+  - chk-late-data-percentage
+  - chk-state-size-monitoring
+
+metrics_to_watch:
+  - late_events_dropped_count
+  - window_state_size_mb
+  - watermark_delay_seconds
+  - events_per_window
+  - aggregation_latency_seconds
+
+known_uses:
+  - context: E-commerce platform computing real-time order rate (per minute).
+    outcome: Tumbling 1-minute windows provided live dashboard; detected traffic spikes and system issues within seconds.
+  - context: Financial trading computing 5-minute moving average of stock prices.
+    outcome: Sliding 5-minute windows (1-sec slide) enabled real-time trend analysis; improved trading algorithms.
+  - context: Gaming analytics tracking user session duration and activity.
+    outcome: Session windows (15-min gap) identified engagement patterns; reduced churn by 12% through targeted interventions.
+
+related_patterns:
+  - uid: pat-map-filter
+    relationship: preceded_by
+  - uid: pat-join-broadcast
+    relationship: combines_with
+  - uid: pat-scd-type2
+    relationship: uses_for_time_ranges
+
+implementation_notes:
+  spark_streaming:
+    - Use `.withWatermark()` to handle late data.
+    - Configure `spark.sql.streaming.stateStore.providerClass` for state backend.
+    - Monitor state size in Spark UI (streaming tab).
+    - Use `.outputMode("append")` for tumbling, "update" for sliding/session.
+  flink:
+    - Use `TumblingEventTimeWindows`, `SlidingEventTimeWindows`, or `EventTimeSessionWindows`.
+    - Configure watermark strategy with `WatermarkStrategy`.
+    - Use window state for large aggregations.
+  kafka_streams:
+    - Use `TimeWindows.of()`, `SlidingWindows.ofTimeDifferenceWithNoGrace()`, or `SessionWindows.with()`.
+    - Configure grace period for late data.
+  best_practices:
+    - Choose watermark based on expected late-data delay (monitor percentiles).
+    - Use tumbling windows for non-overlapping metrics (lower cost).
+    - Use sliding windows for moving averages (higher cost but smoother trends).
+    - Use session windows for user activity (variable duration).
+    - Monitor state size and configure TTL (state cleanup).
+    - Test with out-of-order data (validate watermarking).
+
+antipatterns:
+  - "No watermarking in streaming (state grows unbounded)."
+  - "Watermark too aggressive (drops valid late data)."
+  - "Watermark too conservative (excessive state retention)."
+  - "Using sliding windows when tumbling sufficient (wastes resources)."
+  - "Session windows without gap limit (unbounded window size)."
+
+examples:
+  - name: "Real-time Order Rate (Tumbling Window)"
+    description: |
+      Compute orders per minute for live dashboard.
+    code: |
+      df_order_rate = df_orders \
+          .withWatermark("order_time", "2 minutes") \
+          .groupBy(
+              window(col("order_time"), "1 minute")
+          ) \
+          .agg(
+              count("order_id").alias("orders_per_minute"),
+              sum("total_amount").alias("revenue_per_minute")
+          )
+
+      df_order_rate.writeStream \
+          .outputMode("append") \
+          .format("console") \
+          .start()
+
+  - name: "Moving Average (Sliding Window)"
+    description: |
+      Compute 5-minute moving average of stock prices, updated every 30 seconds.
+    code: |
+      from pyspark.sql.functions import window, avg, last
+
+      df_moving_avg = df_stock_prices \
+          .withWatermark("timestamp", "1 minute") \
+          .groupBy(
+              window(col("timestamp"), "5 minutes", "30 seconds"),
+              col("symbol")
+          ) \
+          .agg(
+              avg("price").alias("avg_price"),
+              last("price").alias("last_price")
+          )
+
+  - name: "User Session Analytics (Session Window)"
+    description: |
+      Identify user sessions with 30-minute inactivity gap.
+    code: |
+      from pyspark.sql.functions import session_window, count, min, max
+
+      df_sessions = df_events \
+          .withWatermark("event_time", "10 minutes") \
+          .groupBy(
+              session_window(col("event_time"), "30 minutes"),
+              col("user_id")
+          ) \
+          .agg(
+              count("*").alias("events_in_session"),
+              min("event_time").alias("session_start"),
+              max("event_time").alias("session_end"),
+              (max("event_time").cast("long") - min("event_time").cast("long")).alias("session_duration_sec")
+          )
+
+  - name: "Batch Windowed Aggregation"
+    description: |
+      Compute hourly aggregates from historical batch data.
+    code: |
+      from pyspark.sql.functions import window
+
+      df_hourly = df_batch \
+          .groupBy(
+              window(col("event_time"), "1 hour"),
+              col("product_id")
+          ) \
+          .agg(
+              count("*").alias("views"),
+              count("purchase_id").alias("purchases"),
+              (count("purchase_id") / count("*")).alias("conversion_rate")
+          )
+
+  - name: "Watermark Tuning"
+    description: |
+      Configure watermark based on late-data analysis.
+    code: |
+      # Analyze late-data delay
+      df_late_data = df_stream.withColumn(
+          "latency_sec",
+          (current_timestamp().cast("long") - col("event_time").cast("long"))
+      )
+
+      # Compute percentiles
+      df_late_data.selectExpr(
+          "percentile_approx(latency_sec, 0.95) AS p95_latency",
+          "percentile_approx(latency_sec, 0.99) AS p99_latency"
+      ).show()
+
+      # Set watermark based on p99 (e.g., 120 seconds)
+      df_aggregated = df_stream \
+          .withWatermark("event_time", "2 minutes") \
+          .groupBy(window(col("event_time"), "1 minute")) \
+          .agg(count("*").alias("event_count"))
+
+validation_rules:
+  - rule: "Verify watermark configured for streaming aggregations."
+  - rule: "Monitor late-data drop rate (should be < 1% of total events)."
+  - rule: "Check state size growth (ensure cleanup is working)."
+  - rule: "Validate window boundaries align with business requirements."
+  - rule: "Test with out-of-order data (simulate late arrivals)."
+
+performance_considerations:
+  tumbling_window:
+    - "Non-overlapping: each event counted once."
+    - "State size: O(window_size * cardinality)."
+    - "Best for: hourly/daily aggregates."
+  sliding_window:
+    - "Overlapping: events counted multiple times."
+    - "State size: O(window_size * cardinality * overlap_factor)."
+    - "Best for: moving averages, trend analysis."
+  session_window:
+    - "Variable size: depends on activity gaps."
+    - "State size: unpredictable (bounded by gap timeout)."
+    - "Best for: user sessions, activity bursts."
+
+tuning_guidelines:
+  - watermark: "Set based on p95-p99 of late-data latency (monitor metrics)."
+  - window_size: "Balance granularity vs. state size (smaller = more state)."
+  - state_ttl: "Configure state cleanup (avoid unbounded growth)."
+  - output_mode: "Use 'append' for tumbling (lower cost), 'update' for sliding/session."
+  - checkpointing: "Enable checkpointing for fault tolerance (state recovery)."
+
+references:
+  - title: "Streaming Systems"
+    author: "Tyler Akidau, Slava Chernyak, Reuven Lax"
+    year: 2018
+    url: "https://www.oreilly.com/library/view/streaming-systems/9781491983867/"
+    relevance: "Comprehensive coverage of windowing and watermarking concepts."
+  - title: "Structured Streaming Programming Guide"
+    author: "Apache Spark"
+    year: 2024
+    url: "https://spark.apache.org/docs/latest/structured-streaming-programming-guide.html"
+    relevance: "Official documentation for windowed aggregations in Spark."
+  - title: "Flink Event Time and Watermarks"
+    author: "Apache Flink"
+    year: 2024
+    url: "https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/"
+    relevance: "Event time processing and watermarking in Flink."

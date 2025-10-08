@@ -1,0 +1,181 @@
+---
+# Test Schema Roundtrip
+# This file tests that schema references and definitions work correctly
+# Tests JSON-Schema $ref resolution, pattern references, and ID uniqueness
+version: 0.1.0
+status: draft
+last_updated: 2025-10-08
+---
+
+system:
+  id: sys-test-roundtrip
+  name: Schema Roundtrip Test System
+  description: Tests schema reference resolution and validation
+  owners:
+    - team: test-team
+      contact: test@example.com
+  domains:
+    - dom-test
+
+domains:
+  - id: dom-test
+    name: Test Domain
+    description: Domain for testing schema validation
+    owners:
+      - team: test-team
+        contact: test@example.com
+    pipelines:
+      - pip-test
+
+pipelines:
+  - id: pip-test
+    name: Test Pipeline
+    description: Pipeline for testing pattern references
+    mode: batch
+    schedule:
+      id: sch-test
+      type: manual
+    stages:
+      - id: stg-test
+        name: Test Stage
+        description: Test stage with pattern references
+        uses_patterns:
+          - pat-idempotent
+          - pat-deduplication
+        inputs:
+          - ds-test-input
+        outputs:
+          - ds-test-output
+        transforms:
+          - id: trf-test-dedupe
+            type: deduplication
+            description: Test deduplication transform
+            config:
+              dedup_key: [id]
+
+datasets:
+  - id: ds-test-input
+    name: Test Input Dataset
+    description: Input dataset for testing
+    type: table
+    format: delta
+    location: s3://test-bucket/input/
+    schema:
+      fields:
+        - name: id
+          type: string
+          nullable: false
+        - name: value
+          type: integer
+          nullable: true
+        - name: timestamp
+          type: timestamp
+          nullable: false
+    classification: internal
+    contains_pii: false
+    tags: [test, input]
+
+  - id: ds-test-output
+    name: Test Output Dataset
+    description: Output dataset for testing
+    type: table
+    format: delta
+    location: s3://test-bucket/output/
+    schema:
+      fields:
+        - name: id
+          type: string
+          nullable: false
+        - name: value
+          type: integer
+          nullable: true
+        - name: processed_at
+          type: timestamp
+          nullable: false
+    classification: internal
+    contains_pii: false
+    tags: [test, output]
+
+contracts:
+  - id: ctr-test-output-v1
+    name: Test Output Contract
+    dataset: ds-test-output
+    version: 1.0.0
+    schema:
+      $ref: schemas/test-output-v1.json
+    sla:
+      freshness_minutes: 60
+      completeness_percent: 99.0
+      availability_percent: 99.0
+    evolution_policy: backward-compatible
+    owners:
+      - team: test-team
+        contact: test@example.com
+    consumers:
+      - team: test-consumers
+        use_case: Testing contract validation
+
+checks:
+  - id: chk-test-freshness
+    name: Test Freshness Check
+    type: freshness
+    dataset: ds-test-output
+    threshold:
+      max_age_minutes: 60
+    severity: medium
+    alert:
+      channel: slack
+      escalation: test-team
+
+  - id: chk-test-completeness
+    name: Test Completeness Check
+    type: completeness
+    dataset: ds-test-output
+    assertions:
+      - field: id
+        not_null: true
+    severity: medium
+    alert:
+      channel: email
+      escalation: test-team
+
+lineage:
+  - id: lin-test-input-output
+    upstream: ds-test-input
+    downstream: ds-test-output
+    transform: trf-test-dedupe
+    relationship: one-to-one
+
+governance:
+  retention:
+    - dataset: ds-test-input
+      policy: delete-after-days
+      days: 30
+    - dataset: ds-test-output
+      policy: archive-after-years
+      years: 1
+
+  access:
+    - dataset: ds-test-output
+      tier: general
+      roles: [test-user, test-admin]
+
+observability:
+  metrics:
+    - name: test_records_processed
+      dataset: ds-test-output
+      type: counter
+      description: Number of records processed
+
+  slos:
+    - name: test-freshness-slo
+      target: 99.0
+      unit: percent
+      window: 7d
+      linked_check: chk-test-freshness
+
+  alerts:
+    - name: test-stale-data
+      condition: "freshness > 60 minutes"
+      severity: medium
+      channel: slack

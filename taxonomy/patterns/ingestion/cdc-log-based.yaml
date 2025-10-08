@@ -1,0 +1,98 @@
+---
+uid: pat-cdc-log-based
+name: Log-Based CDC
+category: ingestion
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Capture database changes by reading transaction logs, enabling low-latency replication without impacting source system performance.
+
+context: |
+  Applications need to propagate database changes to downstream systems (data lakes, analytics, search indexes) with minimal lag. Traditional batch exports are too slow; polling adds load to source databases.
+
+problem: |
+  Directly querying source databases for changes (SELECT WHERE modified_at > last_run) adds significant load, requires indexed columns, and misses deletes. Trigger-based CDC adds write latency and complexity.
+
+forces:
+  - Must capture all changes (inserts, updates, deletes) with minimal lag.
+  - Cannot add significant load to source database.
+  - Must handle schema evolution gracefully.
+  - Requires access to transaction logs (DBA permissions).
+
+solution: |
+  Use tools like Debezium, AWS DMS, or native log readers to tail database transaction logs (WAL, binlog, redo logs) and emit change events.
+
+  **Mechanism**:
+  - Connector reads transaction log continuously.
+  - Converts log entries to structured change events (before/after values).
+  - Publishes events to Kafka, Pub/Sub, or event bus.
+  - Downstream consumers apply changes to targets.
+
+structure:
+  - Source DB: PostgreSQL, MySQL, Oracle, SQL Server
+  - Log Reader: Debezium connector, native CDC tools
+  - Event Stream: Kafka topic per table
+  - Consumers: Data lake, warehouse, search index
+
+consequences:
+  benefits:
+    - Low latency (seconds to sub-second).
+    - No impact on source database performance.
+    - Captures all changes including deletes.
+    - Provides transaction ordering guarantees.
+  drawbacks:
+    - Requires log access and DBA coordination.
+    - Schema changes require connector reconfiguration.
+    - Initial snapshot can be slow for large tables.
+    - Log retention policies must accommodate CDC lag.
+
+applicability:
+  use_when:
+    - Need near-real-time data replication.
+    - Source system cannot handle additional query load.
+    - Deletes must be captured.
+    - Transaction order is important.
+  avoid_when:
+    - No access to database transaction logs.
+    - Batch latency is acceptable (use scheduled exports).
+    - Source system is not a traditional RDBMS.
+
+tradeoffs:
+  - latency: Very low (seconds)
+  - source_impact: None (reads logs only)
+  - complexity: High (requires log access, connector setup)
+  - operational_overhead: Medium (monitor connectors, handle schema evolution)
+
+required_traits:
+  - pat-idempotent
+  - pat-exactly-once
+
+must_have_checks:
+  - chk-cdc-lag
+  - chk-cdc-connector-health
+
+metrics_to_watch:
+  - cdc_lag_seconds
+  - cdc_events_per_second
+  - cdc_connector_restarts
+
+known_uses:
+  - context: Financial services company replicating transactions from PostgreSQL to Snowflake.
+    outcome: Achieved <5s latency with Debezium + Kafka; zero impact on production database.
+  - context: E-commerce platform syncing product catalog to Elasticsearch.
+    outcome: Used MySQL binlog CDC; reduced search index lag from 15 minutes to 10 seconds.
+
+related_patterns:
+  - uid: pat-outbox-cdc
+    relationship: alternative
+  - uid: pat-cdc-change-tables
+    relationship: alternative
+  - uid: pat-exactly-once
+    relationship: requires
+
+references:
+  - title: "Debezium Documentation"
+    url: "https://debezium.io/documentation/"
+    relevance: "Comprehensive guide to log-based CDC with various databases."

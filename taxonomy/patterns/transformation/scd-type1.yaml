@@ -1,0 +1,366 @@
+---
+uid: pat-scd-type1
+name: SCD Type 1 (Slowly Changing Dimension - Overwrite)
+category: transformation
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Maintain only current dimension values by overwriting changed attributes, sacrificing history for simplicity and storage efficiency.
+
+context: |
+  Dimension tables store descriptive attributes (customer name, product category, employee title). Some attributes change over time but don't require historical tracking—correcting typos, updating phone numbers, or reflecting current organizational structure.
+
+problem: |
+  Tracking full history (SCD Type 2) consumes storage and adds query complexity. Many use cases only need current values, but naive updates can lose data integrity or create inconsistencies.
+
+forces:
+  - Historical data is not required for corrected or updated attributes.
+  - Storage and query simplicity are prioritized over audit trails.
+  - Some changes are corrections (typos) rather than true state changes.
+  - Must handle concurrent updates without data loss.
+  - Downstream systems may cache dimension data (need refresh strategy).
+
+solution: |
+  Update dimension records in place when attributes change:
+
+  **Process**:
+  1. Identify changed records (compare source with target).
+  2. Update modified columns in existing rows (in-place update).
+  3. Preserve natural key (business key) unchanged.
+  4. Optionally track last_updated timestamp.
+
+  **Schema**:
+  ```sql
+  CREATE TABLE dim_customer (
+    customer_id STRING PRIMARY KEY,  -- Natural key (immutable)
+    name STRING,
+    email STRING,
+    phone STRING,
+    address STRING,
+    last_updated TIMESTAMP
+  );
+  ```
+
+  **Implementation** (SQL MERGE/UPSERT):
+  ```sql
+  MERGE INTO dim_customer AS target
+  USING source_customer AS source
+  ON target.customer_id = source.customer_id
+  WHEN MATCHED AND (
+    target.name != source.name OR
+    target.email != source.email OR
+    target.phone != source.phone OR
+    target.address != source.address
+  ) THEN UPDATE SET
+    target.name = source.name,
+    target.email = source.email,
+    target.phone = source.phone,
+    target.address = source.address,
+    target.last_updated = CURRENT_TIMESTAMP()
+  WHEN NOT MATCHED THEN INSERT (
+    customer_id, name, email, phone, address, last_updated
+  ) VALUES (
+    source.customer_id, source.name, source.email,
+    source.phone, source.address, CURRENT_TIMESTAMP()
+  );
+  ```
+
+  **Implementation** (Spark DataFrame):
+  ```python
+  from delta.tables import DeltaTable
+
+  # Read existing dimension
+  dim_table = DeltaTable.forName(spark, "dim_customer")
+
+  # Perform merge (upsert)
+  dim_table.alias("target").merge(
+      df_source.alias("source"),
+      "target.customer_id = source.customer_id"
+  ).whenMatchedUpdate(
+      condition=(
+          (col("target.name") != col("source.name")) |
+          (col("target.email") != col("source.email")) |
+          (col("target.phone") != col("source.phone")) |
+          (col("target.address") != col("source.address"))
+      ),
+      set={
+          "name": "source.name",
+          "email": "source.email",
+          "phone": "source.phone",
+          "address": "source.address",
+          "last_updated": current_timestamp()
+      }
+  ).whenNotMatchedInsert(
+      values={
+          "customer_id": "source.customer_id",
+          "name": "source.name",
+          "email": "source.email",
+          "phone": "source.phone",
+          "address": "source.address",
+          "last_updated": current_timestamp()
+      }
+  ).execute()
+  ```
+
+structure:
+  - Input: Changed dimension records from source system.
+  - Comparison: Detect changes by comparing source with target.
+  - Update: Overwrite changed attributes in existing rows.
+  - Insert: Add new dimension members.
+  - Output: Dimension table with current values only.
+
+consequences:
+  benefits:
+    - Simple implementation (straightforward MERGE/UPDATE).
+    - Minimal storage (one row per dimension member).
+    - Fast queries (no time range joins).
+    - Easy to understand (no surrogate keys or validity dates).
+    - Ideal for data corrections (typos, formatting changes).
+  drawbacks:
+    - No history or audit trail (overwrites previous values).
+    - Cannot answer point-in-time questions ("What was the address in 2022?").
+    - Historical facts lose context (can't recreate past reports accurately).
+    - Compliance issues if history required (GDPR, SOX).
+    - Downstream systems may have stale cached data.
+
+applicability:
+  use_when:
+    - Historical values are not needed (only current state matters).
+    - Changes are corrections rather than state changes (typos, formatting).
+    - Storage constraints prohibit history retention.
+    - Query complexity must be minimized (no time range joins).
+    - Audit trails not required by compliance.
+  avoid_when:
+    - Historical analysis is needed (use SCD Type 2 instead).
+    - Compliance requires audit trails (regulatory requirements).
+    - Point-in-time accuracy is critical (pricing, addresses at transaction time).
+    - Downstream systems expect stable dimension values.
+
+tradeoffs:
+  - storage: Very Low (minimal overhead).
+  - query_complexity: Very Low (simple joins).
+  - historical_accuracy: None (no history preserved).
+  - write_complexity: Low (simple MERGE/UPDATE).
+  - compliance_risk: High (if history required).
+
+required_traits:
+  - trait-idempotent
+  - trait-deterministic
+
+must_have_checks:
+  - chk-primary-key-unique
+  - chk-no-null-keys
+  - chk-referential-integrity
+
+metrics_to_watch:
+  - dimension_update_count
+  - dimension_insert_count
+  - merge_duration_seconds
+  - row_count_total
+  - last_updated_lag_minutes
+
+known_uses:
+  - context: Retail correcting product descriptions and fixing typos in catalog.
+    outcome: SCD Type 1 enabled rapid updates; reduced storage by 90% vs. SCD Type 2; sufficient for display purposes.
+  - context: HR system updating employee phone numbers and emergency contacts.
+    outcome: Simple overwrites maintained current contact info; no history needed for operational use.
+  - context: E-commerce updating store addresses when locations move.
+    outcome: Type 1 updates reflected current addresses; historical orders already captured address at order time in fact table.
+
+related_patterns:
+  - uid: pat-scd-type2
+    relationship: alternative
+  - uid: pat-scd-type6
+    relationship: hybrid
+  - uid: pat-merge-upsert
+    relationship: implements_logic
+
+implementation_notes:
+  delta_lake:
+    - Use `MERGE INTO` for ACID updates.
+    - Enable `delta.enableChangeDataFeed` to track changes (optional).
+    - Use `OPTIMIZE` to compact files after many updates.
+  spark:
+    - Use `DeltaTable.merge()` for programmatic upserts.
+    - Consider caching dimension for reuse in same job.
+    - Use `foreachBatch()` in streaming for micro-batch updates.
+  sql_databases:
+    - Use `MERGE` (SQL Server, Oracle) or `INSERT ... ON DUPLICATE KEY UPDATE` (MySQL).
+    - Use transactions to ensure atomicity.
+    - Index natural key for efficient lookups.
+  best_practices:
+    - Always include last_updated timestamp (track recency).
+    - Use MERGE with change detection (avoid unnecessary updates).
+    - Validate natural key uniqueness (prevent duplicates).
+    - Document which attributes use Type 1 (vs. Type 2 or Type 6).
+    - Consider logging changes externally for audit (if needed later).
+
+antipatterns:
+  - "Deleting and reinserting rows (breaks foreign key references)."
+  - "Using Type 1 for price changes (loses historical pricing context)."
+  - "Updating without change detection (wastes compute and triggers)."
+  - "No last_updated timestamp (can't determine data freshness)."
+  - "Type 1 for compliance-sensitive attributes (violates audit requirements)."
+
+examples:
+  - name: "Customer Contact Information Update"
+    description: |
+      Overwrite customer contact details when they change.
+    code: |
+      MERGE INTO dim_customer AS target
+      USING (
+        SELECT
+          customer_id,
+          email,
+          phone,
+          address
+        FROM staging_customer_updates
+      ) AS source
+      ON target.customer_id = source.customer_id
+      WHEN MATCHED THEN UPDATE SET
+        target.email = source.email,
+        target.phone = source.phone,
+        target.address = source.address,
+        target.last_updated = CURRENT_TIMESTAMP()
+      WHEN NOT MATCHED THEN INSERT (
+        customer_id, email, phone, address, last_updated
+      ) VALUES (
+        source.customer_id, source.email, source.phone,
+        source.address, CURRENT_TIMESTAMP()
+      );
+
+  - name: "Product Description Correction"
+    description: |
+      Fix typos and update product descriptions in catalog.
+    code: |
+      from delta.tables import DeltaTable
+      from pyspark.sql.functions import col, current_timestamp
+
+      dim_product = DeltaTable.forName(spark, "dim_product")
+
+      dim_product.alias("target").merge(
+          df_product_corrections.alias("source"),
+          "target.product_id = source.product_id"
+      ).whenMatchedUpdate(
+          condition=(col("target.description") != col("source.description")),
+          set={
+              "description": "source.description",
+              "last_updated": current_timestamp()
+          }
+      ).execute()
+
+  - name: "Employee Department Update"
+    description: |
+      Update employee department when they transfer (no history needed).
+    code: |
+      UPDATE dim_employee
+      SET
+        department_id = :new_department_id,
+        department_name = :new_department_name,
+        last_updated = CURRENT_TIMESTAMP()
+      WHERE employee_id = :employee_id;
+
+  - name: "Store Location Relocation"
+    description: |
+      Update store address when location moves.
+    code: |
+      MERGE INTO dim_store AS target
+      USING (
+        SELECT
+          store_id,
+          new_address AS address,
+          new_city AS city,
+          new_state AS state,
+          new_zip AS zip
+        FROM store_relocations
+      ) AS source
+      ON target.store_id = source.store_id
+      WHEN MATCHED THEN UPDATE SET
+        target.address = source.address,
+        target.city = source.city,
+        target.state = source.state,
+        target.zip = source.zip,
+        target.last_updated = CURRENT_TIMESTAMP();
+
+  - name: "Change Detection Optimization"
+    description: |
+      Only update rows that actually changed (avoid unnecessary writes).
+    code: |
+      MERGE INTO dim_customer AS target
+      USING source_customer AS source
+      ON target.customer_id = source.customer_id
+      WHEN MATCHED AND (
+        -- Only update if values actually changed
+        target.name != source.name OR
+        target.email != source.email OR
+        target.phone != source.phone OR
+        target.address != source.address
+      ) THEN UPDATE SET
+        target.name = source.name,
+        target.email = source.email,
+        target.phone = source.phone,
+        target.address = source.address,
+        target.last_updated = CURRENT_TIMESTAMP()
+      WHEN NOT MATCHED THEN INSERT (
+        customer_id, name, email, phone, address, last_updated
+      ) VALUES (
+        source.customer_id, source.name, source.email,
+        source.phone, source.address, CURRENT_TIMESTAMP()
+      );
+
+validation_rules:
+  - rule: "Verify natural key uniqueness (no duplicates)."
+  - rule: "Check referential integrity with fact tables."
+  - rule: "Validate last_updated timestamp is current for changed rows."
+  - rule: "Ensure no null values in natural key."
+  - rule: "Confirm update count matches expected changes."
+
+comparison_with_other_scd_types:
+  type_1:
+    - "Overwrites: Yes (loses history)."
+    - "Storage: Minimal (one row per dimension member)."
+    - "Query: Simple (no time range joins)."
+    - "Use: When history not needed."
+  type_2:
+    - "Overwrites: No (preserves history)."
+    - "Storage: High (rows per change)."
+    - "Query: Complex (time range joins)."
+    - "Use: When history required."
+  type_6:
+    - "Overwrites: Hybrid (current + historical columns)."
+    - "Storage: Medium."
+    - "Query: Medium complexity."
+    - "Use: Need both current and historical context."
+
+decision_criteria:
+  choose_type_1_when:
+    - "Only current values needed (e.g., contact info, corrected descriptions)."
+    - "Changes are corrections, not state changes."
+    - "Storage and query simplicity are priorities."
+    - "No compliance requirements for history."
+  choose_type_2_when:
+    - "Historical analysis required (e.g., pricing, customer segments)."
+    - "Audit trails mandated by compliance."
+    - "Point-in-time accuracy critical."
+  choose_type_6_when:
+    - "Need both current and historical context."
+    - "Queries need current values without time-range joins."
+
+references:
+  - title: "The Data Warehouse Toolkit"
+    author: "Ralph Kimball & Margy Ross"
+    year: 2013
+    url: "https://www.kimballgroup.com/"
+    relevance: "Definitive guide to slowly changing dimensions and when to use Type 1."
+  - title: "Delta Lake MERGE Command"
+    author: "Databricks"
+    year: 2024
+    url: "https://docs.databricks.com/delta/merge.html"
+    relevance: "Implementing Type 1 SCD with Delta Lake MERGE operations."
+  - title: "Dimensional Modeling Best Practices"
+    author: "Ralph Kimball"
+    year: 2008
+    url: "https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/"
+    relevance: "Guidelines for choosing appropriate SCD types."

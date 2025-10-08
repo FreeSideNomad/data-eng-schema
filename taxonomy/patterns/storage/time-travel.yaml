@@ -1,0 +1,866 @@
+---
+uid: pat-time-travel
+name: Time Travel and Versioning
+category: storage
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [time-travel, versioning, snapshots, audit, rollback, historical-queries]
+---
+
+# Time Travel and Versioning
+
+## Intent
+Query historical versions of data and enable point-in-time analysis, audit trails, rollback capabilities, and reproducible analytics through table format versioning and snapshot management.
+
+## Context
+- Modern table formats (Delta Lake, Iceberg, Hudi) maintain complete version history
+- Each write operation creates a new version/snapshot with metadata
+- Historical versions enable auditing, debugging, and reproducible analytics
+- Compliance requirements often mandate data lineage and auditability
+- Machine learning requires reproducible training data snapshots
+- Data quality issues need historical analysis to identify root causes
+- Accidental data corruption requires rollback to known good state
+
+## Problem
+How do we enable queries against historical states of data, maintain audit trails for compliance, support reproducible analytics, and recover from data corruption without creating explicit backups or manually copying data?
+
+## Forces
+- **Storage Cost vs. History Retention**: Longer history increases storage costs
+- **Query Performance vs. Version Overhead**: Metadata for many versions slows queries
+- **Point-in-time Accuracy vs. Snapshot Frequency**: More snapshots = finer granularity
+- **Rollback Capability vs. Data Deletion**: Cannot rollback what's been permanently deleted
+- **Compliance Requirements vs. Operational Complexity**: Regulations dictate retention
+- **Reproducibility vs. Storage Efficiency**: ML models need stable snapshots
+- **Concurrent Writes vs. Version Conflicts**: Multiple writers create version branches
+
+## Solution
+Leverage table format versioning capabilities to maintain snapshot history, expose time-travel query interfaces, implement retention policies that balance compliance with cost, and provide rollback mechanisms for data recovery.
+
+### Core Time Travel Capabilities
+
+**1. Version/Snapshot-based Queries**
+Query data as it existed at a specific version or timestamp.
+
+**2. Version History Inspection**
+View metadata about all versions/snapshots.
+
+**3. Rollback/Restore**
+Revert table to a previous version.
+
+**4. Incremental Queries**
+Read changes between two versions.
+
+**5. Retention Management**
+Control how long historical versions are retained.
+
+### Time Travel Patterns
+
+**Pattern 1: Compliance and Audit**
+```yaml
+time_travel:
+  audit_table:
+    retention_policy:
+      snapshots: 365 days  # 1 year for compliance
+      min_snapshots: 1000
+      reason: "Financial regulations require 1-year audit trail"
+
+    access_patterns:
+      - type: audit_query
+        description: "Review data as of specific date for audit"
+        example: "SELECT * FROM transactions VERSION AS OF '2024-12-31'"
+
+      - type: change_tracking
+        description: "Identify what changed between two dates"
+        example: "Incremental query between versions"
+
+    monitoring:
+      track_snapshot_count: true
+      alert_on_approaching_retention_limit: true
+```
+
+**Pattern 2: Machine Learning Reproducibility**
+```yaml
+time_travel:
+  ml_features:
+    snapshot_management:
+      create_named_snapshots: true
+      snapshot_naming: "model_v{version}_{date}"
+      purpose: "Reproducible training data"
+
+    access_patterns:
+      - type: training_snapshot
+        description: "Query exact data used for model training"
+        example: "SELECT * FROM features VERSION AS OF 'model_v1_20250101'"
+
+      - type: feature_comparison
+        description: "Compare feature distributions across versions"
+        example: "Analyze feature drift between snapshots"
+
+    retention:
+      keep_model_snapshots: indefinitely
+      cleanup_intermediate_snapshots: 30 days
+```
+
+**Pattern 3: Data Quality and Debugging**
+```yaml
+time_travel:
+  production_table:
+    debugging:
+      snapshot_frequency: hourly
+      retention: 7 days
+      purpose: "Debug data quality issues"
+
+    access_patterns:
+      - type: before_after_comparison
+        description: "Compare data before/after ETL job"
+        example: "SELECT * FROM orders VERSION AS OF timestamp_before_job"
+
+      - type: rollback
+        description: "Revert corrupt data"
+        example: "RESTORE TABLE orders TO VERSION AS OF 12345"
+
+    monitoring:
+      validate_data_quality_per_snapshot: true
+      alert_on_anomalies: true
+```
+
+**Pattern 4: Incremental Processing**
+```yaml
+time_travel:
+  streaming_table:
+    incremental_processing:
+      track_last_processed_version: true
+      checkpoint_frequency: "every_commit"
+
+    access_patterns:
+      - type: incremental_read
+        description: "Process only new data since last run"
+        example: "Read from version N to version M"
+
+      - type: exactly_once_semantics
+        description: "Ensure no duplicates in incremental processing"
+        example: "Idempotent processing with version tracking"
+
+    retention:
+      min_versions_for_incremental: 100
+      retention_days: 30
+```
+
+## Structure
+
+### Delta Lake Time Travel Configuration
+```yaml
+tables:
+  - id: tbl-transactions
+    name: transactions
+    format: delta
+    location: s3://data-lake/gold/transactions/
+
+    versioning:
+      enabled: true  # Inherent in Delta Lake
+
+      properties:
+        delta.logRetentionDuration: "interval 365 days"  # Transaction log retention
+        delta.deletedFileRetentionDuration: "interval 30 days"  # Data file retention
+        delta.enableChangeDataFeed: "true"  # Enable CDC for incremental queries
+
+      access_patterns:
+        version_as_of:
+          description: "Query specific version"
+          syntax: "SELECT * FROM transactions VERSION AS OF {version}"
+
+        timestamp_as_of:
+          description: "Query as of timestamp"
+          syntax: "SELECT * FROM transactions TIMESTAMP AS OF '{timestamp}'"
+
+        history:
+          description: "View all versions"
+          syntax: "DESCRIBE HISTORY transactions"
+
+        restore:
+          description: "Rollback to version"
+          syntax: "RESTORE TABLE transactions TO VERSION AS OF {version}"
+
+      retention_management:
+        vacuum_policy:
+          retention_hours: 720  # 30 days
+          schedule: "0 3 * * SUN"  # Weekly
+
+        checkpoint_policy:
+          interval: 10  # Create checkpoint every 10 commits
+          cleanup_old_checkpoints: true
+
+    monitoring:
+      metrics:
+        - version_count
+        - oldest_version_age_days
+        - storage_by_version
+        - time_travel_query_frequency
+        - rollback_event_count
+```
+
+### Iceberg Time Travel Configuration
+```yaml
+tables:
+  - id: tbl-events
+    name: events
+    format: iceberg
+    catalog: glue_catalog
+    database: production
+    location: s3://data-lake/iceberg/events/
+
+    snapshots:
+      retention_policy:
+        max_snapshot_age_ms: 31536000000  # 365 days
+        min_snapshots_to_keep: 100
+        max_ref_age_ms: 7776000000  # 90 days for branches/tags
+
+      named_references:
+        tags:
+          - name: "model_v1_training"
+            snapshot_id: 1234567890
+            max_ref_age_ms: null  # Keep indefinitely
+
+        branches:
+          - name: "staging"
+            retention_days: 7
+
+      access_patterns:
+        snapshot_as_of:
+          description: "Query specific snapshot ID"
+          syntax: "SELECT * FROM events FOR SYSTEM_VERSION AS OF {snapshot_id}"
+
+        timestamp_as_of:
+          description: "Query as of timestamp"
+          syntax: "SELECT * FROM events FOR SYSTEM_TIME AS OF TIMESTAMP '{ts}'"
+
+        snapshot_metadata:
+          description: "View snapshot history"
+          syntax: "SELECT * FROM events.snapshots"
+
+        rollback:
+          description: "Set current snapshot"
+          syntax: "CALL glue_catalog.system.set_current_snapshot('events', {snapshot_id})"
+
+        cherry_pick:
+          description: "Apply specific snapshot's changes"
+          syntax: "CALL glue_catalog.system.cherrypick_snapshot('events', {snapshot_id})"
+
+      maintenance:
+        expire_snapshots:
+          schedule: "0 2 * * *"
+          older_than_days: 30
+          retain_last: 100
+
+    monitoring:
+      track_snapshot_growth: true
+      alert_on_retention_approaching: true
+```
+
+### Hudi Time Travel Configuration
+```yaml
+tables:
+  - id: tbl-user-profiles
+    name: user_profiles
+    format: hudi
+    table_type: COPY_ON_WRITE
+    base_path: s3://data-lake/hudi/user_profiles/
+
+    timeline:
+      retention:
+        hoodie.keep.min.commits: 20
+        hoodie.keep.max.commits: 30
+        hoodie.cleaner.commits.retained: 10
+
+      archival:
+        hoodie.commits.archival.batch: 10
+        hoodie.archive.automatic: true
+        hoodie.archive.max.commits: 50
+
+      access_patterns:
+        timestamp_query:
+          description: "Query as of timestamp"
+          option: "hoodie.datasource.read.end.instanttime"
+          example: "df.option('as.of.instant', '20251008120000')"
+
+        incremental_query:
+          description: "Read changes between timestamps"
+          option: "hoodie.datasource.query.type=incremental"
+          example: |
+            df.option('hoodie.datasource.read.begin.instanttime', '20251008000000')
+              .option('hoodie.datasource.read.end.instanttime', '20251008120000')
+
+        commit_history:
+          description: "View commit timeline"
+          location: "{base_path}/.hoodie/*.commit"
+
+        rollback:
+          description: "Rollback to savepoint"
+          command: "HoodieSparkClient.rollback()"
+
+      savepoints:
+        enabled: true
+        creation_trigger: manual  # or automated
+        retention: "retain all savepoints"
+
+    monitoring:
+      track_commit_count: true
+      monitor_timeline_size: true
+```
+
+## Consequences
+
+### Benefits
+- **Audit Trail**: Complete history of all changes for compliance
+- **Data Recovery**: Easy rollback from corruption or errors
+- **Reproducibility**: Exact recreation of historical analysis or ML training
+- **Debugging**: Root cause analysis by comparing versions
+- **Zero-copy Snapshots**: No data duplication for historical versions
+- **Incremental Processing**: Efficient change data capture
+- **Simplified Operations**: No manual backup/restore processes
+- **Concurrent Access**: Query historical versions without locking current version
+
+### Drawbacks
+- **Storage Overhead**: Historical versions consume storage until cleaned
+- **Metadata Growth**: Many versions increase metadata size
+- **Vacuum Complexity**: Must balance retention with storage costs
+- **Performance Impact**: Many versions can slow query planning
+- **Confusion Risk**: Users might accidentally query old data
+- **Retention Policy Management**: Requires careful tuning
+- **Limited by Vacuum**: Once vacuumed, time travel to that version is impossible
+
+## Applicability
+
+**Use when**:
+- Compliance requires audit trails (GDPR, SOX, HIPAA)
+- Data quality issues need historical investigation
+- Machine learning requires reproducible training data
+- Accidental data corruption needs recovery
+- Incremental ETL processes need change tracking
+- Multiple teams need consistent point-in-time views
+- Debugging production issues requires before/after comparison
+
+**Avoid when**:
+- Storage costs outweigh time travel benefits
+- Data is append-only and never changes
+- No compliance or audit requirements
+- Historical data has no business value
+- Table is temporary or short-lived
+
+## Required Traits
+- `pat-snapshot-isolation` - ACID transactions with versioning
+- `pat-metadata-management` - Efficient metadata tracking
+- `pat-storage-optimization` - Balance history with cost
+- `pat-monitoring-observability` - Track version metrics
+
+## Related Patterns
+- **Complements**: `pat-cdc-log-based`, `pat-incremental-processing`
+- **Requires**: `pat-snapshot-isolation`, `pat-metadata-management`
+- **Conflicts**: `pat-vacuum` (aggressive vacuum limits time travel)
+- **Alternative**: Manual backups, database snapshots
+
+## Tradeoffs
+
+| Dimension | Long Retention | Short Retention | No Versioning |
+|-----------|---------------|-----------------|---------------|
+| Audit Capability | Excellent | Limited | None |
+| Storage Cost | High | Low | Lowest |
+| Rollback Capability | Comprehensive | Recent only | None |
+| Query Planning Speed | Slower | Fast | Fastest |
+| Reproducibility | Excellent | Limited | None |
+| Operational Complexity | Higher | Medium | Lowest |
+
+## Checks
+```yaml
+checks:
+  - id: chk-time-travel-enabled
+    type: configuration
+    description: Production tables should enable time travel
+    severity: warning
+    condition: |
+      table.environment == 'production' AND
+      table.versioning.enabled == true
+
+  - id: chk-retention-vs-compliance
+    type: validation
+    description: Retention must meet compliance requirements
+    severity: error
+    condition: |
+      table.versioning.retention_days >= compliance.minimum_retention_days
+
+  - id: chk-snapshot-growth
+    type: metric
+    description: Monitor snapshot accumulation rate
+    severity: warning
+    threshold:
+      snapshots_per_day: 100
+
+  - id: chk-metadata-size
+    type: metric
+    description: Alert on excessive metadata growth
+    severity: warning
+    threshold:
+      metadata_to_data_ratio: 0.05  # 5%
+
+  - id: chk-vacuum-safety
+    type: validation
+    description: Vacuum retention must allow time travel
+    severity: error
+    condition: |
+      table.vacuum.retention_hours >= 168  # 7 days minimum
+
+  - id: chk-time-travel-usage
+    type: metric
+    description: Track time travel query patterns
+    severity: info
+    metrics:
+      - time_travel_queries_per_day
+      - average_version_queried_age_days
+```
+
+## Metrics to Watch
+- `table_version_count` (gauge) - Total versions/snapshots
+- `oldest_version_age_days` (gauge)
+- `newest_version_age_seconds` (gauge)
+- `time_travel_query_count` (counter)
+- `time_travel_query_version_age_days` (histogram)
+- `version_storage_bytes` (gauge) - Storage by version
+- `metadata_size_bytes` (gauge)
+- `rollback_event_count` (counter)
+- `snapshot_creation_rate` (gauge) - Snapshots per day
+- `vacuum_events` (counter)
+
+## Known Uses
+
+**Use Case 1: Financial Services Audit**
+- Context: Trading platform with SOX compliance, 7-year retention requirement
+- Implementation: Delta Lake with 2,555-day log retention, daily vacuum with 2,555-hour retention
+- Outcome: Full audit trail maintained, passed compliance audit, <5% storage overhead
+
+**Use Case 2: Machine Learning Platform**
+- Context: Recommendation system requiring reproducible model training
+- Implementation: Iceberg with named snapshots per model version, indefinite tag retention
+- Outcome: Perfect model reproducibility, A/B test comparisons enabled
+
+**Use Case 3: Data Quality Debugging**
+- Context: ETL pipeline occasionally producing incorrect aggregations
+- Implementation: Delta Lake with hourly snapshots, 30-day retention
+- Outcome: Root cause identified by comparing before/after versions, rollback in <5 minutes
+
+**Use Case 4: GDPR Right to Erasure**
+- Context: User data deletion with verification requirement
+- Implementation: Hudi with CDC enabled, proof of deletion via version comparison
+- Outcome: Auditable deletion process, compliance verified
+
+## Implementation Examples
+
+### Delta Lake Time Travel
+```python
+from pyspark.sql import SparkSession
+from datetime import datetime, timedelta
+
+spark = SparkSession.builder \
+    .appName("delta-time-travel") \
+    .config("spark.databricks.delta.retentionDurationCheck.enabled", "false") \
+    .getOrCreate()
+
+table_path = "s3://data-lake/gold/transactions"
+
+# Query as of version number
+df_version = spark.read.format("delta") \
+    .option("versionAsOf", 10) \
+    .load(table_path)
+
+print(f"Records at version 10: {df_version.count()}")
+
+# Query as of timestamp
+timestamp = "2025-10-01 00:00:00"
+df_timestamp = spark.read.format("delta") \
+    .option("timestampAsOf", timestamp) \
+    .load(table_path)
+
+print(f"Records at {timestamp}: {df_timestamp.count()}")
+
+# SQL syntax for time travel
+spark.sql("""
+    SELECT COUNT(*), SUM(amount)
+    FROM delta.`s3://data-lake/gold/transactions`
+    VERSION AS OF 10
+""").show()
+
+spark.sql("""
+    SELECT COUNT(*), SUM(amount)
+    FROM delta.`s3://data-lake/gold/transactions`
+    TIMESTAMP AS OF '2025-10-01'
+""").show()
+
+# View table history
+history_df = spark.sql("""
+    DESCRIBE HISTORY delta.`s3://data-lake/gold/transactions`
+""")
+
+history_df.select("version", "timestamp", "operation", "operationMetrics").show(20, truncate=False)
+
+# Get specific version details
+latest_version = history_df.agg({"version": "max"}).collect()[0][0]
+print(f"Latest version: {latest_version}")
+
+# Restore table to previous version (rollback)
+spark.sql("""
+    RESTORE TABLE delta.`s3://data-lake/gold/transactions`
+    TO VERSION AS OF 10
+""").show()
+
+# Or restore to timestamp
+spark.sql("""
+    RESTORE TABLE delta.`s3://data-lake/gold/transactions`
+    TO TIMESTAMP AS OF '2025-10-01'
+""").show()
+
+# Change Data Feed (incremental queries)
+# Enable CDF if not already enabled
+spark.sql("""
+    ALTER TABLE delta.`s3://data-lake/gold/transactions`
+    SET TBLPROPERTIES (delta.enableChangeDataFeed = true)
+""")
+
+# Read changes between versions
+changes_df = spark.read.format("delta") \
+    .option("readChangeData", True) \
+    .option("startingVersion", 5) \
+    .option("endingVersion", 10) \
+    .load(table_path)
+
+changes_df.groupBy("_change_type").count().show()
+
+# Incremental processing pattern
+def process_incremental_changes(last_processed_version):
+    """
+    Process only changes since last run
+    """
+    # Get current version
+    current_version = spark.sql(
+        "DESCRIBE HISTORY delta.`s3://data-lake/gold/transactions` LIMIT 1"
+    ).select("version").collect()[0][0]
+
+    if current_version > last_processed_version:
+        # Read changes
+        changes = spark.read.format("delta") \
+            .option("readChangeData", True) \
+            .option("startingVersion", last_processed_version + 1) \
+            .option("endingVersion", current_version) \
+            .load(table_path)
+
+        # Process changes
+        print(f"Processing versions {last_processed_version + 1} to {current_version}")
+        changes.show()
+
+        return current_version
+    else:
+        print("No new versions to process")
+        return last_processed_version
+
+# Usage
+last_version = process_incremental_changes(last_processed_version=8)
+```
+
+### Iceberg Time Travel
+```python
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName("iceberg-time-travel") \
+    .config("spark.sql.catalog.glue_catalog", "org.apache.iceberg.spark.SparkCatalog") \
+    .config("spark.sql.catalog.glue_catalog.catalog-impl", "org.apache.iceberg.aws.glue.GlueCatalog") \
+    .getOrCreate()
+
+# Query specific snapshot
+df_snapshot = spark.read \
+    .option("snapshot-id", 1234567890) \
+    .table("glue_catalog.production.events")
+
+print(f"Records in snapshot: {df_snapshot.count()}")
+
+# Query as of timestamp
+df_timestamp = spark.read \
+    .option("as-of-timestamp", "2025-10-01 00:00:00") \
+    .table("glue_catalog.production.events")
+
+# SQL syntax
+spark.sql("""
+    SELECT COUNT(*)
+    FROM glue_catalog.production.events
+    FOR SYSTEM_VERSION AS OF 1234567890
+""").show()
+
+spark.sql("""
+    SELECT COUNT(*)
+    FROM glue_catalog.production.events
+    FOR SYSTEM_TIME AS OF TIMESTAMP '2025-10-01 00:00:00'
+""").show()
+
+# View snapshot history
+snapshots_df = spark.sql("""
+    SELECT * FROM glue_catalog.production.events.snapshots
+    ORDER BY committed_at DESC
+""")
+
+snapshots_df.show(20, truncate=False)
+
+# Create named snapshot (tag)
+spark.sql("""
+    ALTER TABLE glue_catalog.production.events
+    CREATE TAG `model_v1_training` AS OF VERSION 1234567890
+    RETAIN 365 DAYS
+""")
+
+# Query using tag
+df_tag = spark.read \
+    .option("snapshot-id", "model_v1_training") \
+    .table("glue_catalog.production.events")
+
+# Rollback to specific snapshot
+spark.sql("""
+    CALL glue_catalog.system.set_current_snapshot(
+        table => 'production.events',
+        snapshot_id => 1234567890
+    )
+""").show()
+
+# Rollback using tag
+spark.sql("""
+    CALL glue_catalog.system.set_current_snapshot(
+        table => 'production.events',
+        ref => 'model_v1_training'
+    )
+""").show()
+
+# Cherry-pick specific snapshot's changes
+spark.sql("""
+    CALL glue_catalog.system.cherrypick_snapshot(
+        table => 'production.events',
+        snapshot_id => 1234567890
+    )
+""").show()
+
+# Incremental read between snapshots
+def read_incremental_iceberg(start_snapshot, end_snapshot):
+    """
+    Read changes between two snapshots
+    """
+    # Read start snapshot
+    df_start = spark.read \
+        .option("snapshot-id", start_snapshot) \
+        .table("glue_catalog.production.events")
+
+    # Read end snapshot
+    df_end = spark.read \
+        .option("snapshot-id", end_snapshot) \
+        .table("glue_catalog.production.events")
+
+    # Find differences (new/changed records)
+    # Note: This is a simplified approach; production would use Iceberg's incremental scan
+    new_records = df_end.subtract(df_start)
+
+    return new_records
+
+changes = read_incremental_iceberg(1234567880, 1234567890)
+print(f"Changed records: {changes.count()}")
+```
+
+### Hudi Time Travel
+```python
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName("hudi-time-travel") \
+    .getOrCreate()
+
+base_path = "s3://data-lake/hudi/user_profiles"
+
+# Query as of specific timestamp
+df_timestamp = spark.read.format("hudi") \
+    .option("as.of.instant", "20251001120000") \
+    .load(base_path)
+
+print(f"Records at timestamp: {df_timestamp.count()}")
+
+# Incremental query between timestamps
+df_incremental = spark.read.format("hudi") \
+    .option("hoodie.datasource.query.type", "incremental") \
+    .option("hoodie.datasource.read.begin.instanttime", "20251001000000") \
+    .option("hoodie.datasource.read.end.instanttime", "20251008120000") \
+    .load(base_path)
+
+print(f"Incremental changes: {df_incremental.count()}")
+
+# View commit timeline
+commits = spark.read.format("hudi") \
+    .load(base_path) \
+    .select("_hoodie_commit_time") \
+    .distinct() \
+    .orderBy("_hoodie_commit_time", ascending=False)
+
+commits.show(20)
+
+# Incremental processing with checkpoint
+def process_hudi_incremental(checkpoint_path, table_path):
+    """
+    Process incremental changes with checkpointing
+    """
+    # Read last checkpoint
+    try:
+        last_commit = spark.read.text(checkpoint_path).collect()[0][0]
+    except:
+        last_commit = "20250101000000"  # Initial
+
+    # Get current latest commit
+    current_commit = spark.read.format("hudi") \
+        .load(table_path) \
+        .selectExpr("max(_hoodie_commit_time) as latest") \
+        .collect()[0][0]
+
+    if current_commit > last_commit:
+        # Read incremental data
+        incremental_df = spark.read.format("hudi") \
+            .option("hoodie.datasource.query.type", "incremental") \
+            .option("hoodie.datasource.read.begin.instanttime", last_commit) \
+            .option("hoodie.datasource.read.end.instanttime", current_commit) \
+            .load(table_path)
+
+        # Process data
+        print(f"Processing commits from {last_commit} to {current_commit}")
+        incremental_df.show()
+
+        # Update checkpoint
+        spark.createDataFrame([(current_commit,)], ["commit"]) \
+            .write.mode("overwrite").text(checkpoint_path)
+
+        return incremental_df
+    else:
+        print("No new commits to process")
+        return None
+
+# Usage
+process_hudi_incremental(
+    checkpoint_path="s3://checkpoints/user_profiles/",
+    table_path=base_path
+)
+```
+
+### Time Travel Utility Framework
+```python
+from pyspark.sql import SparkSession
+from datetime import datetime, timedelta
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+class TimeTravelManager:
+    def __init__(self, spark, table_format):
+        self.spark = spark
+        self.table_format = table_format
+
+    def get_version_at_timestamp(self, table, timestamp):
+        """
+        Get version/snapshot ID for a given timestamp
+        """
+        if self.table_format == 'delta':
+            history = self.spark.sql(f"DESCRIBE HISTORY {table}")
+            version_row = history.filter(
+                f"timestamp <= '{timestamp}'"
+            ).orderBy("timestamp", ascending=False).first()
+
+            return version_row['version'] if version_row else None
+
+        elif self.table_format == 'iceberg':
+            snapshots = self.spark.sql(f"SELECT * FROM {table}.snapshots")
+            snapshot_row = snapshots.filter(
+                f"committed_at <= TIMESTAMP '{timestamp}'"
+            ).orderBy("committed_at", ascending=False).first()
+
+            return snapshot_row['snapshot_id'] if snapshot_row else None
+
+    def compare_versions(self, table, version1, version2):
+        """
+        Compare two versions and return differences
+        """
+        logger.info(f"Comparing {version1} vs {version2}")
+
+        if self.table_format == 'delta':
+            df1 = self.spark.read.format("delta") \
+                .option("versionAsOf", version1) \
+                .load(table)
+
+            df2 = self.spark.read.format("delta") \
+                .option("versionAsOf", version2) \
+                .load(table)
+
+        elif self.table_format == 'iceberg':
+            df1 = self.spark.read.option("snapshot-id", version1).table(table)
+            df2 = self.spark.read.option("snapshot-id", version2).table(table)
+
+        # Calculate differences
+        added = df2.subtract(df1)
+        removed = df1.subtract(df2)
+
+        logger.info(f"Added: {added.count()}, Removed: {removed.count()}")
+
+        return {'added': added, 'removed': removed}
+
+    def get_retention_stats(self, table):
+        """
+        Analyze version retention and storage
+        """
+        if self.table_format == 'delta':
+            history = self.spark.sql(f"DESCRIBE HISTORY {table}")
+            version_count = history.count()
+            oldest = history.orderBy("timestamp").first()
+            newest = history.orderBy("timestamp", ascending=False).first()
+
+            return {
+                'version_count': version_count,
+                'oldest_version': oldest['version'],
+                'oldest_timestamp': oldest['timestamp'],
+                'newest_version': newest['version'],
+                'retention_days': (newest['timestamp'] - oldest['timestamp']).days
+            }
+
+# Usage
+spark = SparkSession.builder.appName("time-travel-manager").getOrCreate()
+
+manager = TimeTravelManager(spark, table_format='delta')
+
+# Compare versions
+diffs = manager.compare_versions(
+    table="s3://data-lake/gold/transactions",
+    version1=10,
+    version2=15
+)
+
+# Get retention statistics
+stats = manager.get_retention_stats("s3://data-lake/gold/transactions")
+logger.info(f"Retention stats: {stats}")
+```
+
+## References
+- title: "Delta Lake: Time Travel"
+  url: "https://docs.delta.io/latest/delta-batch.html#deltatimetravel"
+  relevance: "Official Delta Lake time travel documentation"
+
+- title: "Apache Iceberg: Snapshots and Time Travel"
+  url: "https://iceberg.apache.org/docs/latest/spark-queries/#time-travel"
+  relevance: "Iceberg snapshot-based time travel"
+
+- title: "Apache Hudi: Incremental Queries"
+  url: "https://hudi.apache.org/docs/querying_data#incremental-query"
+  relevance: "Hudi timeline-based time travel and incremental queries"
+
+- title: "Data Versioning for Reproducible Machine Learning"
+  author: "Google Research"
+  year: 2021
+  relevance: "Best practices for ML reproducibility using data versioning"

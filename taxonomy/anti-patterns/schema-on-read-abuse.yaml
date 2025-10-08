@@ -1,0 +1,236 @@
+---
+uid: apn-schema-on-read-abuse
+name: Schema-on-Read Abuse
+severity: high
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Warns against using schema-on-read for all data, leading to fragile pipelines, query failures, and data quality issues.
+
+context: |
+  Data lakes enable schema-on-read, allowing raw data storage without upfront schema definition. Teams are attracted to the flexibility of dumping JSON, CSV, or Parquet files without enforcing structure. This appears to accelerate initial development and reduce ingestion complexity.
+
+problem: |
+  Relying exclusively on schema-on-read pushes all data quality and validation logic to query time. Every consumer must handle missing fields, type coercion, and schema changes independently. This creates fragile pipelines where queries break unexpectedly, data quality issues go undetected until consumption, and debugging becomes a nightmare. The lake becomes a data swamp.
+
+forces:
+  - Schema-on-read appears faster for initial prototyping and data dumping.
+  - Teams want to avoid upfront schema design discussions.
+  - Raw data flexibility seems appealing for exploratory analytics.
+  - Avoiding schema enforcement feels like reducing ingestion complexity.
+  - "Just land the data and figure it out later" mentality.
+
+typical_implementation: |
+  **Bronze Layer: Unvalidated JSON Dumps**
+  ```python
+  # ANTI-PATTERN: Dump raw JSON with no validation
+  def ingest_events(events):
+      # Write raw JSON blobs directly to S3
+      s3.put_object(
+          Bucket='data-lake',
+          Key=f'raw/events/{date}/{uuid()}.json',
+          Body=json.dumps(events)
+      )
+      # No schema validation, no type checking, no quality gates
+  ```
+
+  **Silver Layer: Hope-Driven Queries**
+  ```sql
+  -- ANTI-PATTERN: Query assumes fields exist and have correct types
+  SELECT
+      user_id::bigint,           -- Fails if user_id is missing or string
+      event_timestamp::timestamp, -- Fails if format changes
+      properties.product_id       -- Fails if properties is null or renamed
+  FROM raw_events
+  WHERE date = '2024-01-01'
+  ```
+
+  **Failure Modes**:
+  - Source system adds new field → Queries unchanged (missing data silently).
+  - Source system renames field → Queries return NULL (data loss undetected).
+  - Source system changes data type → Queries fail with cryptic cast errors.
+  - Nested JSON structure changes → Queries break, no way to detect before runtime.
+  - Malformed records → Mixed in with good data, corrupt aggregations.
+
+consequences:
+  symptoms:
+    - Queries fail with "column does not exist" errors when upstream changes schema.
+    - Type cast exceptions in production pipelines (e.g., "cannot cast 'N/A' to integer").
+    - Silent data loss when fields are renamed or removed upstream.
+    - Different teams interpret same data differently (schema drift across consumers).
+    - Long-running queries fail hours in, wasting compute on bad data.
+    - Data quality issues discovered weeks after ingestion, impossible to fix.
+    - Dashboards show incorrect metrics because of silent NULL handling.
+    - Debugging requires inspecting raw files manually to understand structure.
+
+  impacts:
+    - Business decisions made on incomplete or incorrect data.
+    - Lost trust in data platform when reports randomly break.
+    - Significant engineering time debugging schema-related query failures.
+    - Impossible to enforce data contracts or SLAs with upstream teams.
+    - Data governance failures (cannot audit what fields contain).
+    - Compliance violations when PII fields are added without detection.
+    - Analytics teams develop defensive query patterns, slowing development.
+    - Technical debt accumulates as every consumer reimplements validation.
+
+alternatives:
+  - uid: pat-schema-enforcement
+    why: "Enforce schema at write time in bronze layer to catch issues early and provide consistent structure."
+
+  - uid: pat-data-contract
+    why: "Establish explicit contracts with upstream systems to prevent breaking changes and ensure quality."
+
+  - uid: pat-quality-checks-defaults
+    why: "Add quality gates at ingestion to reject bad data before it enters the lake."
+
+  - uid: pat-contract-evolution
+    why: "Manage schema evolution explicitly with versioning and backward compatibility rules."
+
+  - uid: pat-drift-detection
+    why: "Detect schema drift early and alert before downstream pipelines break."
+
+detection:
+  indicators:
+    - Raw data stored with no schema validation or quality checks.
+    - Bronze tables defined as schema-on-read (e.g., USING json, USING csv with inferred schema).
+    - No schema registry or data catalog entries for raw datasets.
+    - Frequent "column does not exist" errors in production pipelines.
+    - Data quality issues discovered at consumption time, not ingestion.
+    - Every consumer implements its own schema validation and parsing logic.
+    - No monitoring for schema drift or breaking changes.
+    - Teams complain about "fragile pipelines that break for no reason."
+
+  queries:
+    - description: "Find tables with schema-on-read and no validation"
+      example: |
+        -- Check for JSON/CSV tables with no enforced schema
+        SHOW CREATE TABLE bronze.raw_events;
+        -- Look for: USING json, ROW FORMAT SERDE, schema inference
+
+    - description: "Identify pipelines with frequent type cast failures"
+      example: |
+        -- Query pipeline logs for cast errors
+        SELECT job_name, COUNT(*) as failures
+        FROM pipeline_logs
+        WHERE error_message LIKE '%cannot cast%'
+        GROUP BY job_name
+        ORDER BY failures DESC
+
+    - description: "Find datasets with no schema documentation"
+      example: |
+        -- Check data catalog for missing schema
+        SELECT table_name
+        FROM information_schema.tables t
+        LEFT JOIN data_catalog c ON t.table_name = c.table_name
+        WHERE c.schema_definition IS NULL
+          AND t.table_schema = 'bronze'
+
+remediation:
+  steps:
+    - step: 1
+      action: "Audit all raw data ingestion pipelines to identify schema-on-read usage."
+      note: "Prioritize high-value, frequently queried datasets for remediation first."
+
+    - step: 2
+      action: "Work with upstream data producers to define explicit schemas."
+      note: "Document field names, types, nullability, and semantics in data contracts."
+
+    - step: 3
+      action: "Implement schema enforcement at bronze layer ingestion."
+      note: "Use schema registry (e.g., Confluent, AWS Glue) to validate incoming data against expected structure."
+
+    - step: 4
+      action: "Add data quality checks at ingestion to reject malformed records."
+      note: "Validate required fields, type constraints, and business rules. Route bad data to quarantine table."
+
+    - step: 5
+      action: "Implement schema evolution policy with backward compatibility rules."
+      note: "Allow additive changes (new optional fields), prevent breaking changes (field removal, type changes)."
+
+    - step: 6
+      action: "Set up schema drift monitoring and alerts."
+      note: "Detect when upstream data structure changes and alert before downstream pipelines break."
+
+    - step: 7
+      action: "Migrate existing pipelines to use enforced schemas incrementally."
+      note: "Start with new data, backfill historical data with validation, update downstream consumers."
+
+    - step: 8
+      action: "Create shared bronze tables with enforced schemas to avoid reimplementation."
+      note: "Single source of truth with validated structure, consumed by all downstream teams."
+
+  effort: high
+  risk: medium
+
+known_incidents:
+  - context: "E-commerce company stored raw clickstream events as JSON blobs in S3 with no schema validation. Analysts queried directly using Athena with schema-on-read."
+    outcome: "Mobile app team renamed 'user_id' to 'userId' in event payload. Analytics queries started returning NULL for user_id, breaking user attribution for 2 weeks. Revenue impact from misattributed conversions estimated at $500K. Issue went undetected because queries didn't fail, just returned incomplete data."
+    lesson: "Implemented schema enforcement at ingestion with schema registry. Breaking changes now rejected at write time, preventing data loss."
+
+  - context: "Financial services firm ingested transaction data as CSV files with inferred schema. Downstream pipelines relied on column positions and types."
+    outcome: "Upstream system changed date format from 'YYYY-MM-DD' to 'MM/DD/YYYY' without notice. All date parsing failed, causing 3 days of pipeline failures across 15 downstream jobs. Regulatory reports were delayed, resulting in compliance violation fine."
+    lesson: "Established data contracts with upstream teams requiring schema change notifications 30 days in advance. Added ingestion-time validation with explicit date format enforcement."
+
+  - context: "Healthcare analytics platform stored EHR data as nested JSON with no schema enforcement, allowing flexibility for different hospital systems."
+    outcome: "One hospital system added PII fields (SSN, full address) to payload without data team knowledge. Data was exposed to analysts without proper access controls or audit logging. Discovered during HIPAA audit, triggered investigation and remediation across 18 months of data."
+    lesson: "Implemented strict schema enforcement with PII detection at ingestion. New fields automatically flagged for security review before being accessible."
+
+  - context: "AdTech company ingested third-party impression data as JSON, trusting upstream to maintain structure. No validation at ingestion."
+    outcome: "Partner changed nested 'geo.country' field to flat 'country_code' field. Geolocation-based attribution queries silently returned NULL for 40% of impressions. Advertiser campaigns were misoptimized based on incomplete geo data for 3 weeks before issue was noticed."
+    lesson: "Added schema validation and drift detection. Partner schema changes now trigger alerts and require review before data is consumed."
+
+  - context: "Retail company ingested point-of-sale data from 500 stores as semi-structured CSV files with varying column orders and names."
+    outcome: "Each store's data had slight schema variations (some used 'price', others 'amount', some had 'tax' column, others didn't). Central analytics team wrote defensive queries handling all variations, resulting in complex, unmaintainable SQL. Query performance degraded 10x due to extensive CASE statements and COALESCE logic."
+    lesson: "Standardized schema across all stores with central enforcement. Created ingestion layer that normalizes store-specific formats to canonical schema before writing to bronze."
+
+  - context: "SaaS company stored webhook events from customer applications as raw JSON blobs, allowing customers to send arbitrary payloads."
+    outcome: "Customer payloads contained deeply nested structures (20+ levels), causing Spark queries to OOM when parsing. Other customers sent malformed JSON that corrupted Parquet files. Query reliability dropped to 60%, with frequent job restarts and data reprocessing."
+    lesson: "Implemented payload validation at webhook ingestion with max depth limit, required field validation, and JSON schema enforcement. Malformed data routed to DLQ for customer notification."
+
+related:
+  - uid: pat-schema-enforcement
+    relationship: solves
+
+  - uid: pat-data-contract
+    relationship: solves
+
+  - uid: pat-quality-checks-defaults
+    relationship: solves
+
+  - uid: pat-drift-detection
+    relationship: solves
+
+  - uid: apn-silent-drift
+    relationship: similar
+
+  - uid: apn-no-dlq
+    relationship: compounding
+
+references:
+  - title: "The Data Warehouse Toolkit"
+    author: "Ralph Kimball"
+    year: 2013
+    url: "https://www.kimballgroup.com/"
+    relevance: "Emphasizes importance of data quality and validation at ingestion before data enters warehouse."
+
+  - title: "Designing Data-Intensive Applications"
+    author: "Martin Kleppmann"
+    year: 2017
+    url: "https://dataintensive.net/"
+    relevance: "Chapter 4 discusses schema evolution and the tradeoffs between schema-on-read and schema-on-write."
+
+  - title: "Data Mesh"
+    author: "Zhamak Dehghani"
+    year: 2022
+    url: "https://www.oreilly.com/library/view/data-mesh/9781492092384/"
+    relevance: "Advocates for data contracts and schema enforcement as product thinking in data platforms."
+
+tags:
+  - schema
+  - data-quality
+  - validation
+  - governance
+  - bronze-layer
+  - ingestion

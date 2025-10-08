@@ -1,0 +1,818 @@
+---
+uid: pat-search-index-sync
+name: Search Index Synchronization
+category: serving
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team, search-team]
+last_updated: 2025-10-08
+tags: [search, elasticsearch, opensearch, indexing, real-time, serving]
+---
+
+# Search Index Synchronization
+
+## Intent
+Continuously synchronize data from source systems (databases, data lakes, warehouses) to search indexes (Elasticsearch, OpenSearch, Solr) to enable fast full-text search, faceted navigation, and analytical queries on large datasets.
+
+## Context
+- Applications need full-text search, autocomplete, and faceted filtering
+- Relational databases struggle with complex text search and aggregations
+- Search indexes (Elasticsearch, OpenSearch) optimized for these use cases
+- Source data changes frequently (inserts, updates, deletes)
+- Search results must be reasonably fresh (seconds to minutes)
+- Search indexes must be kept in sync with source of truth
+- Schema evolution in source must propagate to index
+- Need to handle failures, retries, and backfill scenarios
+
+## Problem
+How do we maintain search indexes that are fast, fresh, and consistent with source data while handling high volumes of changes, schema evolution, and operational failures?
+
+## Forces
+- **Freshness vs. Load**: Real-time sync puts load on source systems
+- **Consistency vs. Availability**: Strong consistency may impact search availability
+- **Completeness vs. Performance**: Full reindex is safe but slow
+- **Cost vs. Latency**: Near-real-time sync more expensive than batch
+- **Schema Flexibility**: Search schema may differ from source schema
+- **Data Volume**: Large datasets require incremental sync strategies
+
+## Solution
+Implement continuous synchronization from source data systems to search indexes using a combination of change data capture (CDC), message queues, and incremental indexing. Support both initial bulk load and ongoing incremental updates with monitoring and reconciliation.
+
+### Architecture
+
+```yaml
+search_sync_architecture:
+  source_systems:
+    - relational_databases (postgres, mysql)
+    - data_warehouses (snowflake, bigquery)
+    - data_lakes (delta_lake, iceberg)
+    - document_stores (mongodb, dynamodb)
+
+  change_capture:
+    - cdc_connectors (debezium, aws_dms)
+    - event_streams (kafka, kinesis)
+    - polling_queries (incremental watermark)
+
+  transformation_layer:
+    - field_mapping
+    - enrichment (joins, lookups)
+    - denormalization
+    - text_processing (tokenization, normalization)
+
+  indexing_layer:
+    - bulk_api (initial load)
+    - streaming_indexing (real-time updates)
+    - batch_indexing (scheduled refreshes)
+
+  search_cluster:
+    - elasticsearch
+    - opensearch
+    - solr
+    - algolia
+
+  monitoring:
+    - lag_metrics
+    - index_health
+    - sync_errors
+    - data_quality_checks
+```
+
+### Index Mapping Design
+
+```json
+{
+  "mappings": {
+    "properties": {
+      "product_id": {
+        "type": "keyword"
+      },
+      "name": {
+        "type": "text",
+        "fields": {
+          "keyword": {
+            "type": "keyword"
+          },
+          "autocomplete": {
+            "type": "search_as_you_type"
+          }
+        },
+        "analyzer": "english"
+      },
+      "description": {
+        "type": "text",
+        "analyzer": "english"
+      },
+      "category": {
+        "type": "keyword"
+      },
+      "price": {
+        "type": "scaled_float",
+        "scaling_factor": 100
+      },
+      "rating": {
+        "type": "float"
+      },
+      "review_count": {
+        "type": "integer"
+      },
+      "in_stock": {
+        "type": "boolean"
+      },
+      "created_at": {
+        "type": "date"
+      },
+      "updated_at": {
+        "type": "date"
+      },
+      "tags": {
+        "type": "keyword"
+      },
+      "attributes": {
+        "type": "nested",
+        "properties": {
+          "name": { "type": "keyword" },
+          "value": { "type": "keyword" }
+        }
+      },
+      "suggest": {
+        "type": "completion"
+      }
+    }
+  },
+  "settings": {
+    "number_of_shards": 3,
+    "number_of_replicas": 2,
+    "refresh_interval": "30s",
+    "index.mapping.total_fields.limit": 2000
+  }
+}
+```
+
+## Implementation
+
+### CDC-Based Sync (Debezium + Kafka)
+
+```python
+from kafka import KafkaConsumer
+from elasticsearch import Elasticsearch, helpers
+import json
+from datetime import datetime
+
+class SearchIndexSyncer:
+    """
+    Sync database changes to Elasticsearch via CDC events
+    """
+    def __init__(self, es_hosts, kafka_bootstrap_servers):
+        self.es = Elasticsearch(es_hosts)
+        self.consumer = KafkaConsumer(
+            'postgres.public.products',  # Debezium topic
+            bootstrap_servers=kafka_bootstrap_servers,
+            value_deserializer=lambda m: json.loads(m.decode('utf-8')),
+            auto_offset_reset='earliest',
+            enable_auto_commit=False,
+            group_id='search-indexer'
+        )
+
+    def transform_document(self, cdc_event):
+        """
+        Transform CDC event to Elasticsearch document
+        """
+        operation = cdc_event['op']  # c=create, u=update, d=delete
+        payload = cdc_event['after'] if operation != 'd' else cdc_event['before']
+
+        if payload is None:
+            return None
+
+        # Map database fields to search document
+        doc = {
+            'product_id': payload['product_id'],
+            'name': payload['name'],
+            'description': payload['description'],
+            'category': payload['category'],
+            'price': float(payload['price']) / 100,  # Convert cents to dollars
+            'rating': float(payload['rating']) if payload['rating'] else None,
+            'review_count': payload['review_count'],
+            'in_stock': payload['in_stock'],
+            'created_at': payload['created_at'],
+            'updated_at': payload['updated_at'],
+            'tags': payload['tags'].split(',') if payload['tags'] else [],
+
+            # Add autocomplete suggest field
+            'suggest': {
+                'input': [payload['name']],
+                'weight': payload['review_count'] or 1
+            },
+
+            # Metadata
+            '_indexed_at': datetime.utcnow().isoformat(),
+            '_source_version': cdc_event['ts_ms']
+        }
+
+        return doc, operation
+
+    def sync_to_elasticsearch(self, index_name='products'):
+        """
+        Continuously sync CDC events to Elasticsearch
+        """
+        batch = []
+        batch_size = 100
+
+        for message in self.consumer:
+            cdc_event = message.value
+
+            result = self.transform_document(cdc_event)
+            if result is None:
+                continue
+
+            doc, operation = result
+            product_id = doc['product_id']
+
+            if operation == 'd':
+                # Delete operation
+                batch.append({
+                    '_op_type': 'delete',
+                    '_index': index_name,
+                    '_id': product_id
+                })
+            else:
+                # Insert or update operation
+                batch.append({
+                    '_op_type': 'index',
+                    '_index': index_name,
+                    '_id': product_id,
+                    '_source': doc
+                })
+
+            # Flush batch
+            if len(batch) >= batch_size:
+                self._flush_batch(batch, index_name)
+                batch = []
+                self.consumer.commit()
+
+    def _flush_batch(self, batch, index_name):
+        """
+        Bulk index documents to Elasticsearch
+        """
+        success, errors = helpers.bulk(
+            self.es,
+            batch,
+            stats_only=False,
+            raise_on_error=False
+        )
+
+        if errors:
+            print(f"Indexing errors: {errors}")
+        else:
+            print(f"Successfully indexed {success} documents to {index_name}")
+
+# Run syncer
+syncer = SearchIndexSyncer(
+    es_hosts=['http://elasticsearch:9200'],
+    kafka_bootstrap_servers=['kafka:9092']
+)
+syncer.sync_to_elasticsearch()
+```
+
+### Incremental Batch Sync (Data Warehouse to Elasticsearch)
+
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, to_json, struct
+from elasticsearch import Elasticsearch, helpers
+import json
+
+class BatchSearchIndexer:
+    """
+    Incrementally sync data warehouse to Elasticsearch in batches
+    """
+    def __init__(self, es_hosts):
+        self.spark = SparkSession.builder \
+            .appName("search-batch-indexer") \
+            .config("spark.es.nodes", es_hosts) \
+            .config("spark.es.port", "9200") \
+            .getOrCreate()
+
+        self.es = Elasticsearch(es_hosts)
+
+    def incremental_index(self, source_table, index_name, watermark_column='updated_at'):
+        """
+        Incrementally index records modified since last run
+        """
+        # Get last indexed timestamp
+        last_indexed = self._get_last_watermark(index_name, watermark_column)
+
+        # Read new/updated records from warehouse
+        df = self.spark.read.table(source_table) \
+            .filter(col(watermark_column) > last_indexed)
+
+        record_count = df.count()
+        if record_count == 0:
+            print("No new records to index")
+            return
+
+        print(f"Indexing {record_count} new/updated records")
+
+        # Transform and enrich data
+        search_docs = self._transform_for_search(df)
+
+        # Write to Elasticsearch
+        search_docs.write \
+            .format("org.elasticsearch.spark.sql") \
+            .option("es.resource", index_name) \
+            .option("es.mapping.id", "product_id") \
+            .option("es.write.operation", "upsert") \
+            .mode("append") \
+            .save()
+
+        # Update watermark
+        new_watermark = df.agg({watermark_column: "max"}).collect()[0][0]
+        self._save_watermark(index_name, watermark_column, new_watermark)
+
+    def _transform_for_search(self, df):
+        """
+        Transform warehouse data for search index
+        """
+        from pyspark.sql.functions import concat_ws, array, lit
+
+        return df.select(
+            col("product_id"),
+            col("name"),
+            col("description"),
+            col("category"),
+            col("subcategory"),
+            col("brand"),
+            col("price"),
+            col("rating"),
+            col("review_count"),
+            col("in_stock"),
+            col("created_at"),
+            col("updated_at"),
+
+            # Create tags array
+            concat_ws(",", col("category"), col("brand")).alias("tags"),
+
+            # Create suggest field (JSON)
+            to_json(struct(
+                array(col("name")).alias("input"),
+                col("review_count").alias("weight")
+            )).alias("suggest")
+        )
+
+    def _get_last_watermark(self, index_name, watermark_column):
+        """
+        Get last indexed timestamp from checkpoint
+        """
+        # Could read from metadata table, file, or Elasticsearch itself
+        result = self.es.search(
+            index=index_name,
+            body={
+                "size": 0,
+                "aggs": {
+                    "max_timestamp": {
+                        "max": {"field": watermark_column}
+                    }
+                }
+            }
+        )
+
+        max_value = result['aggregations']['max_timestamp'].get('value')
+        return max_value if max_value else '1970-01-01T00:00:00Z'
+
+    def _save_watermark(self, index_name, column, value):
+        """
+        Save watermark for next incremental run
+        """
+        # Save to metadata store
+        print(f"Watermark updated: {column} = {value}")
+
+# Run batch indexer
+indexer = BatchSearchIndexer(es_hosts='http://elasticsearch:9200')
+indexer.incremental_index(
+    source_table='warehouse.products',
+    index_name='products',
+    watermark_column='updated_at'
+)
+```
+
+### Enriched Denormalized Index
+
+```python
+def build_denormalized_product_index():
+    """
+    Create enriched search index by joining multiple sources
+    """
+    spark = SparkSession.builder.appName("denormalized-index").getOrCreate()
+
+    # Read from multiple sources
+    products = spark.read.table("warehouse.dim_product")
+    reviews = spark.read.table("warehouse.fact_reviews") \
+        .groupBy("product_id") \
+        .agg(
+            avg("rating").alias("avg_rating"),
+            count("*").alias("review_count")
+        )
+
+    inventory = spark.read.table("warehouse.fact_inventory") \
+        .groupBy("product_id") \
+        .agg(
+            sum("quantity_on_hand").alias("total_stock")
+        )
+
+    # Join and denormalize
+    enriched_products = products \
+        .join(reviews, "product_id", "left") \
+        .join(inventory, "product_id", "left") \
+        .select(
+            products.product_id,
+            products.name,
+            products.description,
+            products.category,
+            products.subcategory,
+            products.brand,
+            products.price,
+
+            # Enriched fields
+            coalesce(reviews.avg_rating, lit(0)).alias("rating"),
+            coalesce(reviews.review_count, lit(0)).alias("review_count"),
+            when(inventory.total_stock > 0, True).otherwise(False).alias("in_stock"),
+            coalesce(inventory.total_stock, lit(0)).alias("stock_quantity"),
+
+            # Calculated fields
+            concat_ws(" ", products.brand, products.name).alias("brand_name"),
+
+            products.created_at,
+            products.updated_at
+        )
+
+    # Write to Elasticsearch
+    enriched_products.write \
+        .format("org.elasticsearch.spark.sql") \
+        .option("es.resource", "products_enriched") \
+        .option("es.mapping.id", "product_id") \
+        .mode("overwrite") \
+        .save()
+
+build_denormalized_product_index()
+```
+
+### Full Reindex Strategy
+
+```python
+from datetime import datetime
+
+def full_reindex_with_alias_swap(source_table, alias_name):
+    """
+    Perform zero-downtime reindex using index aliases
+    """
+    es = Elasticsearch(['http://elasticsearch:9200'])
+    timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+    new_index = f"{alias_name}_{timestamp}"
+
+    # Step 1: Create new index with same mapping
+    index_mapping = get_index_mapping(alias_name)
+    es.indices.create(index=new_index, body=index_mapping)
+    print(f"Created new index: {new_index}")
+
+    # Step 2: Bulk load data into new index
+    indexer = BatchSearchIndexer(es_hosts='http://elasticsearch:9200')
+
+    df = spark.read.table(source_table)
+    transformed = indexer._transform_for_search(df)
+
+    transformed.write \
+        .format("org.elasticsearch.spark.sql") \
+        .option("es.resource", new_index) \
+        .option("es.mapping.id", "product_id") \
+        .mode("append") \
+        .save()
+
+    print(f"Indexed {df.count()} documents to {new_index}")
+
+    # Step 3: Get current index behind alias
+    old_indices = []
+    if es.indices.exists_alias(name=alias_name):
+        old_indices = list(es.indices.get_alias(name=alias_name).keys())
+
+    # Step 4: Atomic alias swap
+    actions = []
+    for old_index in old_indices:
+        actions.append({"remove": {"index": old_index, "alias": alias_name}})
+    actions.append({"add": {"index": new_index, "alias": alias_name}})
+
+    es.indices.update_aliases(body={"actions": actions})
+    print(f"Swapped alias {alias_name} to {new_index}")
+
+    # Step 5: Delete old indices (after verification)
+    # for old_index in old_indices:
+    #     es.indices.delete(index=old_index)
+    #     print(f"Deleted old index: {old_index}")
+
+# Execute full reindex
+full_reindex_with_alias_swap(
+    source_table='warehouse.products',
+    alias_name='products'
+)
+```
+
+### Search Query Examples
+
+```python
+from elasticsearch import Elasticsearch
+
+es = Elasticsearch(['http://elasticsearch:9200'])
+
+# Full-text search with filters
+def search_products(query_text, category=None, min_price=None, max_price=None, in_stock_only=False):
+    """
+    Search products with text query and filters
+    """
+    must_clauses = [
+        {
+            "multi_match": {
+                "query": query_text,
+                "fields": ["name^3", "description", "brand^2", "category"],
+                "type": "best_fields",
+                "fuzziness": "AUTO"
+            }
+        }
+    ]
+
+    filter_clauses = []
+
+    if category:
+        filter_clauses.append({"term": {"category": category}})
+
+    if min_price or max_price:
+        price_range = {}
+        if min_price:
+            price_range["gte"] = min_price
+        if max_price:
+            price_range["lte"] = max_price
+        filter_clauses.append({"range": {"price": price_range}})
+
+    if in_stock_only:
+        filter_clauses.append({"term": {"in_stock": True}})
+
+    query = {
+        "query": {
+            "bool": {
+                "must": must_clauses,
+                "filter": filter_clauses
+            }
+        },
+        "sort": [
+            "_score",
+            {"review_count": {"order": "desc"}}
+        ],
+        "size": 20
+    }
+
+    response = es.search(index='products', body=query)
+    return response['hits']['hits']
+
+# Autocomplete/suggest
+def autocomplete(prefix):
+    """
+    Autocomplete suggestions based on prefix
+    """
+    query = {
+        "suggest": {
+            "product-suggest": {
+                "prefix": prefix,
+                "completion": {
+                    "field": "suggest",
+                    "size": 10,
+                    "skip_duplicates": True
+                }
+            }
+        }
+    }
+
+    response = es.search(index='products', body=query)
+    suggestions = response['suggest']['product-suggest'][0]['options']
+    return [s['text'] for s in suggestions]
+
+# Faceted search
+def faceted_search(query_text):
+    """
+    Search with aggregations for faceted navigation
+    """
+    query = {
+        "query": {
+            "multi_match": {
+                "query": query_text,
+                "fields": ["name", "description", "category"]
+            }
+        },
+        "aggs": {
+            "categories": {
+                "terms": {"field": "category", "size": 20}
+            },
+            "brands": {
+                "terms": {"field": "brand", "size": 20}
+            },
+            "price_ranges": {
+                "range": {
+                    "field": "price",
+                    "ranges": [
+                        {"to": 25},
+                        {"from": 25, "to": 50},
+                        {"from": 50, "to": 100},
+                        {"from": 100}
+                    ]
+                }
+            },
+            "avg_rating": {
+                "avg": {"field": "rating"}
+            }
+        },
+        "size": 20
+    }
+
+    response = es.search(index='products', body=query)
+    return {
+        "results": response['hits']['hits'],
+        "facets": response['aggregations']
+    }
+
+# Usage
+results = search_products("laptop", category="electronics", min_price=500, in_stock_only=True)
+suggestions = autocomplete("lap")
+facets = faceted_search("laptop")
+```
+
+### Monitoring and Reconciliation
+
+```python
+from pyspark.sql import SparkSession
+from elasticsearch import Elasticsearch
+
+def reconcile_index_with_source(source_table, index_name):
+    """
+    Validate that search index matches source data
+    """
+    spark = SparkSession.builder.getOrCreate()
+    es = Elasticsearch(['http://elasticsearch:9200'])
+
+    # Get count from source
+    source_count = spark.read.table(source_table).count()
+
+    # Get count from Elasticsearch
+    es_count = es.count(index=index_name)['count']
+
+    print(f"Source table: {source_count} records")
+    print(f"Search index: {es_count} documents")
+
+    if abs(source_count - es_count) > source_count * 0.01:  # >1% diff
+        print("WARNING: Significant discrepancy detected!")
+        return False
+
+    # Sample check: verify random records
+    sample = spark.read.table(source_table).sample(0.01).collect()
+
+    mismatches = 0
+    for row in sample:
+        product_id = row['product_id']
+
+        es_doc = es.get(index=index_name, id=product_id, ignore=[404])
+        if not es_doc.get('found'):
+            print(f"Missing in index: {product_id}")
+            mismatches += 1
+        else:
+            # Compare key fields
+            source_price = float(row['price'])
+            index_price = es_doc['_source']['price']
+
+            if abs(source_price - index_price) > 0.01:
+                print(f"Price mismatch for {product_id}: {source_price} vs {index_price}")
+                mismatches += 1
+
+    accuracy = (len(sample) - mismatches) / len(sample) * 100
+    print(f"Sample accuracy: {accuracy:.2f}%")
+
+    return mismatches == 0
+
+# Run reconciliation
+reconcile_index_with_source('warehouse.products', 'products')
+```
+
+## Consequences
+
+### Benefits
+- **Fast Search**: Elasticsearch optimized for full-text search, autocomplete, faceting
+- **Scalability**: Search cluster scales independently from source systems
+- **Flexibility**: Search schema can be denormalized, enriched differently than source
+- **Performance**: Pre-indexed data enables sub-second queries on large datasets
+- **Rich Features**: Fuzzy matching, relevance scoring, suggestions out-of-box
+- **Decoupling**: Search workload doesn't impact operational databases
+
+### Drawbacks
+- **Eventual Consistency**: Search index lags behind source (seconds to minutes)
+- **Storage Duplication**: Data stored in both source and search index
+- **Complexity**: Additional infrastructure (Elasticsearch cluster, sync pipelines)
+- **Operational Overhead**: Monitoring, reindexing, cluster management
+- **Cost**: Elasticsearch cluster can be expensive at scale
+
+## Applicability
+
+### Use When
+- Need full-text search, autocomplete, or faceted navigation
+- Query patterns include complex text matching, fuzzy search
+- High read volume requires dedicated search infrastructure
+- Aggregations and analytics on text data
+- Source databases can't handle search workload
+- Need sub-second query response times
+
+### Avoid When
+- Simple exact-match queries (database indexes sufficient)
+- Strong consistency required (search is eventually consistent)
+- Data changes so rapidly that sync lag is unacceptable
+- Cost of Elasticsearch cluster not justified by use case
+- Small datasets (<1M records) with simple search needs
+
+## Tradeoffs
+
+| Dimension | Search Index | Database Query | Data Warehouse |
+|-----------|--------------|----------------|----------------|
+| Text Search Quality | Excellent | Poor | Good |
+| Query Latency | Very Low (<100ms) | Medium | High (seconds) |
+| Consistency | Eventual | Strong | Batch |
+| Storage Cost | High | Medium | Medium |
+| Operational Complexity | High | Low | Medium |
+| Faceting Performance | Excellent | Poor | Good |
+
+## Required Traits
+- Incremental sync mechanism (CDC or watermark-based)
+- Error handling and retry logic
+- Monitoring for lag and failures
+- Reconciliation checks
+- Schema version management
+
+## Must Have Checks
+
+```yaml
+checks:
+  - id: chk-search-index-lag
+    type: monitoring
+    description: Search index lag behind source should be within SLA
+    severity: warning
+    threshold: 5m
+
+  - id: chk-search-sync-errors
+    type: monitoring
+    description: Sync errors should be below threshold
+    severity: error
+    threshold: 1%
+
+  - id: chk-index-count-accuracy
+    type: validation
+    description: Index document count should match source within tolerance
+    severity: warning
+    threshold: 1%
+
+  - id: chk-cluster-health
+    type: monitoring
+    description: Elasticsearch cluster health should be green
+    severity: error
+```
+
+## Metrics to Watch
+- `search_sync_lag_seconds` (gauge) - Time lag between source and index
+- `search_sync_throughput_docs_per_sec` (gauge) - Indexing throughput
+- `search_sync_errors_total` (counter) - Failed sync operations
+- `search_query_latency_p95` (histogram) - Search query latency
+- `search_cluster_health` (gauge) - Elasticsearch cluster status
+- `search_index_size_bytes` (gauge) - Index storage size
+- `search_document_count` (gauge) - Total documents in index
+
+## Known Uses
+
+- **E-commerce Product Search**: Real-time product catalog search with filters, facets
+  - Outcome: Sub-100ms search queries, 5M products indexed, <1min sync lag
+
+- **Content Discovery Platform**: Article search with full-text, category filters
+  - Outcome: Fuzzy search improved discoverability by 40%, enabled autocomplete
+
+- **Customer Support**: Ticket/knowledge base search for support agents
+  - Outcome: Agent query time reduced by 70%, improved resolution rates
+
+## Related Patterns
+- **Complements**: `pat-dimensional-mart`, `pat-cqrs-read-model`
+- **Requires**: `pat-outbox-cdc`, `pat-idempotent`
+- **Alternative**: `pat-database-full-text-search` (simpler but limited)
+
+## References
+- title: "Elasticsearch: The Definitive Guide"
+  author: "Clinton Gormley, Zachary Tong"
+  year: 2015
+  url: "https://www.elastic.co/guide/en/elasticsearch/guide/current/index.html"
+  relevance: "Comprehensive guide to Elasticsearch concepts and best practices."
+
+- title: "Change Data Capture with Debezium"
+  url: "https://debezium.io/documentation/"
+  relevance: "CDC-based approach to capturing database changes for indexing."
+
+- title: "OpenSearch Documentation"
+  url: "https://opensearch.org/docs/latest/"
+  relevance: "Open-source alternative to Elasticsearch with similar architecture."

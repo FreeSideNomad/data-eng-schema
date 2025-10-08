@@ -1,0 +1,258 @@
+---
+uid: apn-schema-on-write-everywhere
+name: Schema-on-Write Everywhere
+severity: medium
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Warns against enforcing strict schemas at every layer and for all data types, killing agility and preventing exploratory analytics and rapid prototyping.
+
+context: |
+  After experiencing pain from schema-on-read chaos, teams overcorrect by enforcing rigid schemas everywhere. Every column, every table, every layer requires upfront schema definition, approval, and migration scripts. This seems to provide control and predictability.
+
+problem: |
+  Mandating schema-on-write for all data types creates analysis paralysis. Simple exploratory queries require schema change requests. Rapid prototyping becomes impossible. Innovation is blocked by bureaucracy. Semi-structured data (logs, events, JSON) is forced into rigid tables, losing flexibility. The data lake becomes a data warehouse, losing the benefits that justified the lake architecture.
+
+forces:
+  - Fear of schema-on-read chaos drives desire for total control.
+  - Database administrators prefer structured, well-defined schemas.
+  - Governance teams want predictability and auditability.
+  - Belief that "proper design upfront" prevents future problems.
+  - Organizational desire to standardize everything.
+
+typical_implementation: |
+  **Anti-Pattern: Rigid Bronze Layer Schema**
+  ```python
+  # ANTI-PATTERN: Force semi-structured logs into rigid schema
+  log_schema = StructType([
+      StructField("timestamp", TimestampType(), nullable=False),
+      StructField("level", StringType(), nullable=False),
+      StructField("message", StringType(), nullable=False),
+      StructField("user_id", LongType(), nullable=True),
+      StructField("session_id", StringType(), nullable=True),
+      StructField("error_code", StringType(), nullable=True),
+      # Schema must define ALL possible fields upfront
+      # Adding new field requires schema change approval and deployment
+  ])
+
+  # Reject any log that doesn't conform exactly
+  df = spark.read.schema(log_schema).option("mode", "FAILFAST").json(path)
+  # New log fields added by developers → pipeline breaks → emergency schema change → delay
+  ```
+
+  **Anti-Pattern: Schema Change Bureaucracy**
+  ```
+  Process to add a field to bronze table:
+  1. Submit schema change request ticket (2 days)
+  2. Data governance review and approval (1 week)
+  3. DBA creates migration script (2 days)
+  4. Schema change committee review (1 week)
+  5. Deploy to dev, test, staging, prod (1 week)
+  Total: 3+ weeks to add a single optional field
+  ```
+
+  **Anti-Pattern: Exploratory Analysis Blocked**
+  ```sql
+  -- Analyst wants to explore new data source
+  -- BLOCKED: Cannot query until schema defined, approved, and deployed
+  SELECT * FROM new_data_dump;
+  -- ERROR: Table doesn't exist, schema must be registered first
+
+  -- Must file ticket, wait for approval, get DBA to create table
+  -- By the time approved, analysis opportunity has passed
+  ```
+
+  **Failure Modes**:
+  - **Innovation Blocked**: Exploratory analysis requires weeks of approvals, killing agility.
+  - **Developer Friction**: Adding log fields breaks pipelines, discouraging instrumentation.
+  - **Lost Insights**: Time-sensitive analysis opportunities missed during approval process.
+  - **Schema Sprawl**: Teams create shadow tables and workarounds to avoid approval process.
+  - **Brittle Pipelines**: Upstream changes require coordinated schema migrations across layers.
+  - **Resource Waste**: Data engineering time spent on bureaucratic schema management vs. value.
+
+consequences:
+  symptoms:
+    - Schema change requests take weeks or months to approve.
+    - Developers avoid adding telemetry because schema changes are too painful.
+    - Analysts cannot perform ad-hoc exploration without DBA involvement.
+    - Teams create shadow data lakes to bypass schema approval process.
+    - Semi-structured data (JSON, logs) flattened into hundreds of nullable columns.
+    - Frequent "schema mismatch" errors when upstream adds optional fields.
+    - Innovation projects stalled waiting for schema approvals.
+    - Data engineering becomes bottleneck for all analytics initiatives.
+
+  impacts:
+    - Business agility suffers due to slow data onboarding and exploration.
+    - Competitive advantage lost when insights delayed by bureaucracy.
+    - Developer productivity reduced by schema change overhead.
+    - Data engineering team overwhelmed with schema change requests.
+    - Shadow IT emerges as teams bypass official data platform.
+    - Technical debt from workarounds to avoid schema approval process.
+    - Organizational frustration with "slow" data platform.
+    - Opportunities missed because analysis couldn't start fast enough.
+
+alternatives:
+  - uid: pat-medallion-lakehouse
+    why: "Use schema-on-read for bronze (raw), schema-on-write for silver (curated) and gold (consumption)."
+
+  - uid: pat-schema-evolution-policy
+    why: "Allow additive schema changes automatically, restrict breaking changes only."
+
+  - uid: pat-contract-evolution
+    why: "Enable schema evolution with backward compatibility, not rigid immutability."
+
+  - uid: pat-data-contract
+    why: "Define contracts for stable interfaces, allow flexibility in exploratory zones."
+
+  - uid: pat-quality-checks-defaults
+    why: "Validate data quality without requiring rigid schema enforcement everywhere."
+
+detection:
+  indicators:
+    - Schema changes require multi-week approval processes.
+    - Bronze layer (raw data) has strict schema enforcement.
+    - No "sandbox" or "exploratory" areas with schema-on-read flexibility.
+    - Developers complain that adding telemetry fields breaks pipelines.
+    - Analysts file tickets to "get access to new data" instead of querying directly.
+    - Semi-structured data forced into rigid tables with 100+ nullable columns.
+    - Schema change committee meetings are regularly scheduled events.
+    - Teams maintain separate "unofficial" data storage to avoid schema process.
+
+  queries:
+    - description: "Identify tables with excessive nullable columns (sign of forced flattening)"
+      example: |
+        SELECT
+          table_name,
+          COUNT(*) as total_columns,
+          SUM(CASE WHEN is_nullable = 'YES' THEN 1 ELSE 0 END) as nullable_columns,
+          SUM(CASE WHEN is_nullable = 'YES' THEN 1 ELSE 0 END)::float / COUNT(*) as nullable_ratio
+        FROM information_schema.columns
+        WHERE table_schema = 'bronze'
+        GROUP BY table_name
+        HAVING SUM(CASE WHEN is_nullable = 'YES' THEN 1 ELSE 0 END)::float / COUNT(*) > 0.7
+        ORDER BY total_columns DESC
+
+    - description: "Find schema change tickets with long resolution times"
+      example: |
+        SELECT
+          AVG(DATEDIFF(day, created_date, resolved_date)) as avg_days_to_resolve,
+          PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY DATEDIFF(day, created_date, resolved_date)) as median_days
+        FROM tickets
+        WHERE ticket_type = 'schema_change'
+          AND status = 'resolved'
+          AND created_date >= CURRENT_DATE - 180
+
+    - description: "Detect bronze tables with FAILFAST mode (no error tolerance)"
+      example: |
+        -- Check Spark job configs for strict schema enforcement
+        SELECT job_name, config_value
+        FROM spark_job_configs
+        WHERE config_key = 'read.mode' AND config_value = 'FAILFAST'
+
+remediation:
+  steps:
+    - step: 1
+      action: "Classify data by usage pattern: transactional vs. exploratory vs. operational."
+      note: "Not all data needs same schema rigor. Match schema enforcement to use case."
+
+    - step: 2
+      action: "Establish schema-on-read zones for exploratory and semi-structured data."
+      note: "Bronze layer, sandbox environments, and log data can use flexible schemas."
+
+    - step: 3
+      action: "Implement schema-on-write for curated and consumption layers only."
+      note: "Silver and Gold layers have enforced schemas for stability and performance."
+
+    - step: 4
+      action: "Define schema evolution policy allowing additive changes automatically."
+      note: "New optional fields: auto-approved. Deletions/renames: require review. Type changes: require migration."
+
+    - step: 5
+      action: "Create self-service data onboarding for exploratory data sources."
+      note: "Analysts can land data in sandbox with schema-on-read, promote to curated after validation."
+
+    - step: 6
+      action: "Use map/struct types for semi-structured data instead of flattening."
+      note: "Store JSON as nested struct, query with path expressions, avoid 100-column tables."
+
+    - step: 7
+      action: "Implement automatic schema inference and registration for bronze layer."
+      note: "Infer schema from data, register in catalog automatically, allow evolution within constraints."
+
+    - step: 8
+      action: "Establish SLAs for schema changes by tier: sandbox (self-service), curated (24h), production (1 week)."
+      note: "Tiered approval process based on impact, not one-size-fits-all bureaucracy."
+
+  effort: medium
+  risk: low
+
+known_incidents:
+  - context: "Large bank enforced strict schema-on-write for all data, including application logs. Every log field addition required data governance approval, DBA migration script, and multi-environment deployment (3 week process)."
+    outcome: "Developers stopped adding observability instrumentation to applications because schema changes were too painful. When critical payment processing bug occurred, insufficient logging made root cause analysis take 2 weeks instead of hours. Estimated revenue impact from extended outage: $5M."
+    lesson: "Migrated application logs to schema-on-read in bronze layer with flexible JSON storage. Log fields added freely by developers. Observability improved dramatically, MTTD/MTTR reduced 80%."
+
+  - context: "E-commerce company required rigid schema definition for all third-party API data before ingestion. Marketing team wanted to test new advertising platform but schema approval process took 6 weeks."
+    outcome: "By time data pipeline was approved, testing window closed and competitor had already launched on platform. Lost market timing advantage worth estimated $2M in holiday sales. Marketing team built shadow Excel-based analysis to bypass data platform."
+    lesson: "Created self-service sandbox zone with schema-on-read for exploratory sources. Marketing can test new platforms immediately, promote to curated pipeline after validation."
+
+  - context: "Healthcare analytics platform forced EHR event data (deeply nested JSON from 50+ hospital systems) into rigid schema with 300+ nullable columns. Every hospital variation required schema change."
+    outcome: "Schema change process overwhelmed data team (20+ schema change requests per week). Hospital onboarding took 3 months per site. Analysis queries scanned 300 columns even though most were NULL. Query performance degraded 10x. Project timeline delayed 18 months."
+    lesson: "Switched to storing EHR events as nested JSON structs in bronze, enforced schema only for standardized clinical data model in silver layer. Hospital onboarding time reduced to 2 weeks, query performance improved 5x."
+
+  - context: "AdTech platform required schema approval for all event types from customer websites. Customers sent varied events, each requiring separate schema review and approval."
+    outcome: "Customer onboarding delayed by schema approval bottleneck. Sales team promised 'start tracking in 24 hours' but reality was 2-3 weeks due to schema process. Churned 15% of trial customers who needed faster time-to-value. Lost $1.5M ARR."
+    lesson: "Implemented generic event schema with flexible properties field (JSON map). Customers send events immediately without approval. Data team curates common events into typed schemas after patterns emerge."
+
+  - context: "SaaS company enforced strict schema-on-write for product analytics events. Product team wanted to A/B test new feature with custom telemetry."
+    outcome: "Schema approval process took 2 weeks. A/B test launch delayed, missing key product release window. Launched test without proper telemetry to meet deadline. Results were inconclusive, had to re-run test 2 months later at 3x cost. Lost iteration velocity damaged competitive positioning."
+    lesson: "Created 'product_experiments' table with flexible schema allowing arbitrary event properties. Product team ships instrumentation without schema review. Analytics team promotes validated events to typed schemas quarterly."
+
+  - context: "Financial services firm required all data in warehouse to have DBA-approved schema. Fraud detection team needed to explore new transaction patterns in real-time."
+    outcome: "Exploratory fraud detection queries blocked by schema approval delays. Fraud team couldn't iterate fast enough to catch emerging fraud patterns. Lost $800K to fraud that could have been detected with faster analytics iteration."
+    lesson: "Created real-time fraud analytics sandbox with schema-on-read over streaming data. Fraud team iterates freely. Proven patterns promoted to production with enforced schemas."
+
+related:
+  - uid: apn-schema-on-read-abuse
+    relationship: opposite
+
+  - uid: pat-medallion-lakehouse
+    relationship: solves
+
+  - uid: pat-schema-evolution-policy
+    relationship: solves
+
+  - uid: pat-contract-evolution
+    relationship: solves
+
+  - uid: pat-data-contract
+    relationship: mitigates
+
+references:
+  - title: "The Data Lakehouse: Data Warehousing and More"
+    author: "Bill Inmon, Mary Levins, Ranjit Lal"
+    year: 2021
+    url: "https://www.oreilly.com/library/view/the-data-lakehouse/9781634629102/"
+    relevance: "Discusses hybrid approach balancing schema flexibility in lake with structure in warehouse."
+
+  - title: "Designing Data-Intensive Applications"
+    author: "Martin Kleppmann"
+    year: 2017
+    url: "https://dataintensive.net/"
+    relevance: "Chapter 4 covers tradeoffs between schema-on-read and schema-on-write for different use cases."
+
+  - title: "The Enterprise Big Data Lake"
+    author: "Alex Gorelik"
+    year: 2019
+    url: "https://www.oreilly.com/library/view/the-enterprise-big/9781491931547/"
+    relevance: "Advocates for flexible schemas in landing zones, structure in curated layers."
+
+tags:
+  - schema
+  - agility
+  - governance
+  - flexibility
+  - bureaucracy
+  - innovation
+  - exploratory-analytics

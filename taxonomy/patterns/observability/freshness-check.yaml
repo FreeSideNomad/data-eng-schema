@@ -1,0 +1,461 @@
+---
+uid: pat-freshness-check
+version: 0.1.0
+status: draft
+maturity: intermediate
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [observability, monitoring, sla, timeliness, freshness]
+---
+
+# Freshness Check
+
+## Intent
+Monitor and enforce data freshness SLAs by tracking when datasets were last updated and alerting when they become stale beyond acceptable thresholds.
+
+## Context
+- Downstream systems depend on timely data for decision-making
+- Data pipelines can fail silently without updating target tables
+- Business users need guarantees about data recency
+- Multiple time zones and processing schedules create complexity
+- Near-real-time and batch systems have different freshness requirements
+
+## Problem
+How do we ensure that data remains fresh enough for business needs, detect when pipelines fail to update data on schedule, and alert stakeholders before stale data causes downstream impact?
+
+## Forces
+- **Timeliness vs. Completeness**: Fresh but incomplete data vs. delayed but complete data
+- **Alert Fatigue**: Too many false positives desensitize teams to real issues
+- **Timezone Complexity**: Global systems require careful handling of time zones
+- **SLA Variability**: Different datasets have different freshness requirements
+- **Processing Windows**: Scheduled jobs may legitimately skip updates during maintenance
+- **Cascading Dependencies**: Upstream staleness propagates downstream
+
+## Solution
+Implement systematic freshness monitoring by tracking dataset update timestamps, comparing against defined SLAs, and generating alerts when data becomes stale. Use metadata stores to centralize freshness tracking and enable lineage-aware monitoring.
+
+### Core Components
+
+**1. Freshness Metadata Tracking**
+```sql
+-- Freshness metadata table
+CREATE TABLE data_freshness (
+  dataset_id VARCHAR(255) PRIMARY KEY,
+  dataset_name VARCHAR(255) NOT NULL,
+  last_update_timestamp TIMESTAMP WITH TIME ZONE NOT NULL,
+  last_check_timestamp TIMESTAMP WITH TIME ZONE NOT NULL,
+  expected_update_frequency_minutes INTEGER NOT NULL,
+  freshness_sla_minutes INTEGER NOT NULL,
+  current_lag_minutes INTEGER,
+  is_stale BOOLEAN,
+  last_alert_timestamp TIMESTAMP WITH TIME ZONE,
+  metadata JSONB
+);
+
+-- Index for monitoring queries
+CREATE INDEX idx_stale_datasets ON data_freshness(is_stale, current_lag_minutes)
+WHERE is_stale = TRUE;
+```
+
+**2. Freshness SLA Definition**
+```yaml
+freshness_sla:
+  dataset: ds-orders-silver
+  sla_config:
+    # Simple threshold
+    max_delay_minutes: 30
+
+    # Percentile-based SLA
+    target_percentile: 95
+    percentile_threshold_minutes: 15
+
+    # Time-of-day aware
+    business_hours_sla_minutes: 10
+    off_hours_sla_minutes: 60
+    business_hours: "08:00-18:00"
+    timezone: "America/New_York"
+
+    # Schedule-based expectations
+    expected_schedule:
+      type: cron
+      expression: "0 */4 * * *"  # Every 4 hours
+      tolerance_minutes: 15
+```
+
+**3. Freshness Check Query**
+```sql
+-- Check dataset freshness
+WITH freshness_status AS (
+  SELECT
+    dataset_id,
+    dataset_name,
+    last_update_timestamp,
+    expected_update_frequency_minutes,
+    freshness_sla_minutes,
+    EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - last_update_timestamp))/60 AS lag_minutes,
+    CASE
+      WHEN EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - last_update_timestamp))/60 > freshness_sla_minutes
+        THEN TRUE
+      ELSE FALSE
+    END AS is_stale
+  FROM data_freshness
+)
+SELECT
+  dataset_name,
+  last_update_timestamp,
+  lag_minutes,
+  freshness_sla_minutes,
+  (lag_minutes - freshness_sla_minutes) AS sla_breach_minutes,
+  is_stale
+FROM freshness_status
+WHERE is_stale = TRUE
+ORDER BY lag_minutes DESC;
+```
+
+## Structure
+
+### Producer-Side Tracking
+```python
+# Update freshness after successful pipeline run
+def record_freshness(dataset_id: str, timestamp: datetime):
+    """Record when dataset was last updated"""
+    query = """
+        INSERT INTO data_freshness (
+            dataset_id,
+            dataset_name,
+            last_update_timestamp,
+            last_check_timestamp
+        )
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (dataset_id)
+        DO UPDATE SET
+            last_update_timestamp = EXCLUDED.last_update_timestamp,
+            last_check_timestamp = CURRENT_TIMESTAMP,
+            current_lag_minutes = EXTRACT(EPOCH FROM (
+                CURRENT_TIMESTAMP - EXCLUDED.last_update_timestamp
+            ))/60
+    """
+    execute_query(query, (dataset_id, get_dataset_name(dataset_id), timestamp, datetime.utcnow()))
+```
+
+### Consumer-Side Validation
+```python
+def validate_freshness_before_read(dataset_id: str, max_age_minutes: int) -> bool:
+    """Validate data is fresh enough before consuming"""
+    query = """
+        SELECT
+            last_update_timestamp,
+            EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - last_update_timestamp))/60 as age_minutes
+        FROM data_freshness
+        WHERE dataset_id = %s
+    """
+    result = execute_query(query, (dataset_id,))
+
+    if not result:
+        raise ValueError(f"No freshness data found for {dataset_id}")
+
+    age_minutes = result[0]['age_minutes']
+    if age_minutes > max_age_minutes:
+        raise FreshnessViolationError(
+            f"Data is {age_minutes:.1f} minutes old, exceeds {max_age_minutes} minute threshold"
+        )
+    return True
+```
+
+### Monitoring Loop
+```python
+import time
+from datetime import datetime, timedelta
+
+def monitor_freshness_continuously(check_interval_seconds: int = 60):
+    """Continuously monitor and alert on freshness violations"""
+    while True:
+        stale_datasets = check_all_freshness()
+
+        for dataset in stale_datasets:
+            # Check if we already alerted recently
+            if should_alert(dataset):
+                send_freshness_alert(dataset)
+                update_alert_timestamp(dataset['dataset_id'])
+
+        time.sleep(check_interval_seconds)
+
+def check_all_freshness():
+    """Query all datasets and identify stale ones"""
+    query = """
+        UPDATE data_freshness
+        SET
+            last_check_timestamp = CURRENT_TIMESTAMP,
+            current_lag_minutes = EXTRACT(EPOCH FROM (
+                CURRENT_TIMESTAMP - last_update_timestamp
+            ))/60,
+            is_stale = CASE
+                WHEN EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - last_update_timestamp))/60
+                     > freshness_sla_minutes
+                THEN TRUE
+                ELSE FALSE
+            END
+        RETURNING *
+    """
+    return execute_query(query)
+```
+
+## Consequences
+
+### Benefits
+- **Early Detection**: Catch pipeline failures before stakeholders notice
+- **Clear SLAs**: Explicit freshness guarantees for data consumers
+- **Reduced MTTR**: Faster incident detection and resolution
+- **Trust Building**: Transparent data timeliness builds confidence
+- **Proactive Monitoring**: Alert before impact, not after complaints
+
+### Drawbacks
+- **False Positives**: Scheduled maintenance, holidays, or low-volume periods trigger alerts
+- **Alert Fatigue**: Too many alerts reduce response effectiveness
+- **Timezone Complexity**: Requires careful handling of time zones across systems
+- **Metadata Overhead**: Every pipeline must update freshness metadata
+- **Cascading Alerts**: Upstream failures trigger many downstream alerts
+
+## Applicability
+
+**Use when**:
+- Data has explicit timeliness requirements
+- Downstream consumers depend on fresh data for operations
+- Pipeline failures need immediate detection
+- Multiple teams share datasets with SLA guarantees
+- Real-time or near-real-time systems require latency monitoring
+
+**Avoid when**:
+- Data is purely historical with no freshness requirements
+- Single-team systems where failures are immediately obvious
+- Datasets update on highly irregular schedules
+- Cost of monitoring exceeds cost of occasional staleness
+
+## Required Traits
+- **Timestamp Tracking**: Every dataset records last update time
+- **Centralized Metadata**: Freshness information in queryable metadata store
+- **Alert Infrastructure**: Ability to send notifications on violations
+- **SLA Definitions**: Documented freshness requirements per dataset
+
+## Related Patterns
+- **Requires**: Metadata tracking, alert infrastructure
+- **Complements**: `pat-lineage-visualization`, `pat-anomaly-detection`
+- **Enables**: Data quality dashboards, SLA reporting
+- **Alternative**: `pat-completeness-check` for different quality dimension
+
+## Tradeoffs
+| Aspect | Strict Monitoring | Lenient Monitoring |
+|--------|------------------|-------------------|
+| False Positives | Higher | Lower |
+| Incident Detection | Faster | Slower |
+| Alert Fatigue | Higher risk | Lower risk |
+| SLA Confidence | Higher | Lower |
+| Operational Load | Higher | Lower |
+
+## Checks
+```yaml
+checks:
+  - id: chk-freshness-sla-defined
+    type: presence
+    description: Critical datasets must have defined freshness SLAs
+    severity: error
+    scope: datasets with criticality >= high
+
+  - id: chk-freshness-tracking-enabled
+    type: configuration
+    description: Datasets must record update timestamps
+    severity: warning
+
+  - id: chk-freshness-alert-configured
+    type: validation
+    description: Stale data alerts must be configured
+    severity: warning
+```
+
+## Metrics to Watch
+- `data_freshness_lag_minutes` (gauge) - Current lag per dataset
+- `freshness_sla_violations_total` (counter) - Total SLA breaches
+- `freshness_check_duration_seconds` (histogram) - Monitoring query performance
+- `stale_datasets_count` (gauge) - Number of currently stale datasets
+- `freshness_alert_sent_total` (counter) - Alerts sent over time
+- `freshness_sla_breach_duration_minutes` (histogram) - How long SLA was breached
+
+## Known Uses
+- **Real-Time Analytics**: E-commerce dashboards with 5-minute freshness SLA
+- **ML Feature Stores**: Features must be < 1 hour old for model serving
+- **Operational Dashboards**: Business metrics updated every 15 minutes
+- **Regulatory Reporting**: Daily financial reports with strict cut-off times
+- **CDC Pipelines**: Change data capture with near-real-time freshness requirements
+
+## Implementation Examples
+
+### DBT Freshness Test
+```yaml
+# models/schema.yml
+version: 2
+
+sources:
+  - name: raw_orders
+    database: production
+    freshness:
+      warn_after: {count: 12, period: hour}
+      error_after: {count: 24, period: hour}
+    loaded_at_field: _loaded_at
+
+    tables:
+      - name: orders
+        freshness:
+          warn_after: {count: 30, period: minute}
+          error_after: {count: 60, period: minute}
+```
+
+### Python Monitoring Script
+```python
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import List, Optional
+import logging
+
+@dataclass
+class FreshnessConfig:
+    dataset_id: str
+    sla_minutes: int
+    warn_threshold_minutes: Optional[int] = None
+    alert_channels: List[str] = None
+
+class FreshnessMonitor:
+    def __init__(self, db_connection, alert_client):
+        self.db = db_connection
+        self.alert_client = alert_client
+        self.logger = logging.getLogger(__name__)
+
+    def check_dataset_freshness(self, config: FreshnessConfig) -> dict:
+        """Check if single dataset meets freshness SLA"""
+        query = """
+            SELECT
+                dataset_id,
+                dataset_name,
+                last_update_timestamp,
+                EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - last_update_timestamp))/60 as lag_minutes
+            FROM data_freshness
+            WHERE dataset_id = %s
+        """
+        result = self.db.query_one(query, (config.dataset_id,))
+
+        if not result:
+            self.logger.error(f"Dataset {config.dataset_id} not found in freshness tracking")
+            return None
+
+        lag_minutes = result['lag_minutes']
+        status = self._evaluate_freshness(lag_minutes, config)
+
+        return {
+            'dataset_id': config.dataset_id,
+            'dataset_name': result['dataset_name'],
+            'last_update': result['last_update_timestamp'],
+            'lag_minutes': lag_minutes,
+            'sla_minutes': config.sla_minutes,
+            'status': status,
+            'breach_minutes': max(0, lag_minutes - config.sla_minutes)
+        }
+
+    def _evaluate_freshness(self, lag_minutes: float, config: FreshnessConfig) -> str:
+        """Determine freshness status"""
+        if lag_minutes <= (config.warn_threshold_minutes or config.sla_minutes * 0.8):
+            return 'healthy'
+        elif lag_minutes <= config.sla_minutes:
+            return 'warning'
+        else:
+            return 'violation'
+
+    def alert_on_violations(self, freshness_result: dict, config: FreshnessConfig):
+        """Send alerts for freshness violations"""
+        if freshness_result['status'] == 'violation':
+            message = (
+                f"⚠️ Freshness SLA Violation\n"
+                f"Dataset: {freshness_result['dataset_name']}\n"
+                f"Last Update: {freshness_result['last_update']}\n"
+                f"Current Lag: {freshness_result['lag_minutes']:.1f} minutes\n"
+                f"SLA: {config.sla_minutes} minutes\n"
+                f"Breach: {freshness_result['breach_minutes']:.1f} minutes over SLA"
+            )
+
+            for channel in (config.alert_channels or ['default']):
+                self.alert_client.send_alert(
+                    channel=channel,
+                    severity='high',
+                    message=message,
+                    tags={'dataset': config.dataset_id, 'type': 'freshness'}
+                )
+
+# Usage
+monitor = FreshnessMonitor(db_connection, alert_client)
+config = FreshnessConfig(
+    dataset_id='ds-orders-silver',
+    sla_minutes=30,
+    warn_threshold_minutes=20,
+    alert_channels=['#data-alerts', 'pagerduty']
+)
+
+result = monitor.check_dataset_freshness(config)
+if result['status'] in ['warning', 'violation']:
+    monitor.alert_on_violations(result, config)
+```
+
+### Airflow Freshness Sensor
+```python
+from airflow.sensors.base import BaseSensorOperator
+from airflow.utils.decorators import apply_defaults
+from datetime import datetime, timedelta
+
+class DataFreshnessSensor(BaseSensorOperator):
+    """Airflow sensor that waits for data to be fresh"""
+
+    @apply_defaults
+    def __init__(
+        self,
+        dataset_id: str,
+        max_age_minutes: int,
+        metadata_conn_id: str = 'metadata_db',
+        *args,
+        **kwargs
+    ):
+        super().__init__(*args, **kwargs)
+        self.dataset_id = dataset_id
+        self.max_age_minutes = max_age_minutes
+        self.metadata_conn_id = metadata_conn_id
+
+    def poke(self, context):
+        """Check if data is fresh enough"""
+        hook = PostgresHook(postgres_conn_id=self.metadata_conn_id)
+
+        query = """
+            SELECT
+                last_update_timestamp,
+                EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - last_update_timestamp))/60 as age_minutes
+            FROM data_freshness
+            WHERE dataset_id = %s
+        """
+
+        result = hook.get_first(query, parameters=(self.dataset_id,))
+
+        if not result:
+            self.log.warning(f"No freshness data for {self.dataset_id}")
+            return False
+
+        age_minutes = result[1]
+        is_fresh = age_minutes <= self.max_age_minutes
+
+        if is_fresh:
+            self.log.info(f"Data is fresh ({age_minutes:.1f} minutes old)")
+        else:
+            self.log.info(f"Waiting for fresh data (currently {age_minutes:.1f} minutes old)")
+
+        return is_fresh
+```
+
+## References
+- Monte Carlo Data Observability Platform (freshness monitoring capabilities)
+- "Data Quality: The Accuracy Dimension" (Batini & Scannapieco, 2016)
+- Airflow Data Quality Checks Documentation
+- DBT Source Freshness: https://docs.getdbt.com/reference/resource-properties/freshness

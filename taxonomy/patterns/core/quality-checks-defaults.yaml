@@ -1,0 +1,647 @@
+---
+uid: pat-quality-checks-defaults
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [data-quality, validation, monitoring, governance]
+---
+
+# Quality Checks Defaults
+
+## Intent
+Establish baseline data quality checks that should be applied to all datasets, catching common data issues early and ensuring minimum quality standards.
+
+## Context
+- Data quality issues propagate through pipelines, degrading trust
+- Manual quality checking is inconsistent and error-prone
+- Different teams use different quality standards
+- Quality checks must balance coverage with performance
+- Need to detect issues before they impact downstream consumers
+
+## Problem
+What baseline quality checks should be applied to all datasets to catch common data issues without requiring custom validation logic for every table?
+
+## Forces
+- **Coverage vs. Performance**: More checks increase safety but add latency
+- **False Positives**: Overly strict checks may flag valid data
+- **Context Dependency**: Some checks require domain knowledge
+- **Alert Fatigue**: Too many alerts reduce responsiveness
+- **Remediation**: Checks must be actionable and provide clear guidance
+
+## Solution
+Define a standard set of quality checks organized by type: schema, completeness, consistency, validity, and freshness.
+
+### Quality Check Categories
+
+**1. Schema Validation**
+```yaml
+quality_checks:
+  schema:
+    - id: chk-schema-match
+      type: schema_conformance
+      description: Data must match registered schema
+      severity: error
+      action: reject
+
+    - id: chk-required-columns
+      type: column_presence
+      description: Required columns must exist
+      severity: error
+      columns: [id, created_at, updated_at]
+
+    - id: chk-data-types
+      type: type_validation
+      description: Columns must have correct data types
+      severity: error
+      strict_mode: true
+```
+
+**2. Completeness Checks**
+```yaml
+quality_checks:
+  completeness:
+    - id: chk-null-primary-key
+      type: null_check
+      description: Primary key must not be null
+      severity: error
+      columns: [id]
+      null_threshold: 0.0
+
+    - id: chk-null-critical-columns
+      type: null_check
+      description: Critical columns should have minimal nulls
+      severity: warning
+      columns: [customer_id, amount, timestamp]
+      null_threshold: 0.05  # Warn if >5% null
+
+    - id: chk-empty-strings
+      type: empty_string_check
+      description: String columns should not be empty
+      severity: warning
+      columns: [name, email]
+      empty_threshold: 0.02
+```
+
+**3. Uniqueness Checks**
+```yaml
+quality_checks:
+  uniqueness:
+    - id: chk-unique-id
+      type: unique_key
+      description: ID column must be unique
+      severity: error
+      columns: [id]
+      duplicate_threshold: 0.0
+
+    - id: chk-unique-business-key
+      type: unique_composite
+      description: Business key must be unique
+      severity: error
+      columns: [customer_id, order_date, line_number]
+```
+
+**4. Validity Checks**
+```yaml
+quality_checks:
+  validity:
+    - id: chk-email-format
+      type: regex
+      description: Email must match valid format
+      severity: warning
+      column: email
+      pattern: "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$"
+
+    - id: chk-positive-amounts
+      type: range
+      description: Amount must be positive
+      severity: error
+      column: amount
+      min: 0
+      max: null
+
+    - id: chk-valid-status
+      type: allowed_values
+      description: Status must be from allowed set
+      severity: error
+      column: status
+      allowed_values: [pending, completed, cancelled, failed]
+
+    - id: chk-date-range
+      type: range
+      description: Dates must be within reasonable range
+      severity: error
+      column: order_date
+      min: "2020-01-01"
+      max: "2030-12-31"
+```
+
+**5. Consistency Checks**
+```yaml
+quality_checks:
+  consistency:
+    - id: chk-referential-integrity
+      type: foreign_key
+      description: Foreign keys must exist in parent table
+      severity: error
+      column: customer_id
+      reference_table: customers
+      reference_column: id
+
+    - id: chk-logical-consistency
+      type: expression
+      description: Discount cannot exceed total amount
+      severity: error
+      expression: "discount_amount <= total_amount"
+
+    - id: chk-temporal-consistency
+      type: expression
+      description: Updated timestamp must be >= created timestamp
+      severity: error
+      expression: "updated_at >= created_at"
+```
+
+**6. Freshness Checks**
+```yaml
+quality_checks:
+  freshness:
+    - id: chk-data-freshness
+      type: max_age
+      description: Data must be updated recently
+      severity: warning
+      column: updated_at
+      max_age_hours: 24
+
+    - id: chk-partition-freshness
+      type: partition_age
+      description: Latest partition must be recent
+      severity: error
+      partition_column: dt
+      max_age_hours: 6
+```
+
+## Structure
+
+### Quality Framework Configuration
+```yaml
+data_quality:
+  framework: great_expectations  # or deequ, soda, custom
+
+  default_checks:
+    enabled: true
+    severity_levels: [error, warning, info]
+
+    # Apply to all tables
+    global_checks:
+      - schema_conformance
+      - null_check_primary_key
+      - data_freshness
+
+    # Apply based on table criticality
+    conditional_checks:
+      critical_tables:
+        checks:
+          - referential_integrity
+          - unique_business_key
+          - row_count_stability
+        alert_threshold: 1  # Alert on first failure
+
+      standard_tables:
+        checks:
+          - schema_conformance
+          - null_check_critical_columns
+        alert_threshold: 10
+
+  validation_mode:
+    on_write: true   # Validate during ingestion
+    on_read: false   # Skip validation on reads (performance)
+    on_schedule: true  # Periodic validation
+
+  failure_handling:
+    error_severity:
+      action: reject
+      dlq_table: data_quality_errors
+
+    warning_severity:
+      action: log
+      notification: slack
+
+    info_severity:
+      action: log
+```
+
+### Pipeline Integration
+```yaml
+pipelines:
+  - id: pip-ingest-orders
+    stages:
+      - id: stg-validate-quality
+        quality_checks:
+          # Schema checks
+          - check: schema_match
+            schema_registry: orders_schema_v2
+
+          # Completeness
+          - check: null_rate
+            columns: [order_id, customer_id, amount]
+            max_null_rate: 0.0
+
+          # Uniqueness
+          - check: duplicate_rate
+            columns: [order_id]
+            max_duplicate_rate: 0.0
+
+          # Validity
+          - check: value_range
+            column: amount
+            min: 0
+            max: 1000000
+
+          - check: allowed_values
+            column: status
+            values: [pending, confirmed, shipped, delivered, cancelled]
+
+          # Freshness
+          - check: max_age
+            column: order_timestamp
+            max_hours: 24
+
+        on_failure:
+          severity_error: reject_batch
+          severity_warning: log_and_continue
+
+      - id: stg-transform
+        # ... transformation logic ...
+
+      - id: stg-validate-output
+        quality_checks:
+          - check: row_count_comparison
+            expected_ratio: 1.0
+            tolerance: 0.05  # ±5%
+            compare_to: stg-validate-quality.row_count
+```
+
+## Consequences
+
+### Benefits
+- **Early Detection**: Catch issues at ingestion before propagation
+- **Standardization**: Consistent quality standards across organization
+- **Reduced Incidents**: Prevent bad data from reaching production
+- **Trust Building**: Systematic validation increases confidence
+- **Documentation**: Checks serve as implicit documentation
+
+### Drawbacks
+- **Performance Overhead**: Validation adds latency (typically 5-20%)
+- **False Positives**: Strict checks may flag legitimate edge cases
+- **Maintenance Burden**: Check configurations require updates
+- **Alert Fatigue**: Too many warnings reduce effectiveness
+- **Complexity**: Sophisticated checks require tuning
+
+## Applicability
+
+**Use when**:
+- Data comes from external or untrusted sources
+- Downstream consumers require quality guarantees
+- Regulatory compliance requires validation (SOX, GDPR)
+- Data quality incidents are costly or frequent
+- Building production data pipelines
+
+**Avoid when**:
+- Exploratory data analysis or ad-hoc queries
+- Performance constraints are strict (<1% overhead allowed)
+- Data is internal and well-controlled
+- Validation logic is highly domain-specific
+
+## Required Traits
+- **Quality Framework**: Great Expectations, Deequ, Soda, or custom
+- **Monitoring**: Track check failures and trends over time
+- **Alerting**: Notify on quality degradation
+- **Remediation**: Clear guidance on fixing failures
+
+## Related Patterns
+- **Complements**: `pat-schema-enforcement`, `pat-data-observability`
+- **Requires**: `pat-data-catalog`, `pat-metadata-management`
+- **Enables**: `pat-data-contract`, `pat-sla-monitoring`
+- **Part of**: Data governance framework
+
+## Tradeoffs
+
+| Aspect | Comprehensive Checks | Minimal Checks |
+|--------|---------------------|----------------|
+| Data Quality | Higher | Lower |
+| Performance Impact | Higher (10-20% overhead) | Lower (1-5% overhead) |
+| False Positives | More frequent | Less frequent |
+| Incident Prevention | Better | Worse |
+| Maintenance Effort | Higher | Lower |
+
+## Checks
+```yaml
+checks:
+  - id: meta-chk-checks-exist
+    type: configuration
+    description: Pipelines must define quality checks
+    severity: warning
+    condition: environment == 'production'
+
+  - id: meta-chk-error-handling
+    type: configuration
+    description: Error severity checks must have failure action
+    severity: error
+
+  - id: meta-chk-freshness-monitored
+    type: presence
+    description: Critical tables should have freshness checks
+    severity: warning
+    condition: table.criticality == 'critical'
+```
+
+## Metrics to Watch
+- `quality_checks_total` (counter) - by check type, severity
+- `quality_check_failures_total` (counter) - by check, table
+- `quality_check_duration_ms` (histogram)
+- `data_quality_score` (gauge) - % of checks passing
+- `null_rate_by_column` (gauge)
+- `duplicate_rate_by_table` (gauge)
+- `freshness_lag_hours` (gauge)
+
+## Known Uses
+- **API Ingestion**: Validate JSON payloads for required fields, types, formats
+- **Database CDC**: Check referential integrity, null rates, duplicates
+- **File Uploads**: Validate CSV headers, row counts, data types
+- **Streaming**: Continuous validation of event streams
+
+## Implementation Examples
+
+### Great Expectations
+```python
+import great_expectations as ge
+from great_expectations.dataset import SparkDFDataset
+
+def validate_orders(df):
+    """
+    Apply default quality checks to orders dataset
+    """
+    ge_df = SparkDFDataset(df)
+
+    # Schema checks
+    ge_df.expect_table_columns_to_match_ordered_list([
+        "order_id", "customer_id", "amount", "status", "order_timestamp"
+    ])
+
+    # Completeness
+    ge_df.expect_column_values_to_not_be_null("order_id")
+    ge_df.expect_column_values_to_not_be_null("customer_id")
+    ge_df.expect_column_values_to_not_be_null("amount")
+
+    # Uniqueness
+    ge_df.expect_column_values_to_be_unique("order_id")
+
+    # Validity
+    ge_df.expect_column_values_to_be_between("amount", min_value=0, max_value=1000000)
+    ge_df.expect_column_values_to_be_in_set("status", ["pending", "confirmed", "cancelled"])
+
+    # Type validation
+    ge_df.expect_column_values_to_be_of_type("order_id", "StringType")
+    ge_df.expect_column_values_to_be_of_type("amount", "DecimalType")
+
+    # Validate and return results
+    validation_result = ge_df.validate()
+
+    if not validation_result.success:
+        print(f"Validation failed: {validation_result.statistics['unsuccessful_expectations']}")
+        for failure in validation_result.results:
+            if not failure.success:
+                print(f"  - {failure.expectation_config.expectation_type}: {failure.result}")
+
+    return validation_result
+```
+
+### AWS Deequ
+```python
+from pyspark.sql import SparkSession
+from pydeequ.checks import Check, CheckLevel
+from pydeequ.verification import VerificationSuite, VerificationResult
+
+spark = SparkSession.builder.appName("deequ-validation").getOrCreate()
+
+orders_df = spark.read.table("bronze.orders")
+
+check = Check(spark, CheckLevel.Error, "Orders Quality Checks")
+
+verification_result = VerificationSuite(spark) \
+    .onData(orders_df) \
+    .addCheck(
+        check
+            .hasSize(lambda x: x > 0)  # Not empty
+            .isComplete("order_id")    # No nulls
+            .isUnique("order_id")      # No duplicates
+            .isComplete("customer_id")
+            .isPositive("amount")      # > 0
+            .isContainedIn("status", ["pending", "confirmed", "cancelled"])
+    ) \
+    .run()
+
+# Check results
+if verification_result.status == "Success":
+    print("All quality checks passed")
+else:
+    print("Quality check failures:")
+    for check_result in VerificationResult.checkResultsAsDataFrame(spark, verification_result).collect():
+        print(f"  {check_result}")
+```
+
+### Soda SQL
+```yaml
+# checks/orders.yml
+table_name: orders
+metrics:
+  - row_count
+  - missing_count
+  - duplicate_count
+  - freshness
+
+tests:
+  # Completeness
+  - missing_count(order_id) == 0
+  - missing_count(customer_id) == 0
+  - missing_count(amount) == 0
+  - missing_percent(email) < 5
+
+  # Uniqueness
+  - duplicate_count(order_id) == 0
+
+  # Validity
+  - min(amount) >= 0
+  - max(amount) <= 1000000
+  - invalid_percent(email) < 1:
+      valid_format: email
+
+  # Freshness
+  - freshness(order_timestamp) < 24h
+
+  # Row count stability
+  - row_count > 1000
+  - row_count anomaly score < 5
+
+columns:
+  order_id:
+    tests:
+      - not_null
+      - unique
+
+  amount:
+    tests:
+      - not_null
+      - min >= 0
+
+  status:
+    tests:
+      - not_null
+      - allowed_values: [pending, confirmed, shipped, delivered, cancelled]
+```
+
+### Custom Validation Function
+```python
+from pyspark.sql import DataFrame
+from pyspark.sql.functions import col, count, sum as _sum, when, max as _max
+
+def validate_default_checks(df: DataFrame, table_name: str) -> dict:
+    """
+    Apply standard quality checks to any DataFrame
+    Returns dict with check results
+    """
+    total_rows = df.count()
+    results = {"table": table_name, "total_rows": total_rows, "checks": []}
+
+    # Completeness checks
+    for column in df.columns:
+        null_count = df.filter(col(column).isNull()).count()
+        null_rate = null_count / total_rows if total_rows > 0 else 0
+
+        results["checks"].append({
+            "check": "null_rate",
+            "column": column,
+            "null_count": null_count,
+            "null_rate": null_rate,
+            "passed": null_rate < 0.05  # 5% threshold
+        })
+
+    # Uniqueness check (if 'id' column exists)
+    if "id" in df.columns:
+        distinct_count = df.select("id").distinct().count()
+        duplicate_count = total_rows - distinct_count
+        duplicate_rate = duplicate_count / total_rows if total_rows > 0 else 0
+
+        results["checks"].append({
+            "check": "duplicate_rate",
+            "column": "id",
+            "duplicate_count": duplicate_count,
+            "duplicate_rate": duplicate_rate,
+            "passed": duplicate_rate == 0
+        })
+
+    # Freshness check (if timestamp column exists)
+    timestamp_cols = [c for c in df.columns if 'timestamp' in c.lower() or c in ['created_at', 'updated_at']]
+    if timestamp_cols:
+        max_timestamp = df.select(_max(col(timestamp_cols[0]))).collect()[0][0]
+        if max_timestamp:
+            from datetime import datetime, timedelta
+            age_hours = (datetime.now() - max_timestamp).total_seconds() / 3600
+
+            results["checks"].append({
+                "check": "freshness",
+                "column": timestamp_cols[0],
+                "max_timestamp": str(max_timestamp),
+                "age_hours": age_hours,
+                "passed": age_hours < 24
+            })
+
+    # Summary
+    results["passed_checks"] = sum(1 for c in results["checks"] if c["passed"])
+    results["failed_checks"] = len(results["checks"]) - results["passed_checks"]
+    results["success"] = results["failed_checks"] == 0
+
+    return results
+
+# Usage
+validation_results = validate_default_checks(orders_df, "orders")
+print(f"Validation: {validation_results['passed_checks']}/{len(validation_results['checks'])} passed")
+```
+
+### Airflow Data Quality Operator
+```python
+from airflow import DAG
+from airflow.providers.common.sql.operators.sql import SQLCheckOperator
+
+with DAG('orders_pipeline', schedule_interval='@hourly') as dag:
+
+    # Check row count
+    check_row_count = SQLCheckOperator(
+        task_id='check_row_count',
+        conn_id='warehouse',
+        sql="SELECT COUNT(*) > 1000 FROM orders WHERE dt = '{{ ds }}'"
+    )
+
+    # Check nulls in critical columns
+    check_nulls = SQLCheckOperator(
+        task_id='check_nulls',
+        conn_id='warehouse',
+        sql="""
+            SELECT
+                SUM(CASE WHEN order_id IS NULL THEN 1 ELSE 0 END) = 0 AND
+                SUM(CASE WHEN customer_id IS NULL THEN 1 ELSE 0 END) = 0 AND
+                SUM(CASE WHEN amount IS NULL THEN 1 ELSE 0 END) = 0
+            FROM orders
+            WHERE dt = '{{ ds }}'
+        """
+    )
+
+    # Check duplicates
+    check_duplicates = SQLCheckOperator(
+        task_id='check_duplicates',
+        conn_id='warehouse',
+        sql="""
+            SELECT COUNT(*) = COUNT(DISTINCT order_id)
+            FROM orders
+            WHERE dt = '{{ ds }}'
+        """
+    )
+```
+
+### Quality Dashboard Query
+```sql
+-- Daily quality metrics dashboard
+WITH quality_metrics AS (
+    SELECT
+        dt,
+        COUNT(*) as total_rows,
+        COUNT(DISTINCT order_id) as unique_orders,
+        SUM(CASE WHEN order_id IS NULL THEN 1 ELSE 0 END) as null_order_ids,
+        SUM(CASE WHEN amount < 0 THEN 1 ELSE 0 END) as negative_amounts,
+        MAX(order_timestamp) as latest_order,
+        CURRENT_TIMESTAMP() - MAX(order_timestamp) as data_age
+    FROM orders
+    WHERE dt >= CURRENT_DATE() - INTERVAL 7 DAYS
+    GROUP BY dt
+)
+
+SELECT
+    dt,
+    total_rows,
+    unique_orders,
+    (total_rows - unique_orders) as duplicates,
+    ROUND(100.0 * null_order_ids / total_rows, 2) as null_rate_pct,
+    ROUND(100.0 * negative_amounts / total_rows, 2) as invalid_amount_pct,
+    latest_order,
+    EXTRACT(HOUR FROM data_age) as freshness_hours
+FROM quality_metrics
+ORDER BY dt DESC;
+```
+
+## References
+- Great Expectations: Data Quality Framework
+- AWS Deequ: Unit Tests for Data
+- Soda: Data Quality Testing
+- Apache Griffin: Big Data Quality Solution
+- Google Cloud: Data Quality Best Practices

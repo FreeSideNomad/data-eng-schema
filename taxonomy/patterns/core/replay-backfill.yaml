@@ -1,0 +1,294 @@
+---
+uid: pat-replay-backfill
+version: 0.1.0
+status: draft
+maturity: intermediate
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [recovery, reprocessing, orchestration, data-migration]
+---
+
+# Replay and Backfill
+
+## Intent
+Reprocess historical data to populate new tables, fix data quality issues, or recover from pipeline failures while maintaining data consistency.
+
+## Context
+- New features require historical data in new formats
+- Data quality issues discovered in production need correction
+- Pipeline failures leave gaps in processed data
+- Schema evolution requires reprocessing with new logic
+
+## Problem
+How do we safely reprocess large volumes of historical data without:
+- Impacting production pipelines
+- Creating duplicate or inconsistent data
+- Overwhelming system resources
+- Breaking downstream consumers
+
+## Forces
+- **Data Volume**: Backfills may process TBs-PBs of historical data
+- **Resource Contention**: Backfill jobs compete with production workloads
+- **Idempotency**: Reprocessing must produce identical results
+- **Downstream Impact**: Consumers may see duplicate or out-of-order data
+- **Time Constraints**: Backfills must complete within business windows
+
+## Solution
+Implement controlled, idempotent reprocessing with isolation from production pipelines.
+
+### Replay Strategies
+
+**1. Time-Range Replay**
+```yaml
+backfill_job:
+  type: time_range_replay
+  source: raw_events_table
+  start_date: 2024-01-01
+  end_date: 2024-01-31
+  increment: daily  # Process one day at a time
+  concurrency: 5    # Parallel date partitions
+```
+
+**2. Event ID Range Replay**
+```yaml
+backfill_job:
+  type: id_range_replay
+  source: kafka_topic_orders
+  start_offset: 1000000
+  end_offset: 2000000
+  batch_size: 10000
+  checkpoint_interval: 100000
+```
+
+**3. Incremental Backfill**
+```yaml
+backfill_job:
+  type: incremental
+  source: transactions_table
+  watermark_column: processed_at
+  last_processed: SELECT MAX(processed_at) FROM target_table
+  lookback_window: 1 hour  # Overlap for safety
+```
+
+## Structure
+
+### Isolated Backfill Pipeline
+```yaml
+pipelines:
+  - id: pip-orders-backfill-202410
+    mode: batch
+    isolation:
+      resource_pool: backfill_pool  # Separate from production
+      priority: low
+      max_parallelism: 50
+
+    source:
+      table: raw_orders
+      partition_filter: date >= '2024-10-01' AND date < '2024-11-01'
+
+    processing:
+      idempotency_key: [order_id, event_timestamp]
+      deduplication: true
+      use_logic_version: v2  # New transformation logic
+
+    target:
+      table: orders_silver
+      mode: overwrite_partitions  # or append_idempotent
+      partitions: [date]
+
+    checkpointing:
+      enabled: true
+      table: backfill_checkpoints
+      frequency: per_partition
+```
+
+### Backfill Orchestration
+```yaml
+orchestration:
+  type: airflow_dag
+  schedule: manual  # Triggered manually
+
+  tasks:
+    - id: validate_source_data
+      type: data_quality_check
+      fail_on_issues: true
+
+    - id: backfill_batch_1
+      type: spark_job
+      date_range: [2024-01-01, 2024-01-15]
+      depends_on: [validate_source_data]
+
+    - id: backfill_batch_2
+      type: spark_job
+      date_range: [2024-01-16, 2024-01-31]
+      depends_on: [validate_source_data]
+
+    - id: validate_output
+      type: data_quality_check
+      compare_with: production
+      threshold: 0.01  # 1% difference acceptable
+      depends_on: [backfill_batch_1, backfill_batch_2]
+
+    - id: swap_tables
+      type: table_swap
+      strategy: atomic_rename
+      depends_on: [validate_output]
+```
+
+## Consequences
+
+### Benefits
+- **Data Consistency**: Fix historical data quality issues systematically
+- **Feature Enablement**: Populate new tables for new features
+- **Recovery**: Recover from pipeline failures or data loss
+- **Testing**: Validate new logic on historical data before production
+
+### Drawbacks
+- **Resource Intensive**: Large backfills consume significant compute/storage
+- **Complexity**: Orchestration and checkpointing add operational overhead
+- **Dual Maintenance**: May need to run old and new pipelines in parallel
+- **Downstream Coordination**: Consumers need to handle reprocessed data
+
+## Applicability
+
+**Use when**:
+- New transformations require historical data
+- Data quality issues affect historical data
+- Pipeline failures created data gaps
+- Migrating to new data platform or schema
+
+**Avoid when**:
+- Historical data is append-only and never needs changes
+- Cost of backfill exceeds value of corrected data
+- Cannot isolate backfill from production workloads
+
+## Required Traits
+- **Idempotent Processing**: Reprocessing produces identical results (`pat-idempotent`)
+- **Partitioned Data**: Source data partitioned for incremental processing
+- **Checkpointing**: Track progress to resume on failure
+- **Resource Isolation**: Separate compute pool for backfills
+
+## Related Patterns
+- **Requires**: `pat-idempotent`, `pat-partitioning-strategies`
+- **Complements**: `pat-data-migration`, `pat-blue-green-deployment`
+- **Alternative**: `pat-change-data-capture` (for incremental updates instead of full replay)
+
+## Tradeoffs
+
+| Aspect | Full Replay | Incremental Backfill | Event Replay |
+|--------|------------|---------------------|--------------|
+| Completeness | 100% | May miss some records | 100% |
+| Speed | Slowest | Fastest | Medium |
+| Resource Use | Highest | Lowest | Medium |
+| Idempotency | Easy (overwrite) | Complex (merge logic) | Medium |
+| Use Case | Schema change | Gap fill | Event sourcing |
+
+## Checks
+```yaml
+checks:
+  - id: chk-backfill-idempotency
+    type: validation
+    description: Backfill jobs must be idempotent
+    severity: error
+
+  - id: chk-resource-isolation
+    type: configuration
+    description: Backfills must use isolated resource pool
+    severity: warning
+
+  - id: chk-checkpoint-enabled
+    type: presence
+    description: Long-running backfills must have checkpointing
+    severity: warning
+
+  - id: chk-validation-before-swap
+    type: orchestration
+    description: Validate output before swapping tables
+    severity: error
+```
+
+## Metrics to Watch
+- `backfill_progress_percent` (gauge)
+- `backfill_records_processed_total` (counter)
+- `backfill_duration_seconds` (histogram)
+- `backfill_failures_total` (counter)
+- `output_diff_percent` (gauge) - Difference from expected
+
+## Known Uses
+- **GDPR Erasure**: Backfill all tables to remove deleted user data
+- **New Feature**: Populate recommendation table from historical interactions
+- **Bug Fix**: Reprocess revenue metrics with corrected calculation
+- **Platform Migration**: Backfill Parquet data from legacy CSV files
+
+## Implementation Examples
+
+### Spark Backfill with Checkpointing
+```python
+from pyspark.sql import SparkSession
+from datetime import datetime, timedelta
+
+def backfill_date_range(start_date, end_date):
+    spark = SparkSession.builder.appName("backfill").getOrCreate()
+
+    current = start_date
+    while current <= end_date:
+        date_str = current.strftime("%Y-%m-%d")
+
+        # Check if already processed
+        checkpoint = spark.read.table("backfill_checkpoints") \
+            .filter(f"date = '{date_str}' AND status = 'completed'")
+
+        if checkpoint.count() == 0:
+            print(f"Processing {date_str}")
+
+            # Read source partition
+            df = spark.read.table("raw_events") \
+                .filter(f"date = '{date_str}'")
+
+            # Apply transformations (idempotent)
+            processed = transform_v2(df)
+
+            # Write to target (overwrite partition)
+            processed.write \
+                .mode("overwrite") \
+                .partitionBy("date") \
+                .saveAsTable("events_silver", partition=date_str)
+
+            # Checkpoint
+            spark.sql(f"""
+                INSERT INTO backfill_checkpoints VALUES
+                ('{date_str}', '{datetime.now()}', 'completed', {df.count()})
+            """)
+        else:
+            print(f"Skipping {date_str} (already processed)")
+
+        current += timedelta(days=1)
+```
+
+### Airflow Backfill DAG
+```python
+from airflow import DAG
+from airflow.operators.spark_submit_operator import SparkSubmitOperator
+from datetime import datetime
+
+with DAG('orders_backfill', start_date=datetime(2024, 1, 1)) as dag:
+    backfill = SparkSubmitOperator(
+        task_id='backfill',
+        application='backfill.py',
+        conf={
+            'spark.sql.adaptive.enabled': 'true',
+            'spark.dynamicAllocation.enabled': 'true',
+            'spark.executor.instances': '50'
+        },
+        application_args=[
+            '--start-date', '{{ ds }}',
+            '--end-date', '{{ next_ds }}',
+            '--target-table', 'orders_silver'
+        ]
+    )
+```
+
+## References
+- Databricks: Best Practices for Backfilling Data
+- AWS: Reprocessing Data in Data Pipelines
+- Martin Kleppmann: Event Sourcing and Stream Processing

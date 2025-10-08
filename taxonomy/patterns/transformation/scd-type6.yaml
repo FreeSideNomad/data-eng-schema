@@ -1,0 +1,395 @@
+---
+uid: pat-scd-type6
+name: SCD Type 6 (Hybrid - Current and Historical)
+category: transformation
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Combine Type 1 (overwrite) and Type 2 (history tracking) approaches by storing both current values and historical records, enabling simplified queries while preserving audit trails.
+
+context: |
+  Business users need to analyze data using current dimension attributes (e.g., "current customer tier") without complex time-range joins, but compliance and analytics also require complete historical context. Pure Type 1 loses history; pure Type 2 complicates queries.
+
+problem: |
+  Type 2 SCD provides complete history but requires complex time-range joins to use current values. Type 1 provides simple queries but loses history. Users want both: simple access to current values and ability to reconstruct historical context.
+
+forces:
+  - Queries using current attributes should be simple (no time-range joins).
+  - Historical analysis requires preserved audit trails.
+  - Storage cost is acceptable for hybrid approach.
+  - Some attributes need current values only, others need history.
+  - Maintaining two copies (current + historical) adds complexity.
+
+solution: |
+  Store both current and historical values in each dimension row:
+
+  **Hybrid Approach (Type 1 + Type 2 + Type 3)**:
+  - Type 1: Overwrite current columns when values change.
+  - Type 2: Create new historical rows with effective dates.
+  - Type 3: Store previous value in dedicated column (optional).
+
+  **Schema**:
+  ```sql
+  CREATE TABLE dim_customer (
+    customer_key BIGINT PRIMARY KEY,          -- Surrogate key
+    customer_id STRING,                        -- Natural key
+    name STRING,                               -- Historical value
+    current_name STRING,                       -- Current value (Type 1)
+    email STRING,                              -- Historical value
+    current_email STRING,                      -- Current value (Type 1)
+    customer_tier STRING,                      -- Historical value
+    current_customer_tier STRING,              -- Current value (Type 1)
+    previous_customer_tier STRING,             -- Previous value (Type 3)
+    effective_from DATE,                       -- Type 2
+    effective_to DATE,                         -- Type 2
+    is_current BOOLEAN                         -- Type 2
+  );
+  ```
+
+  **Implementation** (Type 6 Update Process):
+  ```python
+  from delta.tables import DeltaTable
+  from pyspark.sql.functions import col, current_date, lit
+
+  # Step 1: Expire current rows (Type 2)
+  dim_table = DeltaTable.forName(spark, "dim_customer")
+
+  dim_table.alias("target").merge(
+      df_changes.alias("source"),
+      """target.customer_id = source.customer_id
+         AND target.is_current = true"""
+  ).whenMatchedUpdate(
+      set={
+          "effective_to": current_date(),
+          "is_current": lit(False)
+      }
+  ).execute()
+
+  # Step 2: Insert new historical row (Type 2)
+  df_new_rows = df_changes.withColumn("effective_from", current_date()) \
+      .withColumn("effective_to", lit(None).cast("date")) \
+      .withColumn("is_current", lit(True))
+
+  df_new_rows.write.format("delta").mode("append").saveAsTable("dim_customer")
+
+  # Step 3: Update current columns in ALL rows for this customer (Type 1)
+  dim_table.alias("target").merge(
+      df_changes.select("customer_id", "name", "email", "customer_tier").alias("source"),
+      "target.customer_id = source.customer_id"
+  ).whenMatchedUpdate(
+      set={
+          "current_name": "source.name",
+          "current_email": "source.email",
+          "current_customer_tier": "source.customer_tier"
+      }
+  ).execute()
+  ```
+
+  **Query Pattern** (using current values):
+  ```sql
+  -- Simple join with current values (no time-range needed)
+  SELECT
+    f.order_id,
+    f.order_date,
+    d.current_customer_name,
+    d.current_customer_tier  -- Always reflects current state
+  FROM fact_orders f
+  JOIN dim_customer d
+    ON f.customer_id = d.customer_id
+   AND d.is_current = true;
+  ```
+
+  **Query Pattern** (historical analysis):
+  ```sql
+  -- Point-in-time query using historical values
+  SELECT
+    f.order_id,
+    f.order_date,
+    d.customer_name,         -- Historical name at time of order
+    d.customer_tier          -- Historical tier at time of order
+  FROM fact_orders f
+  JOIN dim_customer d
+    ON f.customer_id = d.customer_id
+   AND f.order_date BETWEEN d.effective_from AND COALESCE(d.effective_to, '9999-12-31');
+  ```
+
+structure:
+  - Input: Changed dimension records from source.
+  - Comparison: Detect changes by comparing with current row.
+  - Type 2 Update: Expire current row, insert new historical row.
+  - Type 1 Update: Overwrite current_* columns in all rows for this key.
+  - Type 3 Update: Optionally store previous value in dedicated column.
+  - Output: Dimension with current and historical context.
+
+consequences:
+  benefits:
+    - Simple queries for current values (no time-range joins).
+    - Complete historical audit trail (Type 2 rows).
+    - Can answer both "current state" and "point-in-time" questions.
+    - Previous value available for "before/after" analysis (Type 3).
+    - Flexible: choose Type 1 or Type 2 pattern based on query needs.
+  drawbacks:
+    - Higher storage cost (duplicate current values in all rows).
+    - Complex update logic (three-step process: expire, insert, update current).
+    - Potential inconsistency if updates fail partially.
+    - More columns to maintain (current_*, previous_*).
+    - Requires careful transaction management.
+
+applicability:
+  use_when:
+    - Need both current-state queries and historical analysis.
+    - Query simplicity is critical for BI users (avoid time-range joins).
+    - Compliance requires audit trails but reports use current values.
+    - Attributes change frequently (customer tier, status, segment).
+    - Storage cost acceptable for duplicated current values.
+  avoid_when:
+    - Only current values needed (use Type 1).
+    - Only historical values needed (use Type 2).
+    - Storage constraints prohibit duplicate columns.
+    - Update complexity is prohibitive (limited transaction support).
+
+tradeoffs:
+  - storage: High (Type 2 rows + duplicated current columns).
+  - query_complexity: Low for current, Medium for historical.
+  - historical_accuracy: High (full Type 2 audit trail).
+  - write_complexity: High (three-step update process).
+  - query_performance: High for current, Medium for historical.
+
+required_traits:
+  - trait-idempotent
+  - trait-deterministic
+
+must_have_checks:
+  - chk-scd-single-current-row
+  - chk-current-columns-consistency
+  - chk-type2-no-gaps
+
+metrics_to_watch:
+  - dimension_row_count
+  - current_value_update_duration
+  - type2_row_insert_count
+  - inconsistent_current_values_count
+  - storage_size_mb
+
+known_uses:
+  - context: Financial services tracking customer credit tier (changes monthly).
+    outcome: Type 6 enabled simple BI dashboards using current_tier; compliance audits used historical tier records.
+  - context: Telecom tracking subscriber plan changes (frequent upgrades/downgrades).
+    outcome: Current plan available for operational queries without joins; full history preserved for churn analysis.
+  - context: E-commerce tracking customer loyalty status (bronze/silver/gold).
+    outcome: Marketing dashboards used current_status for segmentation; analytics used historical records for behavior analysis.
+
+related_patterns:
+  - uid: pat-scd-type1
+    relationship: combines_with
+  - uid: pat-scd-type2
+    relationship: combines_with
+  - uid: pat-merge-upsert
+    relationship: implements_logic
+
+implementation_notes:
+  delta_lake:
+    - Use multi-statement transactions for atomic updates.
+    - Enable Change Data Feed to track Type 1 overwrites.
+    - Use `OPTIMIZE` to compact files after updates.
+  spark:
+    - Implement as three-step process (expire, insert, update current).
+    - Use `.cache()` for intermediate results if reused.
+    - Consider partitioning by is_current for query performance.
+  best_practices:
+    - Wrap all three steps in transaction (if supported).
+    - Validate current_* consistency after updates.
+    - Index is_current column for performance.
+    - Document which columns use Type 1 vs. Type 2 semantics.
+    - Monitor storage growth (Type 2 rows + current columns).
+    - Consider archiving old Type 2 rows if history window limited.
+
+antipatterns:
+  - "Updating current_* columns only in current row (breaks Type 6 semantics)."
+  - "Not using transactions (risk of inconsistent state)."
+  - "Forgetting to expire current row before inserting new (duplicate current rows)."
+  - "Using Type 6 when Type 1 or Type 2 alone is sufficient (unnecessary complexity)."
+  - "No validation of current_* consistency across all rows for same natural key."
+
+examples:
+  - name: "Customer Tier Type 6 Update"
+    description: |
+      Update customer tier using Type 6 (current + historical).
+    code: |
+      from delta.tables import DeltaTable
+      from pyspark.sql.functions import col, current_date, lit
+
+      dim_customer = DeltaTable.forName(spark, "dim_customer")
+
+      # Step 1: Expire current rows (Type 2)
+      dim_customer.alias("target").merge(
+          df_tier_changes.alias("source"),
+          "target.customer_id = source.customer_id AND target.is_current = true"
+      ).whenMatchedUpdate(
+          set={
+              "effective_to": current_date(),
+              "is_current": lit(False)
+          }
+      ).execute()
+
+      # Step 2: Insert new historical row (Type 2)
+      df_new_rows = df_tier_changes.select(
+          col("customer_id"),
+          col("name"),
+          col("name").alias("current_name"),
+          col("email"),
+          col("email").alias("current_email"),
+          col("customer_tier"),
+          col("customer_tier").alias("current_customer_tier"),
+          current_date().alias("effective_from"),
+          lit(None).cast("date").alias("effective_to"),
+          lit(True).alias("is_current")
+      )
+      df_new_rows.write.format("delta").mode("append").saveAsTable("dim_customer")
+
+      # Step 3: Update current_* in ALL rows (Type 1)
+      dim_customer.alias("target").merge(
+          df_tier_changes.alias("source"),
+          "target.customer_id = source.customer_id"
+      ).whenMatchedUpdate(
+          set={
+              "current_name": "source.name",
+              "current_email": "source.email",
+              "current_customer_tier": "source.customer_tier"
+          }
+      ).execute()
+
+  - name: "Query Using Current Values"
+    description: |
+      Simple query using current values without time-range join.
+    code: |
+      SELECT
+        f.order_id,
+        f.order_date,
+        f.order_amount,
+        d.current_customer_name AS customer_name,
+        d.current_customer_tier AS customer_tier
+      FROM fact_orders f
+      JOIN dim_customer d
+        ON f.customer_id = d.customer_id
+       AND d.is_current = true;
+
+  - name: "Historical Point-in-Time Query"
+    description: |
+      Query historical values at time of transaction.
+    code: |
+      SELECT
+        f.order_id,
+        f.order_date,
+        f.order_amount,
+        d.customer_name,           -- Historical name
+        d.customer_tier,            -- Historical tier at order time
+        d.current_customer_tier     -- Current tier (for comparison)
+      FROM fact_orders f
+      JOIN dim_customer d
+        ON f.customer_id = d.customer_id
+       AND f.order_date BETWEEN d.effective_from
+           AND COALESCE(d.effective_to, '9999-12-31');
+
+  - name: "Type 3 with Previous Value"
+    description: |
+      Track previous value for before/after analysis.
+    code: |
+      -- Update with previous value tracking (Type 3 component)
+      UPDATE dim_customer
+      SET
+        previous_customer_tier = current_customer_tier,
+        current_customer_tier = :new_tier,
+        last_updated = CURRENT_TIMESTAMP()
+      WHERE customer_id = :customer_id;
+
+      -- Query to analyze tier changes
+      SELECT
+        customer_id,
+        current_customer_name,
+        previous_customer_tier,
+        current_customer_tier,
+        CASE
+          WHEN previous_customer_tier < current_customer_tier THEN 'Upgraded'
+          WHEN previous_customer_tier > current_customer_tier THEN 'Downgraded'
+          ELSE 'Unchanged'
+        END AS tier_change
+      FROM dim_customer
+      WHERE is_current = true
+        AND previous_customer_tier IS NOT NULL;
+
+  - name: "Consistency Validation"
+    description: |
+      Validate current_* columns are consistent across all rows.
+    code: |
+      -- Check for inconsistent current values
+      SELECT
+        customer_id,
+        COUNT(DISTINCT current_customer_tier) AS tier_count
+      FROM dim_customer
+      GROUP BY customer_id
+      HAVING COUNT(DISTINCT current_customer_tier) > 1;
+
+      -- Should return 0 rows; if not, current_* update failed
+
+validation_rules:
+  - rule: "Verify current_* values are identical across all rows for same customer_id."
+  - rule: "Check only one is_current=true row per customer_id."
+  - rule: "Validate no gaps in effective_from/effective_to ranges."
+  - rule: "Ensure all current_* columns populated (no nulls unless allowed)."
+  - rule: "Confirm Type 2 history preserved (row count increases with changes)."
+
+implementation_variants:
+  type_6_full:
+    - "All historical columns + current_* columns + previous_* columns."
+    - "Maximum flexibility, highest storage cost."
+  type_6_selective:
+    - "Only frequently-changing columns get current_* treatment."
+    - "Stable columns (e.g., name) use Type 2 only."
+    - "Reduces storage, maintains query simplicity for key attributes."
+  type_6_with_type3:
+    - "Add previous_* columns for immediate before/after comparison."
+    - "Useful for change analysis dashboards."
+
+performance_optimization:
+  - "Partition by is_current for current-value queries."
+  - "Index customer_id and is_current for join performance."
+  - "Use materialized view for current rows only (if supported)."
+  - "Archive old Type 2 rows to separate table (if history window limited)."
+  - "Consider separate current dimension table (denormalized Type 1) if updates complex."
+
+comparison_table:
+  type_1:
+    storage: "Low"
+    query_simplicity: "Very High"
+    historical_access: "None"
+    use_case: "Current values only"
+  type_2:
+    storage: "Medium"
+    query_simplicity: "Low (time-range joins)"
+    historical_access: "Full"
+    use_case: "Historical analysis"
+  type_6:
+    storage: "High"
+    query_simplicity: "High (current), Medium (historical)"
+    historical_access: "Full"
+    use_case: "Both current and historical"
+
+references:
+  - title: "The Data Warehouse Toolkit"
+    author: "Ralph Kimball & Margy Ross"
+    year: 2013
+    url: "https://www.kimballgroup.com/"
+    relevance: "Discusses hybrid SCD approaches including Type 6."
+  - title: "Implementing Type 6 SCD in Modern Data Lakes"
+    author: "Databricks"
+    year: 2023
+    url: "https://www.databricks.com/blog/2023/04/14/implementing-scd-type-6-delta-lake.html"
+    relevance: "Best practices for Type 6 SCD with Delta Lake."
+  - title: "Advanced Dimensional Modeling Techniques"
+    author: "Ralph Kimball"
+    year: 2008
+    url: "https://www.kimballgroup.com/2008/08/slowly-changing-dimensions/"
+    relevance: "Comprehensive guide to all SCD types and when to combine them."

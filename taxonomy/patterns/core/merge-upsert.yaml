@@ -1,0 +1,113 @@
+---
+uid: pat-merge-upsert
+name: Merge/Upsert
+category: core
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Insert new records and update existing ones in a single operation based on a primary key, enabling incremental data loading without duplicates.
+
+context: |
+  Incremental data pipelines need to apply changes from source systems to target tables. Simply appending creates duplicates; truncate-and-reload is inefficient and loses history. Merge/upsert provides atomic insert-or-update semantics.
+
+problem: |
+  Without merge capabilities, incremental loads require complex logic: check if record exists, conditionally insert or update, handle concurrency. This is error-prone and can lead to lost updates or duplicates.
+
+forces:
+  - Source systems emit inserts, updates, and deletes.
+  - Target table must remain consistent (no duplicates, latest values).
+  - Performance must scale to billions of records.
+  - Must handle concurrent writes safely.
+
+solution: |
+  Use MERGE INTO or equivalent upsert syntax provided by lakehouse formats and databases:
+
+  **SQL MERGE**:
+  ```sql
+  MERGE INTO target
+  USING source
+  ON target.id = source.id
+  WHEN MATCHED THEN UPDATE SET *
+  WHEN NOT MATCHED THEN INSERT *
+  ```
+
+  **Lakehouse Formats**:
+  - Delta Lake: `MERGE INTO` with ACID guarantees.
+  - Iceberg: `MERGE INTO` with snapshot isolation.
+  - Hudi: Upsert via `write.operation=upsert`.
+
+  **Database-Specific**:
+  - PostgreSQL: `INSERT ... ON CONFLICT DO UPDATE`.
+  - Snowflake: `MERGE` statement.
+
+structure:
+  - Source: Incremental changes (new/updated records).
+  - Target: Existing table with primary key.
+  - Merge Key: Column(s) used to match records (e.g., order_id).
+  - Merge Logic: Insert if key not found, update if found.
+  - Result: Target table reflects latest state without duplicates.
+
+consequences:
+  benefits:
+    - Atomic insert-or-update operation (no race conditions).
+    - Simplifies incremental loading logic.
+    - Automatically deduplicates on primary key.
+    - ACID guarantees (in lakehouse formats).
+  drawbacks:
+    - Slower than plain inserts (requires lookup/join).
+    - Requires primary key definition.
+    - Can create small files (needs compaction).
+    - May require table vacuuming/optimization.
+
+applicability:
+  use_when:
+    - Implementing incremental data loads.
+    - Synchronizing data from source systems (CDC, API pulls).
+    - Building SCD Type 1 dimensions (overwrite with latest).
+    - Need to handle both new and updated records.
+  avoid_when:
+    - Data is append-only (use inserts).
+    - No natural primary key exists.
+    - Immutable history required (use SCD Type 2).
+
+tradeoffs:
+  - latency: Medium (slower than append due to lookup)
+  - simplicity: High (single operation for insert/update)
+  - correctness: High (atomic, no duplicates)
+  - storage_efficiency: Medium (requires compaction)
+
+required_traits:
+  - pat-idempotent
+
+must_have_checks:
+  - chk-primary-key-uniqueness
+
+metrics_to_watch:
+  - merge_inserts_count
+  - merge_updates_count
+  - merge_duration_seconds
+
+known_uses:
+  - context: Daily batch loading customer data from CRM into data warehouse.
+    outcome: Used MERGE on customer_id; reduced pipeline complexity from 200 LOC to 10 LOC.
+  - context: Streaming CDC from PostgreSQL to Delta Lake.
+    outcome: Upsert on primary key with MERGE; ensured target always matches source state.
+
+related_patterns:
+  - uid: pat-deduplication
+    relationship: alternative
+  - uid: pat-scd-type1
+    relationship: implements
+  - uid: pat-compaction
+    relationship: requires
+
+references:
+  - title: "Delta Lake Documentation - Merge"
+    url: "https://docs.delta.io/latest/delta-update.html#merge-into"
+    relevance: "Official Delta Lake MERGE syntax and examples."
+
+  - title: "Apache Iceberg - Merge Documentation"
+    url: "https://iceberg.apache.org/docs/latest/spark-writes/#merge-into"
+    relevance: "Iceberg MERGE INTO semantics and performance."

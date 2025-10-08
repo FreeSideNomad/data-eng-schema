@@ -1,0 +1,414 @@
+---
+# Reliability Conformance Rules
+# Ensures data pipelines are reliable, recoverable, and deterministic
+
+meta:
+  id: reliability-rules
+  name: Reliability Rules
+  description: Rules for idempotency, exactly-once semantics, error handling, and recovery
+  version: 1.0.0
+  authors:
+    - name: Data Engineering Team
+      email: data-eng@example.com
+  created: 2025-10-08
+  last_updated: 2025-10-08
+  tags: [reliability, idempotency, error-handling]
+
+rules:
+  # ===== STREAMING IDEMPOTENCY =====
+  - id: rel-streaming-idempotent
+    name: Streaming Pipelines Must Be Idempotent
+    description: |
+      Streaming pipelines must use idempotent patterns to ensure deterministic results
+      and safe replay/recovery. Without idempotency, replayed events can cause duplicates
+      or incorrect aggregations.
+
+    severity: error
+    tags: [streaming, idempotency]
+
+    selector:
+      type: pipeline
+      conditions:
+        - field: mode
+          equals: streaming
+
+    assertions:
+      # Either have 'idempotent' trait OR use pat-idempotent pattern
+      - type: any_of
+        checks:
+          - type: field_contains
+            path: traits
+            value: idempotent
+          - type: nested_contains
+            path: stages[*].uses_patterns
+            value: pat-idempotent
+
+    message: |
+      Pipeline {entity.id} is a streaming pipeline but lacks idempotency guarantees.
+
+      Problem: Streaming pipelines without idempotency can produce incorrect results
+      when events are replayed or reprocessed during recovery.
+
+      Solution: Add idempotency to your pipeline by either:
+
+      1. Adding 'idempotent' to pipeline traits:
+         traits: [idempotent]
+
+      2. Using idempotent patterns in stages:
+         stages:
+           - id: stg-process
+             uses_patterns:
+               - pat-idempotent
+               - pat-deduplication
+
+      3. Using deduplication transforms:
+         transforms:
+           - id: trf-dedupe
+             type: deduplication
+             config:
+               dedup_key: [record_id, event_time]
+
+    autofix:
+      suggestion: |
+        Add to pipeline definition:
+        traits:
+          - idempotent
+
+  # ===== EXACTLY-ONCE SEMANTICS =====
+  - id: rel-exactly-once-transactional
+    name: Exactly-Once Pipelines Must Use Transactional Patterns
+    description: |
+      Pipelines claiming exactly-once semantics must use transactional patterns
+      like transactional outbox or atomic commits.
+
+    severity: error
+    tags: [exactly-once, transactions]
+
+    selector:
+      type: pipeline
+      conditions:
+        - field: traits
+          contains: exactly-once
+
+    assertions:
+      - type: any_of
+        checks:
+          - type: nested_contains
+            path: stages[*].uses_patterns
+            value: pat-transactional-outbox
+          - type: nested_contains
+            path: stages[*].uses_patterns
+            value: pat-atomic-commit
+          - type: nested_field_exists
+            path: stages[*].transforms[*].config.exactly_once
+            value: true
+
+    message: |
+      Pipeline {entity.id} claims exactly-once semantics but doesn't use transactional patterns.
+
+      Problem: Without transactional patterns, you cannot guarantee exactly-once processing.
+
+      Solution: Use one of these patterns:
+      - pat-transactional-outbox (recommended for CDC)
+      - pat-atomic-commit (for batch processing)
+
+      Or configure transforms with exactly_once: true
+
+  # ===== CDC DEDUPLICATION =====
+  - id: rel-cdc-deduplication
+    name: CDC Pipelines Must Include Deduplication
+    description: |
+      CDC (Change Data Capture) pipelines must include deduplication because CDC
+      sources can produce duplicate events during failover or network issues.
+
+    severity: error
+    tags: [cdc, deduplication]
+
+    selector:
+      type: pipeline
+      conditions:
+        - field: stages[*].uses_patterns
+          contains_any: [pat-cdc-log-based, pat-cdc-change-tables]
+
+    assertions:
+      - type: any_of
+        checks:
+          - type: nested_contains
+            path: stages[*].uses_patterns
+            value: pat-deduplication
+          - type: nested_field_exists
+            path: stages[*].transforms[?type == 'deduplication']
+
+    message: |
+      Pipeline {entity.id} uses CDC patterns but lacks deduplication.
+
+      Problem: CDC sources can produce duplicate events during:
+      - Connector restarts
+      - Network retries
+      - Failover scenarios
+
+      Solution: Add deduplication stage:
+
+      stages:
+        - id: stg-dedupe
+          name: Deduplication
+          uses_patterns:
+            - pat-deduplication
+          transforms:
+            - id: trf-dedupe
+              type: deduplication
+              config:
+                dedup_key: [primary_key, event_timestamp]
+                watermark_delay: 1h
+
+  # ===== DEDUPLICATION KEY REQUIRED =====
+  - id: rel-dedupe-key-required
+    name: Deduplication Transforms Must Specify Dedup Key
+    description: |
+      Deduplication transforms must specify which fields constitute the dedup key.
+
+    severity: error
+    tags: [deduplication]
+
+    selector:
+      type: transform
+      conditions:
+        - field: type
+          equals: deduplication
+
+    assertions:
+      - type: field_exists
+        path: config.dedup_key
+      - type: field_not_empty
+        path: config.dedup_key
+
+    message: |
+      Transform {entity.id} is a deduplication transform but doesn't specify dedup_key.
+
+      Problem: Without a dedup key, the system doesn't know which fields to use
+      for identifying duplicates.
+
+      Solution: Add dedup_key to config:
+
+      transforms:
+        - id: {entity.id}
+          type: deduplication
+          config:
+            dedup_key: [id, timestamp]  # Fields that uniquely identify records
+            keep: last  # or 'first'
+
+  # ===== ERROR HANDLING =====
+  - id: rel-critical-error-handling
+    name: Critical Pipelines Must Have Error Handling
+    description: |
+      Pipelines tagged as critical must have explicit error handling mechanisms
+      such as DLQ (Dead Letter Queue) or retry policies.
+
+    severity: error
+    tags: [error-handling, critical]
+
+    selector:
+      type: pipeline
+      conditions:
+        - field: tags
+          contains: critical
+
+    assertions:
+      - type: any_of
+        checks:
+          - type: nested_contains
+            path: stages[*].uses_patterns
+            value: pat-dlq
+          - type: field_exists
+            path: error_handling
+          - type: nested_field_exists
+            path: stages[*].transforms[*].config.on_error
+
+    message: |
+      Pipeline {entity.id} is marked as critical but lacks error handling.
+
+      Problem: Without error handling, pipeline failures can:
+      - Lose data
+      - Block processing
+      - Cause cascading failures
+
+      Solution: Add error handling using one of:
+
+      1. Dead Letter Queue pattern:
+         stages:
+           - uses_patterns:
+               - pat-dlq
+
+      2. Pipeline-level error handling:
+         error_handling:
+           strategy: retry
+           max_retries: 3
+           dlq_dataset: ds-errors-dlq
+
+      3. Transform-level error handling:
+         transforms:
+           - config:
+               on_error: skip  # or 'retry', 'dlq'
+
+  # ===== WATERMARKING =====
+  - id: rel-windowed-watermark
+    name: Windowed Aggregations Must Use Watermarking
+    description: |
+      Streaming aggregations using windows must specify watermark configuration
+      to handle late-arriving data correctly.
+
+    severity: warning
+    tags: [watermarking, streaming, windows]
+
+    selector:
+      type: transform
+      conditions:
+        - field: type
+          equals: window
+
+    assertions:
+      - type: any_of
+        checks:
+          - type: field_exists
+            path: config.watermark_delay
+          - type: field_exists
+            path: config.watermark_column
+
+    message: |
+      Transform {entity.id} performs windowed aggregation but doesn't specify watermarking.
+
+      Problem: Without watermarking:
+      - Late-arriving data may be lost
+      - Windows may never close
+      - State may grow unbounded
+
+      Solution: Add watermark configuration:
+
+      transforms:
+        - id: {entity.id}
+          type: window
+          config:
+            window_type: tumbling
+            window_size: 5m
+            watermark_column: event_time  # Add this
+            watermark_delay: 1m           # Add this
+            allowed_lateness: 5m          # Optional
+
+  # ===== MERGE/UPSERT KEY =====
+  - id: rel-upsert-merge-key
+    name: Upsert Transforms Must Specify Merge Key
+    description: |
+      Upsert and merge transforms must specify the key used for matching records.
+
+    severity: error
+    tags: [upsert, merge]
+
+    selector:
+      type: transform
+      conditions:
+        - field: type
+          in: [upsert, merge]
+
+    assertions:
+      - type: field_exists
+        path: config.merge_key
+
+    message: |
+      Transform {entity.id} is an upsert/merge but doesn't specify merge_key.
+
+      Problem: Without a merge key, the system doesn't know how to match
+      existing records for updates.
+
+      Solution: Add merge_key to config:
+
+      transforms:
+        - id: {entity.id}
+          type: upsert
+          config:
+            merge_key: record_id  # Single key
+            # OR
+            merge_key: [field1, field2]  # Composite key
+
+  # ===== SCD TYPE 2 FIELDS =====
+  - id: rel-scd2-required-fields
+    name: SCD Type 2 Must Track Effective Dates
+    description: |
+      SCD Type 2 transforms must track version history with effective dates
+      and current record indicators.
+
+    severity: error
+    tags: [scd-type2, dimensional-modeling]
+
+    selector:
+      type: transform
+      conditions:
+        - field: type
+          equals: scd-type2
+
+    assertions:
+      - type: field_exists
+        path: config.version_columns
+      - type: field_contains_all
+        path: config.version_columns
+        values: [effective_from, is_current]
+
+    message: |
+      Transform {entity.id} implements SCD Type 2 but missing required version columns.
+
+      Problem: SCD Type 2 requires tracking:
+      - When records become effective (effective_from)
+      - When records expire (effective_to)
+      - Which record is current (is_current)
+
+      Solution: Add version columns to config:
+
+      transforms:
+        - id: {entity.id}
+          type: scd-type2
+          config:
+            scd_key: customer_id
+            version_columns: [effective_from, effective_to, is_current]
+            track_columns: [name, email, address]
+
+  # ===== RECOVERY POLICY =====
+  - id: rel-streaming-recovery
+    name: Streaming Pipelines Should Define Recovery Policy
+    description: |
+      Streaming pipelines should document recovery behavior for restarts and failures.
+
+    severity: warning
+    tags: [streaming, recovery]
+
+    selector:
+      type: pipeline
+      conditions:
+        - field: mode
+          in: [streaming, continuous]
+
+    assertions:
+      - type: any_of
+        checks:
+          - type: field_exists
+            path: recovery_policy
+          - type: field_exists
+            path: checkpoint_config
+
+    message: |
+      Pipeline {entity.id} is streaming but doesn't define recovery policy.
+
+      Impact: Without recovery policy, it's unclear how the pipeline behaves after:
+      - Restarts
+      - Failures
+      - Code deployments
+
+      Recommendation: Add recovery configuration:
+
+      recovery_policy:
+        checkpoint_interval: 5m
+        checkpoint_location: s3://checkpoints/
+        restart_strategy: from_checkpoint  # or 'earliest', 'latest'
+        max_recovery_time: 1h
+
+    autofix:
+      suggestion: |
+        Consider adding recovery_policy to your pipeline definition.

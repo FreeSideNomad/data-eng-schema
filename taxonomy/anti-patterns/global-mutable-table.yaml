@@ -1,0 +1,244 @@
+---
+uid: apn-global-mutable-table
+name: Global Mutable Table with Concurrent Writes
+severity: high
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Warns against creating a single global table with concurrent writes from multiple sources, leading to race conditions, data corruption, and performance degradation.
+
+context: |
+  Teams need a central place to store shared state (e.g., user profiles, product catalog, aggregated metrics). The simplest approach appears to be a single mutable table that all services write to directly. This seems to reduce complexity by avoiding data synchronization between multiple tables.
+
+problem: |
+  A globally mutable table with concurrent writes from multiple services creates race conditions, lost updates, and non-deterministic state. Without proper coordination, writes conflict and data becomes corrupted. Table-level locking kills performance. Distributed transactions are complex and fragile. Debugging concurrent mutation issues is nearly impossible.
+
+forces:
+  - Need for centralized, shared state across services.
+  - Desire to avoid data synchronization complexity.
+  - Perceived simplicity of single source of truth.
+  - Reluctance to implement event sourcing or CQRS patterns.
+  - Pressure to ship features quickly without architectural planning.
+
+typical_implementation: |
+  **Anti-Pattern: Shared Mutable Product Table**
+  ```python
+  # Service A: Inventory Management
+  def update_stock(product_id, quantity):
+      product = db.query("SELECT * FROM products WHERE id = ?", product_id)
+      product.stock = quantity
+      db.execute("UPDATE products SET stock = ? WHERE id = ?", quantity, product_id)
+
+  # Service B: Pricing Engine
+  def update_price(product_id, new_price):
+      product = db.query("SELECT * FROM products WHERE id = ?", product_id)
+      product.price = new_price
+      db.execute("UPDATE products SET price = ? WHERE id = ?", new_price, product_id)
+
+  # Service C: Analytics Aggregator
+  def update_metrics(product_id, views, conversions):
+      db.execute(
+          "UPDATE products SET total_views = ?, total_conversions = ? WHERE id = ?",
+          views, conversions, product_id
+      )
+  ```
+
+  **Failure Modes**:
+  - **Lost Updates**: Service A and B read same row, both update, last write wins (one update lost).
+  - **Partial Updates**: Service C's aggregation update overwrites Service A's stock update mid-transaction.
+  - **Non-Deterministic State**: Order of concurrent writes determines final state, no predictability.
+  - **Deadlocks**: Services lock rows in different orders, causing circular wait and transaction rollback.
+  - **Performance Degradation**: Table-level locking serializes all writes, killing throughput.
+
+  **Example Race Condition**:
+  ```
+  T=0: Service A reads product (stock=100, price=50)
+  T=1: Service B reads product (stock=100, price=50)
+  T=2: Service A writes (stock=80, price=50)  -- Update stock
+  T=3: Service B writes (stock=100, price=45) -- Update price, OVERWRITES stock to old value!
+  Result: Stock update lost, inventory now incorrect (shows 100, should be 80)
+  ```
+
+consequences:
+  symptoms:
+    - Inconsistent data where updates are mysteriously lost or overwritten.
+    - Frequent deadlock errors and transaction rollback failures.
+    - Non-deterministic state that varies based on write timing.
+    - Performance bottlenecks from lock contention and serialized writes.
+    - Impossible to debug race conditions without distributed tracing.
+    - Data corrections needed after every deployment or spike in traffic.
+    - Different services see different versions of "current" state.
+    - Aggregate metrics drift from reality due to lost updates.
+
+  impacts:
+    - Data integrity violations (inventory counts wrong, prices incorrect).
+    - Business logic failures (overselling products with incorrect stock counts).
+    - Revenue loss from pricing errors or stockout miscalculations.
+    - Customer complaints about inconsistent product information.
+    - Engineering time wasted debugging race conditions and applying patches.
+    - Cannot safely scale writes (adding more writers makes problem worse).
+    - Deployment risk increases (concurrent writes during deploy cause corruption).
+    - Loss of audit trail (cannot determine which service caused which state).
+
+alternatives:
+  - uid: pat-outbox-cdc
+    why: "Each service owns its state table, CDC publishes changes to event stream, consumers build read models."
+
+  - uid: pat-cdc-log-based
+    why: "Single authoritative service owns table writes, other services consume via CDC for read-only replicas."
+
+  - uid: pat-exactly-once
+    why: "Use idempotent writes with version numbers or timestamps to prevent lost updates."
+
+  - uid: pat-merge-upsert
+    why: "Use MERGE with proper conditions to handle concurrent updates safely."
+
+  - uid: pat-cqrs-read-model
+    why: "Separate command (write) and query (read) models, with event sourcing for coordination."
+
+detection:
+  indicators:
+    - Single table written to by multiple services or pipelines.
+    - No version numbers, timestamps, or optimistic locking in UPDATE statements.
+    - Frequent deadlock errors or transaction retry logic in application logs.
+    - Data inconsistencies that cannot be explained by logic bugs.
+    - Write performance degrades linearly as concurrent writers increase.
+    - Services share database credentials and write directly to same tables.
+    - No event log or CDC capturing state changes.
+    - Debugging requires correlating logs across multiple services to understand state.
+
+  queries:
+    - description: "Find tables with writes from multiple applications"
+      example: |
+        -- Check database audit logs for tables with multiple writer sources
+        SELECT table_name, COUNT(DISTINCT application_name) as num_writers
+        FROM pg_stat_activity
+        WHERE state = 'active' AND query LIKE 'UPDATE%'
+        GROUP BY table_name
+        HAVING COUNT(DISTINCT application_name) > 1
+
+    - description: "Detect deadlock frequency"
+      example: |
+        -- PostgreSQL deadlock detection
+        SELECT COUNT(*) as deadlocks
+        FROM pg_stat_database_conflicts
+        WHERE confl_deadlock > 0
+
+    - description: "Identify tables without optimistic locking"
+      example: |
+        -- Find tables without version or updated_at columns
+        SELECT table_name
+        FROM information_schema.tables t
+        WHERE table_schema = 'public'
+          AND NOT EXISTS (
+              SELECT 1 FROM information_schema.columns c
+              WHERE c.table_name = t.table_name
+                AND (c.column_name IN ('version', 'updated_at', 'row_version'))
+          )
+
+remediation:
+  steps:
+    - step: 1
+      action: "Identify all services writing to shared mutable table."
+      note: "Audit application code and database connection logs to map writers."
+
+    - step: 2
+      action: "Determine authoritative owner for each piece of state."
+      note: "E.g., Inventory service owns stock, Pricing service owns price. No shared ownership."
+
+    - step: 3
+      action: "Split global table into domain-specific tables, one per owning service."
+      note: "inventory.products (stock data), pricing.products (price data), etc."
+
+    - step: 4
+      action: "Implement CDC or outbox pattern to publish state changes as events."
+      note: "Each service publishes changes to event stream (Kafka, Kinesis) when state updates."
+
+    - step: 5
+      action: "Build read models in consuming services from event stream."
+      note: "Services needing combined view consume events and maintain local denormalized table."
+
+    - step: 6
+      action: "Add optimistic locking for remaining shared writes if unavoidable."
+      note: "Use version column with WHERE version = ? in UPDATE to detect conflicts."
+
+    - step: 7
+      action: "Implement retry logic with exponential backoff for version conflicts."
+      note: "Re-read latest state and retry update if version mismatch detected."
+
+    - step: 8
+      action: "Add monitoring for write conflicts, lost updates, and deadlocks."
+      note: "Alert on version conflict rate, deadlock frequency, and data drift."
+
+  effort: very-high
+  risk: high
+
+known_incidents:
+  - context: "E-commerce platform had global 'products' table written to by inventory, pricing, catalog, and analytics services concurrently. Updates were direct SQL without coordination."
+    outcome: "During Black Friday sale, concurrent pricing updates and inventory decrements caused lost updates. 300 products showed incorrect stock (oversold) and 150 products had wrong prices. Manual inventory correction took 2 days. Estimated revenue loss $1.2M from overselling and customer service costs."
+    lesson: "Refactored to domain-specific tables with CDC. Inventory service owns stock in inventory.products, pricing service owns prices in pricing.products. Read model built from event stream for combined view."
+
+  - context: "SaaS company stored user profile data in shared 'users' table. Web app, mobile app, and background jobs all updated user attributes concurrently."
+    outcome: "User profile updates were frequently lost due to race conditions. User changed email in web app, but mobile app's concurrent update overwrote it back to old value. 5% of profile updates lost daily. User trust eroded, support tickets increased 3x."
+    lesson: "Implemented optimistic locking with version column. Updates check WHERE version = ? and increment version. Conflicts trigger retry with exponential backoff. Lost updates dropped to near zero."
+
+  - context: "Financial services platform had shared 'accounts' table with balance updates from multiple transaction processors running in parallel."
+    outcome: "Concurrent balance updates caused lost transactions and incorrect balances. During high transaction volume, race conditions resulted in balance discrepancies affecting 0.1% of transactions. Detected during end-of-month reconciliation, required manual audit and correction. Regulatory compliance violation."
+    lesson: "Migrated to event-sourced architecture. All balance changes recorded as immutable events in append-only log. Account balance computed by replaying events. Eliminated race conditions entirely, added full audit trail."
+
+  - context: "IoT platform stored device state in global 'devices' table. Telemetry ingestion, command & control, and analytics all updated device status concurrently."
+    outcome: "High telemetry volume (10K writes/sec across 100K devices) caused severe lock contention. Write latency spiked to 30 seconds, causing timeout cascades. Device state became inconsistent, with commands sent to devices in wrong state. Platform outage lasted 4 hours."
+    lesson: "Split into device_telemetry (append-only events), device_state (owned by C&C service), and device_analytics (read model). CDC publishes state changes. Lock contention eliminated, write latency dropped to <100ms."
+
+  - context: "Logistics company had shared 'shipments' table updated by warehouse, carrier tracking, customer service, and billing systems."
+    outcome: "Deadlocks occurred 50+ times per hour during peak periods. Warehouse updates conflicted with carrier tracking updates. Transactions repeatedly rolled back, causing delays in shipment status updates. Customers saw stale tracking data for hours."
+    lesson: "Implemented outbox pattern. Each domain writes to its own table with outbox for events. Background job publishes events to Kafka. Shipment tracking read model built from event stream. Deadlocks eliminated."
+
+  - context: "Healthcare platform had shared 'patients' table updated by appointment scheduling, medical records, billing, and lab results systems."
+    outcome: "Concurrent updates caused partial data loss. Lab results update overwrote appointment time update. Patient demographic changes lost during billing update. Discovered during compliance audit, required manual data reconciliation across 6 months of records."
+    lesson: "Established single system of record per data domain. Scheduling owns appointments, EMR owns medical records, etc. Cross-domain data synchronized via HL7 message bus with proper sequencing and conflict resolution."
+
+related:
+  - uid: apn-dual-write
+    relationship: similar
+
+  - uid: pat-outbox-cdc
+    relationship: solves
+
+  - uid: pat-exactly-once
+    relationship: solves
+
+  - uid: pat-merge-upsert
+    relationship: mitigates
+
+  - uid: pat-cqrs-read-model
+    relationship: solves
+
+references:
+  - title: "Designing Data-Intensive Applications"
+    author: "Martin Kleppmann"
+    year: 2017
+    url: "https://dataintensive.net/"
+    relevance: "Chapter 7 discusses distributed transactions, consensus, and alternatives like event sourcing to avoid shared mutable state."
+
+  - title: "Implementing Domain-Driven Design"
+    author: "Vaughn Vernon"
+    year: 2013
+    url: "https://www.oreilly.com/library/view/implementing-domain-driven-design/9780133039900/"
+    relevance: "Explains aggregates and bounded contexts to prevent shared mutable state across domains."
+
+  - title: "Concurrent Programming in Action"
+    author: "Brian Goetz"
+    year: 2006
+    url: "https://jcip.net/"
+    relevance: "Deep dive into race conditions, lost updates, and concurrent access patterns."
+
+tags:
+  - concurrency
+  - race-condition
+  - data-integrity
+  - distributed-systems
+  - state-management
+  - locks

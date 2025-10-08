@@ -1,0 +1,912 @@
+---
+uid: pat-retention-policy
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-governance-team, legal-team]
+last_updated: 2025-10-08
+tags: [governance, retention, lifecycle, compliance, gdpr, storage-optimization]
+---
+
+# Retention Policy
+
+## Intent
+Define and automate data retention and lifecycle management policies that balance regulatory compliance, storage costs, and business value while enabling data deletion and archival workflows.
+
+## Context
+- Data accumulates indefinitely without cleanup
+- Storage costs grow linearly with data volume
+- Regulatory requirements mandate retention periods (GDPR, HIPAA, SOX)
+- Right to deletion (GDPR Article 17) requires data erasure capability
+- Hot storage is expensive for rarely-accessed historical data
+- Legal holds require preserving specific data subsets
+- Different data types have different retention requirements
+- Business value of data decreases over time
+
+## Problem
+How do we automatically manage data lifecycle from creation to deletion, meeting regulatory retention requirements, optimizing storage costs, and enabling compliant data deletion while preserving business-critical historical data?
+
+## Forces
+- **Compliance vs. Cost**: Regulations require long retention; storage is expensive
+- **Deletion vs. Preservation**: Right to deletion vs. legal/business need to retain
+- **Performance vs. Cost**: Hot storage is fast but expensive
+- **Automation vs. Control**: Automated deletion vs. human oversight
+- **Granularity**: Dataset-level vs. row-level retention
+- **Recovery**: Deleted data may be needed later
+
+## Solution
+Implement tiered retention policies with automated lifecycle management, including hot/warm/cold/archive storage transitions, compliant deletion workflows, legal hold support, and audit trails.
+
+### Retention Policy Structure
+
+**1. Comprehensive Retention Policy**
+```yaml
+retention_policy:
+  policy_id: rp-customer-orders
+  dataset_id: ds-orders
+  version: 2.1.0
+  effective_date: 2025-01-01
+
+  metadata:
+    policy_owner: legal_team
+    technical_owner: data_platform_team
+    last_reviewed: 2025-10-01
+    next_review: 2026-10-01
+    approval_authority: chief_legal_officer
+
+  regulatory_requirements:
+    - regulation: GDPR
+      article: "Article 5(1)(e) - Storage Limitation"
+      requirement: "Data shall be kept no longer than necessary"
+      retention_period: null  # Business determines
+
+    - regulation: SOX
+      section: "Section 802"
+      requirement: "Retain financial records for 7 years"
+      retention_period: 7 years
+
+    - regulation: CCPA
+      section: "CCPA 1798.105"
+      requirement: "Right to deletion"
+      deletion_window: 45 days
+
+  base_retention:
+    period: 7 years
+    period_type: time_based  # time_based, event_based, indefinite
+    anchor: order_date  # Column to calculate age from
+    rationale: "SOX compliance requires 7-year retention for financial transactions"
+
+  lifecycle_stages:
+    # Stage 1: Hot Storage (Fast access, expensive)
+    - name: hot
+      duration: 90 days
+      storage_tier: standard
+      storage_class: s3_standard
+      compression: snappy
+      format: delta
+      partitioning: [order_date, region]
+      compaction_frequency: daily
+
+      access_pattern: high_frequency
+      sla:
+        query_latency_p95: 1 second
+        availability: 99.99
+
+      cost_per_tb_month: 23
+
+    # Stage 2: Warm Storage (Moderate access)
+    - name: warm
+      duration: 2 years
+      storage_tier: infrequent_access
+      storage_class: s3_intelligent_tiering
+      compression: zstd
+      format: delta
+      partitioning: [order_year, order_month]
+      compaction_frequency: weekly
+
+      access_pattern: medium_frequency
+      sla:
+        query_latency_p95: 5 seconds
+        availability: 99.9
+
+      cost_per_tb_month: 12.50
+
+    # Stage 3: Cold Storage (Rare access, cheap)
+    - name: cold
+      duration: 4.75 years  # Remaining time to reach 7 years
+      storage_tier: archive_access
+      storage_class: s3_glacier_flexible
+      compression: zstd_max
+      format: parquet
+      partitioning: [order_year]
+      compaction_frequency: never
+
+      access_pattern: low_frequency
+      sla:
+        query_latency_p95: 5 minutes
+        availability: 99.5
+        retrieval_time: hours
+
+      cost_per_tb_month: 3.60
+
+    # Stage 4: Deep Archive (Compliance only)
+    - name: deep_archive
+      duration: null  # Until legal hold or deletion
+      storage_tier: deep_archive
+      storage_class: s3_glacier_deep_archive
+      compression: zstd_max
+      format: parquet
+      partitioning: [order_year]
+
+      access_pattern: rare
+      sla:
+        retrieval_time: 12-48 hours
+        availability: 99.0
+
+      cost_per_tb_month: 0.99
+      enabled: false  # Optional stage
+
+  deletion_policy:
+    method: soft_delete  # soft_delete, hard_delete, anonymize
+
+    soft_delete_config:
+      marker_column: _deleted_at
+      retention_after_soft_delete: 30 days
+      physical_deletion_after: 30 days
+
+    hard_delete_config:
+      confirmation_required: true
+      approvers: [legal_team, dpo]
+      backup_before_delete: true
+      backup_retention: 90 days
+
+    anonymization_config:
+      enabled: true
+      alternative_to_deletion: true
+      anonymize_fields:
+        - customer_id: tokenize_irreversible
+        - customer_email: redact
+        - customer_name: redact
+        - shipping_address: redact
+        - phone_number: redact
+      preserve_aggregates: true
+
+  right_to_deletion:
+    enabled: true
+    compliance: GDPR
+    response_sla: 30 days
+
+    deletion_workflow:
+      - step: receive_request
+        validate: user_identity
+        record: deletion_request_log
+
+      - step: verify_scope
+        identify: all_customer_data
+        check: legal_holds
+
+      - step: approve
+        approvers: [dpo, legal]
+        slo: 5 business days
+
+      - step: execute_deletion
+        method: soft_delete
+        cascade: true  # Delete across all datasets
+
+      - step: verify_deletion
+        check: data_removed
+        generate: deletion_certificate
+
+      - step: notify_user
+        within: 30 days
+        provide: deletion_confirmation
+
+  legal_hold:
+    enabled: true
+
+    holds:
+      - hold_id: lh-2025-litigation-001
+        reason: "Ongoing litigation - Case #12345"
+        applied_by: legal_team
+        applied_date: 2025-05-15
+        expires: null  # Manual release
+        scope:
+          filter: customer_id IN ('cust-12345', 'cust-67890')
+        prevent_deletion: true
+        prevent_modification: false
+
+      - hold_id: lh-2025-audit-q3
+        reason: "Regulatory audit"
+        applied_by: compliance_team
+        applied_date: 2025-07-01
+        expires: 2025-12-31
+        scope:
+          filter: order_date BETWEEN '2024-07-01' AND '2024-09-30'
+        prevent_deletion: true
+
+  exceptions:
+    - exception_id: exc-vip-customers
+      description: "Retain VIP customer orders indefinitely for relationship management"
+      scope:
+        filter: customer_tier == 'platinum' OR lifetime_value > 100000
+      retention_override: indefinite
+      approved_by: ceo
+      review_frequency: annual
+
+    - exception_id: exc-fraud-cases
+      description: "Extended retention for fraud investigation"
+      scope:
+        filter: fraud_flag == true
+      retention_override: 10 years
+      approved_by: chief_risk_officer
+
+  archival:
+    enabled: true
+    archive_destination: s3://compliance-archive/orders/
+    archive_format: parquet
+    archive_compression: zstd
+    archive_encryption: aws:kms
+    archive_metadata: full  # Include all metadata
+
+    verification:
+      verify_before_delete: true
+      checksum_algorithm: sha256
+      test_restore: quarterly
+
+  automation:
+    enabled: true
+    execution_frequency: daily
+    execution_window: "02:00-06:00 UTC"
+
+    tasks:
+      - task: transition_to_warm
+        check_frequency: daily
+        identify: data_age > 90 days AND storage_tier == 'hot'
+        action: move_to_warm
+
+      - task: transition_to_cold
+        check_frequency: weekly
+        identify: data_age > 2 years AND storage_tier == 'warm'
+        action: move_to_cold
+
+      - task: execute_deletions
+        check_frequency: daily
+        identify: |
+          (data_age > 7 years AND NOT has_legal_hold AND NOT in_exceptions)
+          OR (_deleted_at IS NOT NULL AND _deleted_at < current_date - interval '30 days')
+        action: hard_delete
+        require_approval: true
+
+      - task: compact_partitions
+        check_frequency: weekly
+        identify: storage_tier == 'warm' OR storage_tier == 'hot'
+        action: compact_small_files
+
+  audit_trail:
+    enabled: true
+    track_events:
+      - lifecycle_transitions
+      - deletion_requests
+      - deletion_executions
+      - legal_holds_applied
+      - legal_holds_released
+      - policy_changes
+      - exception_grants
+
+    audit_destination:
+      - type: cloudwatch_logs
+        log_group: /data/retention-audit
+        retention: 10 years
+
+      - type: s3
+        bucket: s3://audit-logs/retention/
+        encryption: true
+        immutable: true  # WORM storage
+
+  monitoring:
+    dashboards:
+      - name: retention_compliance_dashboard
+        url: https://grafana.company.com/d/retention
+
+    alerts:
+      - name: retention_policy_violation
+        condition: data_age > retention_period AND NOT in_exceptions
+        severity: high
+        recipients: [dpo, legal_team]
+
+      - name: deletion_sla_breach
+        condition: deletion_request_age > 30 days
+        severity: critical
+        recipients: [dpo, compliance_team]
+
+      - name: storage_tier_transition_failed
+        condition: transition_error == true
+        severity: medium
+        recipients: [data_platform_team]
+
+      - name: legal_hold_near_expiry
+        condition: legal_hold_expires_in < 30 days
+        severity: low
+        recipients: [legal_team]
+
+  cost_optimization:
+    estimated_annual_savings: $250000
+    cost_breakdown:
+      hot_storage_cost: $115000
+      warm_storage_cost: $62500
+      cold_storage_cost: $17280
+      deep_archive_cost: $4950
+      total_cost: $199730
+
+    baseline_cost_without_policy: $450000
+    savings_percentage: 55.6
+```
+
+**2. Simple Time-Based Retention**
+```yaml
+retention_policy:
+  dataset_id: ds-application-logs
+  retention_period: 90 days
+  anchor_column: log_timestamp
+
+  lifecycle:
+    - hot: 7 days
+      storage: s3_standard
+
+    - warm: 30 days
+      storage: s3_intelligent_tiering
+
+    - cold: 53 days
+      storage: s3_glacier
+
+    - delete: after_90_days
+
+  automation: true
+```
+
+**3. Event-Based Retention**
+```yaml
+retention_policy:
+  dataset_id: ds-customer-sessions
+  retention_type: event_based
+
+  trigger_event: customer_account_closure
+  retention_after_event: 90 days
+
+  lifecycle:
+    - active: until_account_closure
+      storage: hot
+
+    - grace_period: 90 days_after_closure
+      storage: warm
+      allow_reactivation: true
+
+    - delete: after_grace_period
+      method: hard_delete
+```
+
+## Structure
+
+### Lifecycle Automation Workflow
+
+```yaml
+retention_automation:
+  1_identification:
+    - scan_datasets_daily
+    - calculate_data_age
+    - identify_eligible_for_transition
+    - check_exceptions_and_legal_holds
+
+  2_validation:
+    - verify_retention_policy_current
+    - check_regulatory_compliance
+    - validate_target_storage_available
+    - confirm_no_active_queries
+
+  3_preparation:
+    - create_backup_if_required
+    - compact_data_if_needed
+    - reformat_if_storage_transition
+    - compute_checksums
+
+  4_execution:
+    - move_to_target_storage
+    - update_metadata
+    - verify_data_integrity
+    - cleanup_source
+
+  5_verification:
+    - test_data_accessibility
+    - validate_query_performance
+    - check_cost_reduction
+    - confirm_compliance
+
+  6_audit:
+    - log_transition_event
+    - update_data_catalog
+    - notify_stakeholders
+    - generate_compliance_report
+```
+
+## Consequences
+
+### Benefits
+- **Compliance**: Meet regulatory retention requirements
+- **Cost Savings**: Reduce storage costs via tiered storage
+- **Right to Deletion**: Enable GDPR/CCPA deletion requests
+- **Risk Reduction**: Legal hold prevents premature deletion
+- **Automation**: Reduce manual lifecycle management
+- **Auditability**: Complete trail of retention decisions
+
+### Drawbacks
+- **Complexity**: Managing multi-tier lifecycle is complex
+- **Retrieval Latency**: Cold storage has slow access times
+- **Deletion Risk**: Automated deletion could remove needed data
+- **Legal Coordination**: Requires tight coupling with legal team
+- **Storage Fragmentation**: Data split across storage tiers
+- **Testing Burden**: Must test deletion and archival workflows
+
+## Applicability
+
+**Use when**:
+- Data volume is large (TB to PB scale)
+- Regulatory compliance requires retention policies
+- Storage costs are significant concern
+- Right to deletion requests are expected (GDPR)
+- Data value decreases over time
+- Legal holds are occasionally needed
+
+**Avoid when**:
+- Data volume is small (< 1 TB)
+- All data is business-critical forever
+- No regulatory retention requirements
+- Cost savings don't justify complexity
+
+## Required Traits
+- **Lifecycle Management**: Automated storage tier transitions
+- **Metadata Store**: Track data age and retention status
+- **Deletion Workflow**: Compliant data removal process
+- **Legal Hold System**: Prevent deletion of specific data
+- **Audit Logging**: Track all retention events
+
+## Related Patterns
+- **Complements**: `pat-data-contract`, `pat-partitioning-strategies`, `pat-compaction`
+- **Enables**: `pat-cost-optimization`, `pat-compliance-framework`
+- **Requires**: `pat-soft-delete`, `pat-backup-strategy`
+
+## Tradeoffs
+
+| Storage Tier | Access Speed | Cost | Retrieval Time | Use Case |
+|--------------|--------------|------|----------------|----------|
+| **Hot** | Milliseconds | High ($23/TB) | Instant | Recent, active data |
+| **Warm** | Seconds | Medium ($12/TB) | Seconds | Occasional access |
+| **Cold** | Minutes | Low ($3.60/TB) | Minutes-Hours | Rare access, compliance |
+| **Deep Archive** | Hours | Very Low ($1/TB) | 12-48 hours | Legal hold only |
+
+## Checks
+```yaml
+checks:
+  - id: chk-retention-policy-defined
+    type: presence
+    description: All datasets must have retention policy
+    severity: error
+    scope: production
+
+  - id: chk-retention-period-valid
+    type: validation
+    description: Retention period must meet regulatory minimum
+    severity: error
+    condition: dataset.regulated == true
+
+  - id: chk-deletion-approval-required
+    type: configuration
+    description: Hard delete must require approval
+    severity: error
+
+  - id: chk-legal-hold-checked
+    type: validation
+    description: Deletion must check for legal holds
+    severity: critical
+
+  - id: chk-audit-trail-enabled
+    type: configuration
+    description: Retention events must be audited
+    severity: error
+```
+
+## Metrics to Watch
+- `storage_by_tier_bytes` (gauge) - By hot/warm/cold/archive
+- `retention_transitions_total` (counter) - By tier transition
+- `deletion_requests_total` (counter) - By type (GDPR, automated, manual)
+- `deletion_execution_latency_days` (histogram) - Time to fulfill deletion
+- `legal_holds_active` (gauge) - Current legal holds
+- `storage_cost_monthly` (gauge) - By tier
+- `data_age_distribution` (histogram) - Age of data in each tier
+- `retention_policy_violations` (counter) - Data exceeding retention
+
+## Known Uses
+- **AWS S3 Lifecycle Policies**: Automated tiering and expiration
+- **Azure Blob Storage Lifecycle Management**: Hot/Cool/Archive tiers
+- **Google Cloud Storage Lifecycle**: Automatic storage class transitions
+- **Snowflake Time Travel & Fail-safe**: Retention with point-in-time recovery
+- **Delta Lake Table Properties**: Retention and vacuum policies
+
+## Implementation Examples
+
+### AWS S3 Lifecycle Policy
+```json
+{
+  "Rules": [
+    {
+      "Id": "orders-retention-policy",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "orders/"
+      },
+      "Transitions": [
+        {
+          "Days": 90,
+          "StorageClass": "STANDARD_IA"
+        },
+        {
+          "Days": 730,
+          "StorageClass": "GLACIER_FLEXIBLE_RETRIEVAL"
+        }
+      ],
+      "NoncurrentVersionTransitions": [
+        {
+          "NoncurrentDays": 30,
+          "StorageClass": "GLACIER_FLEXIBLE_RETRIEVAL"
+        }
+      ],
+      "Expiration": {
+        "Days": 2555
+      }
+    }
+  ]
+}
+```
+
+### Delta Lake Retention with VACUUM
+```python
+from delta.tables import DeltaTable
+from pyspark.sql.functions import current_date, col, datediff
+
+# Configure retention for Delta table
+spark.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
+spark.conf.set("spark.databricks.delta.deletedFileRetentionDuration", "interval 30 days")
+
+# Soft delete records older than 7 years
+orders_table = DeltaTable.forPath(spark, "s3://lake/gold/orders/")
+
+orders_table.update(
+    condition = col("order_date") < current_date() - expr("interval 7 years"),
+    set = {"_deleted_at": current_date()}
+)
+
+# Hard delete soft-deleted records after 30 days
+orders_table.delete(
+    condition = (col("_deleted_at").isNotNull()) &
+                (datediff(current_date(), col("_deleted_at")) > 30)
+)
+
+# Vacuum old files (removes physically)
+orders_table.vacuum(retentionHours=720)  # 30 days
+
+# Generate retention report
+retention_report = spark.sql("""
+    SELECT
+        CASE
+            WHEN datediff(current_date(), order_date) <= 90 THEN 'hot'
+            WHEN datediff(current_date(), order_date) <= 730 THEN 'warm'
+            WHEN datediff(current_date(), order_date) <= 2555 THEN 'cold'
+            ELSE 'expired'
+        END as retention_tier,
+        count(*) as record_count,
+        sum(size_bytes) as total_bytes
+    FROM orders_metadata
+    GROUP BY 1
+""")
+
+retention_report.show()
+```
+
+### GDPR Deletion Workflow
+```python
+from datetime import datetime, timedelta
+from typing import List
+
+class GDPRDeletionWorkflow:
+    """Handle GDPR right to deletion requests"""
+
+    def __init__(self, datasets: List[str]):
+        self.datasets = datasets
+        self.sla_days = 30
+
+    def submit_deletion_request(self, customer_id: str, requester_email: str):
+        """Submit deletion request"""
+
+        request_id = f"del-{datetime.now().strftime('%Y%m%d')}-{customer_id}"
+
+        deletion_request = {
+            'request_id': request_id,
+            'customer_id': customer_id,
+            'requester_email': requester_email,
+            'submitted_at': datetime.now(),
+            'deadline': datetime.now() + timedelta(days=self.sla_days),
+            'status': 'pending_verification',
+            'affected_datasets': self.datasets
+        }
+
+        # Store request
+        self._store_request(deletion_request)
+
+        # Notify DPO
+        self._notify_dpo(deletion_request)
+
+        return request_id
+
+    def verify_and_approve(self, request_id: str, approver: str):
+        """DPO verifies and approves deletion"""
+
+        request = self._get_request(request_id)
+
+        # Check for legal holds
+        legal_holds = self._check_legal_holds(request['customer_id'])
+
+        if legal_holds:
+            self._update_status(request_id, 'blocked_legal_hold')
+            raise Exception(f"Cannot delete: active legal holds {legal_holds}")
+
+        # Identify all customer data
+        data_inventory = self._identify_customer_data(request['customer_id'])
+
+        # Update request
+        self._update_request(request_id, {
+            'approved_by': approver,
+            'approved_at': datetime.now(),
+            'status': 'approved',
+            'data_inventory': data_inventory
+        })
+
+        # Schedule deletion
+        self._schedule_deletion(request_id)
+
+    def execute_deletion(self, request_id: str):
+        """Execute the actual deletion"""
+
+        request = self._get_request(request_id)
+        customer_id = request['customer_id']
+
+        deletion_results = []
+
+        for dataset in self.datasets:
+            # Soft delete first
+            soft_delete_result = self._soft_delete(dataset, customer_id)
+            deletion_results.append(soft_delete_result)
+
+            # Verify deletion
+            verification = self._verify_deletion(dataset, customer_id)
+
+            if not verification['complete']:
+                raise Exception(f"Deletion incomplete for {dataset}")
+
+        # Generate deletion certificate
+        certificate = self._generate_certificate(request_id, deletion_results)
+
+        # Update request
+        self._update_request(request_id, {
+            'status': 'completed',
+            'executed_at': datetime.now(),
+            'certificate': certificate
+        })
+
+        # Notify requester
+        self._notify_requester(request['requester_email'], certificate)
+
+        return certificate
+
+    def _soft_delete(self, dataset: str, customer_id: str) -> dict:
+        """Soft delete customer data"""
+
+        spark.sql(f"""
+            UPDATE {dataset}
+            SET _deleted_at = current_timestamp(),
+                _deletion_reason = 'gdpr_right_to_deletion',
+                _deletion_request_id = '{request_id}'
+            WHERE customer_id = '{customer_id}'
+        """)
+
+        count = spark.sql(f"""
+            SELECT count(*) as cnt
+            FROM {dataset}
+            WHERE _deleted_at IS NOT NULL
+              AND customer_id = '{customer_id}'
+        """).collect()[0]['cnt']
+
+        return {'dataset': dataset, 'records_deleted': count}
+
+    def _verify_deletion(self, dataset: str, customer_id: str) -> dict:
+        """Verify no customer data remains"""
+
+        remaining = spark.sql(f"""
+            SELECT count(*) as cnt
+            FROM {dataset}
+            WHERE customer_id = '{customer_id}'
+              AND _deleted_at IS NULL
+        """).collect()[0]['cnt']
+
+        return {
+            'dataset': dataset,
+            'complete': remaining == 0,
+            'remaining_records': remaining
+        }
+```
+
+### Legal Hold Management
+```python
+from typing import Optional
+from datetime import datetime
+
+class LegalHoldManager:
+    """Manage legal holds on data"""
+
+    def apply_hold(
+        self,
+        dataset: str,
+        hold_id: str,
+        reason: str,
+        filter_condition: str,
+        expires: Optional[datetime] = None
+    ):
+        """Apply legal hold to prevent deletion"""
+
+        hold = {
+            'hold_id': hold_id,
+            'dataset': dataset,
+            'reason': reason,
+            'filter': filter_condition,
+            'applied_by': 'legal_team',
+            'applied_at': datetime.now(),
+            'expires': expires,
+            'status': 'active'
+        }
+
+        # Store hold metadata
+        self._store_hold(hold)
+
+        # Tag affected records
+        spark.sql(f"""
+            UPDATE {dataset}
+            SET _legal_hold = '{hold_id}',
+                _legal_hold_applied = current_timestamp()
+            WHERE {filter_condition}
+        """)
+
+        # Audit log
+        self._audit_log(f"Legal hold {hold_id} applied to {dataset}")
+
+        return hold
+
+    def release_hold(self, hold_id: str):
+        """Release legal hold"""
+
+        hold = self._get_hold(hold_id)
+
+        # Remove hold markers
+        spark.sql(f"""
+            UPDATE {hold['dataset']}
+            SET _legal_hold = NULL,
+                _legal_hold_released = current_timestamp()
+            WHERE _legal_hold = '{hold_id}'
+        """)
+
+        # Update hold status
+        self._update_hold(hold_id, {
+            'status': 'released',
+            'released_at': datetime.now()
+        })
+
+        # Audit log
+        self._audit_log(f"Legal hold {hold_id} released")
+
+    def check_holds_before_deletion(self, dataset: str, filter_condition: str) -> List[str]:
+        """Check if data is under legal hold before deletion"""
+
+        holds = spark.sql(f"""
+            SELECT DISTINCT _legal_hold
+            FROM {dataset}
+            WHERE {filter_condition}
+              AND _legal_hold IS NOT NULL
+        """).collect()
+
+        return [h['_legal_hold'] for h in holds]
+```
+
+### Automated Lifecycle Transitions
+```python
+from airflow import DAG
+from airflow.operators.python import PythonOperator
+from datetime import datetime, timedelta
+
+def transition_to_warm_storage():
+    """Move data from hot to warm storage"""
+
+    # Identify data eligible for transition
+    eligible_partitions = spark.sql("""
+        SELECT DISTINCT order_date
+        FROM orders_hot
+        WHERE order_date < current_date() - interval '90 days'
+          AND _storage_tier = 'hot'
+          AND _legal_hold IS NULL
+    """).collect()
+
+    for partition in eligible_partitions:
+        order_date = partition['order_date']
+
+        # Read from hot
+        df = spark.read.format("delta").load(f"s3://hot/orders/order_date={order_date}")
+
+        # Recompress with better compression
+        df.write \
+            .format("delta") \
+            .option("compression", "zstd") \
+            .mode("overwrite") \
+            .save(f"s3://warm/orders/order_date={order_date}")
+
+        # Update metadata
+        spark.sql(f"""
+            UPDATE orders_metadata
+            SET storage_tier = 'warm',
+                storage_location = 's3://warm/orders/',
+                transitioned_at = current_timestamp()
+            WHERE order_date = '{order_date}'
+        """)
+
+        # Verify and delete from hot
+        # ... verification logic ...
+
+        # Audit log
+        print(f"Transitioned {order_date} from hot to warm storage")
+
+# Airflow DAG
+with DAG(
+    'data_lifecycle_management',
+    start_date=datetime(2025, 1, 1),
+    schedule='@daily',
+    catchup=False
+) as dag:
+
+    hot_to_warm = PythonOperator(
+        task_id='transition_hot_to_warm',
+        python_callable=transition_to_warm_storage
+    )
+
+    warm_to_cold = PythonOperator(
+        task_id='transition_warm_to_cold',
+        python_callable=transition_to_cold_storage
+    )
+
+    execute_deletions = PythonOperator(
+        task_id='execute_scheduled_deletions',
+        python_callable=execute_retention_deletions
+    )
+
+    hot_to_warm >> warm_to_cold >> execute_deletions
+```
+
+## References
+- GDPR. "Article 5 - Principles relating to processing of personal data." 2018.
+  https://gdpr-info.eu/art-5-gdpr/
+  Relevance: Storage limitation principle
+
+- AWS. "S3 Lifecycle Configuration." 2023.
+  https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html
+  Relevance: Automated storage lifecycle management
+
+- Databricks. "Delta Lake Retention and Vacuum." 2023.
+  https://docs.databricks.com/delta/vacuum.html
+  Relevance: Data retention in lakehouse architecture
+
+- NIST. "Guidelines for Media Sanitization (SP 800-88)." 2014.
+  Relevance: Secure data deletion standards

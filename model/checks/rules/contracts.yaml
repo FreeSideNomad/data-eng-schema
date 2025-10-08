@@ -1,0 +1,498 @@
+---
+# Contract Conformance Rules
+# Ensures data contracts are complete, versioned, and enforceable
+
+meta:
+  id: contract-rules
+  name: Contract Rules
+  description: Rules for data contract completeness, versioning, and SLA enforcement
+  version: 1.0.0
+  authors:
+    - name: Data Platform Team
+      email: data-platform@example.com
+  created: 2025-10-08
+  last_updated: 2025-10-08
+  tags: [contracts, sla, versioning, schema-evolution]
+
+rules:
+  # ===== SHARED DATASET CONTRACT =====
+  - id: ctr-shared-dataset-contract
+    name: Shared Datasets Must Have Contracts
+    description: |
+      Datasets consumed by multiple teams or tagged as 'shared' must have
+      formal contracts defining schemas, SLAs, and evolution policies.
+
+    severity: error
+    tags: [contracts, shared-data]
+
+    selector:
+      type: dataset
+      conditions:
+        - field: tags
+          contains_any: [shared, published, cross-team, public]
+
+    assertions:
+      - type: related_exists
+        entity_type: contract
+        where:
+          dataset: $current.id
+
+    message: |
+      Dataset {entity.id} is shared/published but has no contract.
+
+      Problem: Without contracts, shared datasets can:
+      - Break consumers with unexpected changes
+      - Have unclear SLAs and expectations
+      - Lack accountability for quality
+
+      Solution: Create a contract for this dataset:
+
+      contracts:
+        - id: ctr-{entity.id}-v1
+          name: {entity.name} Contract
+          dataset: {entity.id}
+          version: 1.0.0
+          schema:
+            $ref: schemas/{entity.id}-v1.json
+          sla:
+            freshness_minutes: 60
+            completeness_percent: 99.0
+            availability_percent: 99.5
+          evolution_policy: backward-compatible
+          owners:
+            - team: data-platform
+              contact: data@example.com
+          consumers:
+            - team: analytics
+              use_case: Reporting and dashboards
+            - team: ml-platform
+              use_case: Feature engineering
+
+  # ===== CONTRACT VERSION =====
+  - id: ctr-semantic-versioning
+    name: Contracts Must Use Semantic Versioning
+    description: |
+      Contract versions must follow semantic versioning (MAJOR.MINOR.PATCH)
+      to communicate compatibility clearly.
+
+    severity: error
+    tags: [versioning, semver]
+
+    references:
+      - name: Semantic Versioning
+        url: https://semver.org/
+
+    selector:
+      type: contract
+
+    assertions:
+      - type: field_matches
+        path: version
+        pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+
+    message: |
+      Contract {entity.id} version "{entity.version}" doesn't follow semantic versioning.
+
+      Semantic Versioning Format: MAJOR.MINOR.PATCH
+      - MAJOR: Incompatible API changes (breaking)
+      - MINOR: Backwards-compatible functionality additions
+      - PATCH: Backwards-compatible bug fixes
+
+      Examples:
+      - 1.0.0 → Initial release
+      - 1.1.0 → Added optional fields (compatible)
+      - 2.0.0 → Removed fields or changed types (breaking)
+
+      Solution: Use semantic version format:
+
+      version: 1.0.0  # Not "{entity.version}"
+
+  # ===== CONTRACT SCHEMA REFERENCE =====
+  - id: ctr-schema-reference
+    name: Contracts Must Reference Schema Definitions
+    description: |
+      Contracts must reference external schema files for proper schema
+      validation and evolution tracking.
+
+    severity: error
+    tags: [schema, contracts]
+
+    selector:
+      type: contract
+
+    assertions:
+      - type: field_exists
+        path: schema.$ref
+
+    message: |
+      Contract {entity.id} doesn't reference a schema definition.
+
+      Problem: Without schema references:
+      - Cannot validate data against contract
+      - Cannot track schema evolution
+      - Unclear what structure to expect
+
+      Solution: Add schema reference:
+
+      contracts:
+        - id: {entity.id}
+          schema:
+            $ref: schemas/{entity.dataset}-v{version}.json
+            # OR for Avro
+            # $ref: schemas/{entity.dataset}-v{version}.avsc
+
+      Create the referenced schema file with the dataset structure.
+
+  # ===== CONTRACT EVOLUTION POLICY =====
+  - id: ctr-evolution-policy
+    name: Contracts Must Define Evolution Policy
+    description: |
+      Contracts must specify how schema changes are handled to manage
+      consumer expectations and prevent breaking changes.
+
+    severity: error
+    tags: [evolution, schema]
+
+    selector:
+      type: contract
+
+    assertions:
+      - type: field_exists
+        path: evolution_policy
+      - type: field_in
+        path: evolution_policy
+        values: [backward-compatible, forward-compatible, full-compatible, breaking-allowed]
+
+    message: |
+      Contract {entity.id} doesn't define a schema evolution policy.
+
+      Problem: Without evolution policy:
+      - Unclear what changes are allowed
+      - Consumers don't know what to expect
+      - Risk of unintentional breaking changes
+
+      Solution: Add evolution_policy to contract:
+
+      evolution_policy: backward-compatible
+
+      Evolution policies:
+      - backward-compatible: New code can read old data (safe for most cases)
+      - forward-compatible: Old code can read new data (rare)
+      - full-compatible: Both backward and forward compatible
+      - breaking-allowed: Breaking changes permitted (use with caution)
+
+  # ===== CONTRACT OWNERS =====
+  - id: ctr-contract-owners
+    name: Contracts Must Have Designated Owners
+    description: |
+      Every contract must have designated owners responsible for maintaining
+      the contract and supporting consumers.
+
+    severity: error
+    tags: [ownership, accountability]
+
+    selector:
+      type: contract
+
+    assertions:
+      - type: field_exists
+        path: owners
+      - type: field_not_empty
+        path: owners
+
+    message: |
+      Contract {entity.id} has no designated owners.
+
+      Problem: Without owners:
+      - No accountability for contract maintenance
+      - No contact for consumer questions
+      - Unclear who approves schema changes
+
+      Solution: Add owners to contract:
+
+      contracts:
+        - id: {entity.id}
+          owners:
+            - team: data-platform
+              contact: data-platform@example.com
+
+  # ===== CONTRACT CONSUMERS =====
+  - id: ctr-document-consumers
+    name: Contracts Should Document Consumers
+    description: |
+      Contracts should list known consumers and their use cases to understand
+      impact of changes and maintain backwards compatibility.
+
+    severity: warning
+    tags: [consumers, documentation]
+
+    selector:
+      type: contract
+
+    assertions:
+      - type: field_exists
+        path: consumers
+      - type: field_not_empty
+        path: consumers
+
+    message: |
+      Contract {entity.id} doesn't document its consumers.
+
+      Impact: Without consumer documentation:
+      - Cannot assess impact of changes
+      - Difficult to communicate breaking changes
+      - No visibility into dataset usage
+
+      Recommendation: Document known consumers:
+
+      contracts:
+        - id: {entity.id}
+          consumers:
+            - team: analytics
+              use_case: Daily sales reporting
+            - team: ml-platform
+              use_case: Customer churn prediction
+            - team: customer-service
+              use_case: Order status lookup
+
+      Update this list as new consumers are added.
+
+  # ===== SLA COMPLETENESS =====
+  - id: ctr-sla-completeness
+    name: Contract SLAs Should Be Complete
+    description: |
+      Contracts should specify complete SLAs including freshness,
+      completeness, and availability targets.
+
+    severity: warning
+    tags: [sla]
+
+    selector:
+      type: contract
+      conditions:
+        - field: sla
+          exists: true
+
+    assertions:
+      - type: field_exists
+        path: sla.freshness_minutes
+      - type: field_exists
+        path: sla.completeness_percent
+      - type: field_exists
+        path: sla.availability_percent
+
+    message: |
+      Contract {entity.id} has incomplete SLA definition.
+
+      Impact: Incomplete SLAs lead to:
+      - Misaligned expectations
+      - Unclear quality guarantees
+      - Difficult to measure compliance
+
+      Recommendation: Specify complete SLA:
+
+      sla:
+        freshness_minutes: 60      # How recent must data be?
+        completeness_percent: 99.0  # What % of expected records?
+        availability_percent: 99.5  # What % uptime?
+
+      Adjust values based on consumer requirements and capabilities.
+
+  # ===== SLA REALISTIC =====
+  - id: ctr-sla-realistic
+    name: SLA Targets Should Be Realistic
+    description: |
+      SLA targets should be achievable and not set to unrealistic values
+      like 100% or 0.
+
+    severity: warning
+    tags: [sla]
+
+    selector:
+      type: contract.sla
+
+    assertions:
+      - type: field_less_than
+        path: completeness_percent
+        value: 100
+      - type: field_greater_than
+        path: completeness_percent
+        value: 90
+      - type: field_less_than
+        path: availability_percent
+        value: 100
+
+    message: |
+      Contract {entity.id} has unrealistic SLA targets.
+
+      Problem: Unrealistic SLAs (like 100%):
+      - Cannot be achieved in practice
+      - Set false expectations
+      - Reduce credibility
+
+      Recommendation: Set realistic targets:
+      - Completeness: 95-99.9% (not 100%)
+      - Availability: 99-99.99% (not 100%)
+      - Freshness: Based on actual processing time + buffer
+
+      Example realistic SLA:
+      sla:
+        freshness_minutes: 60
+        completeness_percent: 99.5
+        availability_percent: 99.9
+
+  # ===== VERSION ALIGNMENT =====
+  - id: ctr-version-schema-alignment
+    name: Contract Version Should Align With Schema Reference
+    description: |
+      The contract version should be reflected in the schema reference path
+      for consistency and clarity.
+
+    severity: warning
+    tags: [versioning, schema]
+
+    selector:
+      type: contract
+
+    assertions:
+      - type: version_in_schema_ref
+        # Check that schema.$ref contains version number
+
+    message: |
+      Contract {entity.id} version doesn't match schema reference.
+
+      Impact: Version misalignment:
+      - Confusing which schema version applies
+      - Difficult to track schema evolution
+      - Potential for using wrong schema
+
+      Recommendation: Align version with schema reference:
+
+      Contract version: {entity.version}
+      Schema reference: schemas/{entity.dataset}-v{entity.version}.json
+
+      Example:
+      version: 2.1.0
+      schema:
+        $ref: schemas/customer-data-v2.1.0.json
+
+  # ===== BREAKING CHANGE WARNING =====
+  - id: ctr-breaking-change-major-version
+    name: Breaking Changes Require Major Version Bump
+    description: |
+      When evolution_policy is backward-compatible or full-compatible,
+      breaking changes should be indicated by major version increments.
+
+    severity: error
+    tags: [versioning, breaking-changes]
+
+    selector:
+      type: contract
+      conditions:
+        - field: evolution_policy
+          in: [backward-compatible, full-compatible]
+        - field: version
+          major_version_equals: 0
+
+    assertions:
+      - type: custom
+        validator: check_no_breaking_changes_in_minor_version
+
+    message: |
+      Contract {entity.id} has evolution_policy: {entity.evolution_policy}
+      but is still at version 0.x.x.
+
+      Problem: Version 0.x.x typically indicates unstable API.
+      Once stabilized, should move to 1.0.0.
+
+      Recommendation: When contract is stable:
+      1. Thoroughly review schema
+      2. Bump to version 1.0.0
+      3. Ensure all breaking changes are final
+      4. Enforce evolution policy going forward
+
+  # ===== DEPRECATED CONTRACTS =====
+  - id: ctr-deprecated-documentation
+    name: Deprecated Contracts Must Document Sunset Plan
+    description: |
+      Contracts marked as deprecated should document the sunset timeline
+      and migration path for consumers.
+
+    severity: warning
+    tags: [deprecation, migration]
+
+    selector:
+      type: contract
+      conditions:
+        - field: status
+          equals: deprecated
+
+    assertions:
+      - type: field_exists
+        path: deprecation
+      - type: field_exists
+        path: deprecation.sunset_date
+      - type: field_exists
+        path: deprecation.migration_path
+
+    message: |
+      Contract {entity.id} is deprecated but lacks sunset plan.
+
+      Problem: Without deprecation plan:
+      - Consumers don't know timeline
+      - No clear migration path
+      - Uncertainty about future support
+
+      Solution: Add deprecation information:
+
+      status: deprecated
+      deprecation:
+        announced_date: 2025-10-01
+        sunset_date: 2026-04-01  # 6 months notice
+        migration_path: |
+          Migrate to contract ctr-{dataset}-v2 which provides:
+          - New field: customer_segment
+          - Removed field: legacy_id (use customer_id instead)
+          - Migration guide: docs/migration-v1-to-v2.md
+        replacement_contract: ctr-{dataset}-v2
+
+  # ===== MULTI-CONSUMER BACKWARD COMPATIBILITY =====
+  - id: ctr-multi-consumer-backward-compat
+    name: Multi-Consumer Datasets Should Be Backward Compatible
+    description: |
+      Datasets with multiple consumers should use backward-compatible
+      evolution to minimize coordination overhead.
+
+    severity: warning
+    tags: [evolution, consumers]
+
+    selector:
+      type: contract
+      conditions:
+        - field: consumers
+          count_greater_than: 2
+
+    assertions:
+      - type: field_in
+        path: evolution_policy
+        values: [backward-compatible, full-compatible]
+
+    message: |
+      Contract {entity.id} has {entity.consumers.length} consumers but allows
+      breaking changes (evolution_policy: {entity.evolution_policy}).
+
+      Impact: Breaking changes with many consumers:
+      - Requires coordinated upgrades
+      - High coordination overhead
+      - Risk of breaking critical systems
+
+      Recommendation: Change to backward-compatible evolution:
+
+      evolution_policy: backward-compatible
+
+      This allows adding new fields without breaking existing consumers.
+
+config:
+  fail_fast: false
+  max_violations_per_rule: 50
+  suggest_autofixes: true

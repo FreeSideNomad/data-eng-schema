@@ -1,0 +1,441 @@
+---
+uid: pat-compaction
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [performance, storage-optimization, small-files, maintenance]
+---
+
+# Compaction (Small Files Problem)
+
+## Intent
+Consolidate many small files into fewer, larger files to improve query performance, reduce metadata overhead, and optimize storage costs.
+
+## Context
+- Streaming ingestion creates many small files (one per micro-batch)
+- Each file adds metadata overhead in object storage and table formats
+- Query engines perform poorly with thousands of small files
+- Cloud storage costs include per-request charges
+- Spark/Presto/Athena optimal file size: 128MB-1GB
+
+## Problem
+How do we prevent query performance degradation and excessive storage costs caused by proliferation of small files in data lakes?
+
+## Forces
+- **Write Pattern vs. Read Pattern**: Streaming writes create small files; batch reads prefer large files
+- **Freshness vs. Performance**: Frequent compaction reduces freshness window
+- **Compaction Cost**: Rewriting data consumes compute resources
+- **Metadata Overhead**: Each file requires metadata (parquet footer, S3 list calls)
+- **Concurrency**: Compaction must not conflict with concurrent writes/reads
+
+## Solution
+Periodically consolidate small files into optimally-sized files through scheduled compaction jobs.
+
+### Compaction Strategies
+
+**1. Time-Based Compaction**
+```yaml
+compaction:
+  strategy: time_based
+  schedule: "0 */4 * * *"  # Every 4 hours
+  target_partitions:
+    - pattern: "dt=*"
+      age_hours: 6  # Compact partitions older than 6 hours
+  target_file_size_mb: 512
+  min_input_files: 10  # Only compact if >10 files
+```
+
+**2. File Count Threshold**
+```yaml
+compaction:
+  strategy: threshold_based
+  trigger:
+    min_files: 50
+    check_interval_minutes: 30
+  target_file_size_mb: 256
+  max_file_size_mb: 1024
+```
+
+**3. Size-Based Compaction**
+```yaml
+compaction:
+  strategy: size_based
+  trigger:
+    total_small_files_gb: 10  # Compact when small files exceed 10GB
+    small_file_threshold_mb: 64
+  bin_packing: true  # Use bin-packing algorithm for optimal grouping
+```
+
+## Structure
+
+### Delta Lake Optimize
+```yaml
+tables:
+  - id: tbl-orders
+    format: delta
+    location: s3://data-lake/silver/orders/
+    partitioning: [dt]
+
+    optimization:
+      auto_optimize:
+        enabled: true
+        auto_compact:
+          min_num_files: 10
+        optimized_writes:
+          enabled: true  # Prevent small files during writes
+
+      manual_optimize:
+        schedule: "0 2 * * *"  # 2 AM daily
+        z_order_by: [customer_id, order_date]  # Co-locate related data
+        where: "dt >= current_date() - interval 7 days"  # Recent partitions only
+```
+
+### Apache Iceberg Compaction
+```yaml
+tables:
+  - id: tbl-events
+    format: iceberg
+    location: s3://data-lake/events/
+
+    maintenance:
+      compaction:
+        target_file_size_bytes: 536870912  # 512MB
+        min_input_files: 5
+        max_concurrent_file_group_rewrites: 10
+        partial_progress_enabled: true  # Commit progress incrementally
+
+      expire_snapshots:
+        older_than_days: 7
+        retain_last: 10
+
+      rewrite_manifests:
+        enabled: true
+        schedule: "0 3 * * *"
+```
+
+### Hudi Compaction
+```yaml
+tables:
+  - id: tbl-user_events
+    format: hudi
+    location: s3://data-lake/user_events/
+
+    compaction:
+      inline_compaction: false  # Run async
+      async_compaction:
+        enabled: true
+        trigger_strategy: num_commits
+        num_commits: 5  # Compact every 5 commits
+
+      strategy: log_file_size
+      target_io_per_compaction_mb: 512
+      max_num_delta_commits_before_compaction: 10
+```
+
+## Consequences
+
+### Benefits
+- **Query Performance**: 10-100x faster queries with fewer, larger files
+- **Reduced Metadata**: Fewer files = less metadata overhead
+- **Lower Costs**: Reduced S3 LIST/GET requests, better compression ratios
+- **Better Caching**: Larger files improve query engine caching
+- **Improved Parallelism**: Optimal file sizes enable better task distribution
+
+### Drawbacks
+- **Compute Cost**: Compaction rewrites data, consuming resources
+- **Temporary Storage**: May require 2x storage during compaction
+- **Complexity**: Requires scheduling, monitoring, tuning
+- **Write Amplification**: Data is rewritten multiple times
+- **Lock Contention**: May conflict with concurrent operations
+
+## Applicability
+
+**Use when**:
+- Streaming ingestion creates many small files (< 64MB)
+- Query performance degrades due to file count
+- Using object storage (S3, GCS, Azure Blob) with per-request costs
+- Table formats support compaction (Delta, Iceberg, Hudi)
+
+**Avoid when**:
+- Files are already optimally sized (128MB-1GB)
+- Infrequent reads (archival data)
+- Write-heavy workload with rare queries
+- Using HDFS or local storage (less metadata overhead)
+
+## Required Traits
+- **Table Format Support**: Delta Lake, Iceberg, Hudi, or custom compaction
+- **Concurrency Control**: Optimistic locking to prevent conflicts
+- **Incremental Processing**: Compact only affected partitions
+- **Monitoring**: Track file sizes, counts, and compaction metrics
+
+## Related Patterns
+- **Complements**: `pat-partitioning-strategies`, `pat-z-order-clustering`
+- **Solves**: `apn-small-files-problem`
+- **Requires**: `pat-partition-pruning`, `pat-snapshot-isolation`
+- **Alternative**: `apn-write-amplification` (if over-compacting)
+
+## Tradeoffs
+
+| Aspect | Frequent Compaction | Infrequent Compaction |
+|--------|--------------------|-----------------------|
+| Query Performance | Better (fewer files) | Worse (more files) |
+| Compute Cost | Higher (more rewrites) | Lower |
+| Data Freshness | Lower (longer delay) | Higher |
+| Storage Efficiency | Better (compression) | Worse |
+| Write Amplification | Higher | Lower |
+
+## Checks
+```yaml
+checks:
+  - id: chk-file-size-distribution
+    type: metric
+    description: Monitor file size distribution
+    severity: warning
+    threshold:
+      small_files_percent: 30  # Warn if >30% files < 64MB
+
+  - id: chk-compaction-scheduled
+    type: configuration
+    description: Tables must have compaction strategy
+    severity: error
+    condition: table_format in [delta, iceberg, hudi]
+
+  - id: chk-partition-compaction
+    type: validation
+    description: Compact recent partitions more frequently
+    severity: warning
+
+  - id: chk-compaction-success-rate
+    type: metric
+    description: Compaction jobs should succeed
+    severity: error
+    threshold:
+      success_rate: 95  # Alert if <95% success rate
+```
+
+## Metrics to Watch
+- `files_count_by_size` (histogram) - Distribution of file sizes
+- `small_files_percent` (gauge) - % of files < 64MB
+- `compaction_duration_seconds` (histogram)
+- `compaction_data_rewritten_gb` (counter)
+- `compaction_cost_usd` (counter)
+- `average_file_size_mb` (gauge)
+- `query_latency_p95_seconds` (gauge) - Before/after compaction
+
+## Known Uses
+- **Streaming Tables**: Kafka → Delta Lake ingestion (compact hourly)
+- **CDC Tables**: Database CDC streams (compact daily)
+- **Event Logs**: High-volume event ingestion
+- **IoT Telemetry**: Device sensor data
+
+## Implementation Examples
+
+### Delta Lake OPTIMIZE Command
+```python
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder.appName("compaction").getOrCreate()
+
+# Optimize entire table
+spark.sql("OPTIMIZE orders")
+
+# Optimize specific partition
+spark.sql("OPTIMIZE orders WHERE dt >= '2025-10-01'")
+
+# Optimize with Z-Ordering for co-location
+spark.sql("""
+    OPTIMIZE orders
+    WHERE dt >= current_date() - interval 7 days
+    ZORDER BY (customer_id, order_date)
+""")
+
+# Enable auto-optimize on writes
+spark.conf.set("spark.databricks.delta.optimizeWrite.enabled", "true")
+spark.conf.set("spark.databricks.delta.autoCompact.enabled", "true")
+
+# Check file statistics
+spark.sql("DESCRIBE DETAIL orders").show()
+```
+
+### Apache Iceberg Compaction
+```python
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName("iceberg-compaction") \
+    .config("spark.sql.catalog.my_catalog", "org.apache.iceberg.spark.SparkCatalog") \
+    .config("spark.sql.catalog.my_catalog.type", "hadoop") \
+    .config("spark.sql.catalog.my_catalog.warehouse", "s3://data-lake/") \
+    .getOrCreate()
+
+# Rewrite small files
+spark.sql("""
+    CALL my_catalog.system.rewrite_data_files(
+        table => 'my_catalog.db.events',
+        strategy => 'binpack',
+        options => map(
+            'target-file-size-bytes', '536870912',  -- 512MB
+            'min-input-files', '5',
+            'partial-progress.enabled', 'true'
+        )
+    )
+""")
+
+# Rewrite manifests (metadata compaction)
+spark.sql("""
+    CALL my_catalog.system.rewrite_manifests('my_catalog.db.events')
+""")
+```
+
+### Hudi Async Compaction
+```python
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder.appName("hudi-compaction").getOrCreate()
+
+hudi_options = {
+    'hoodie.table.name': 'user_events',
+    'hoodie.datasource.write.recordkey.field': 'event_id',
+    'hoodie.datasource.write.partitionpath.field': 'dt',
+    'hoodie.datasource.write.table.type': 'MERGE_ON_READ',
+    'hoodie.datasource.write.operation': 'upsert',
+
+    # Compaction settings
+    'hoodie.compact.inline': 'false',
+    'hoodie.compact.inline.max.delta.commits': '5',
+    'hoodie.compaction.strategy': 'org.apache.hudi.io.compact.strategy.LogFileSizeBasedCompactionStrategy',
+    'hoodie.compaction.target.io': '536870912',  # 512MB
+}
+
+# Trigger compaction separately
+spark.read.format("hudi").load("s3://data-lake/user_events/") \
+    .write.format("hudi") \
+    .options(**hudi_options) \
+    .option("hoodie.datasource.compaction.async.enable", "true") \
+    .mode("append").save("s3://data-lake/user_events/")
+
+# Schedule compaction
+from hoodie.client import HoodieSparkClient
+client = HoodieSparkClient(spark)
+client.schedule_compaction("s3://data-lake/user_events/")
+```
+
+### Custom Compaction Script
+```python
+import boto3
+from pyspark.sql import SparkSession
+
+def compact_partition(spark, table_path, partition_path, target_size_mb=512):
+    """
+    Compact small files in a partition to target size
+    """
+    # List files in partition
+    s3 = boto3.client('s3')
+    bucket = table_path.split('/')[2]
+    prefix = '/'.join(table_path.split('/')[3:]) + '/' + partition_path
+
+    response = s3.list_objects_v2(Bucket=bucket, Prefix=prefix)
+    files = [f for f in response.get('Contents', []) if f['Key'].endswith('.parquet')]
+
+    # Check if compaction needed
+    small_files = [f for f in files if f['Size'] < 64 * 1024 * 1024]  # < 64MB
+    if len(small_files) < 10:
+        print(f"Skipping {partition_path}: only {len(small_files)} small files")
+        return
+
+    # Read all files in partition
+    partition_full_path = f"s3://{bucket}/{prefix}"
+    df = spark.read.parquet(partition_full_path)
+
+    # Repartition to target number of files
+    total_size_mb = sum(f['Size'] for f in files) / (1024 * 1024)
+    num_files = max(1, int(total_size_mb / target_size_mb))
+
+    # Write to temp location
+    temp_path = f"{table_path}/_temp/{partition_path}"
+    df.repartition(num_files).write.mode("overwrite").parquet(temp_path)
+
+    # Atomic swap (for Delta/Iceberg, use native operations)
+    # For raw Parquet, requires careful orchestration
+
+    print(f"Compacted {partition_path}: {len(files)} → {num_files} files")
+
+# Airflow DAG for scheduled compaction
+from airflow import DAG
+from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
+from datetime import datetime, timedelta
+
+with DAG(
+    'compact_orders_table',
+    schedule_interval='0 2 * * *',  # 2 AM daily
+    start_date=datetime(2025, 10, 1),
+    catchup=False
+) as dag:
+
+    compact_task = SparkSubmitOperator(
+        task_id='compact_recent_partitions',
+        application='/opt/scripts/compact.py',
+        conf={
+            'spark.sql.adaptive.enabled': 'true',
+            'spark.databricks.delta.optimizeWrite.enabled': 'true'
+        },
+        application_args=[
+            '--table', 'orders',
+            '--partition-filter', f"dt >= '{datetime.now() - timedelta(days=7)}'",
+            '--target-file-size-mb', '512'
+        ]
+    )
+```
+
+### Monitoring Compaction Impact
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, count, sum as _sum, avg, min as _min, max as _max
+
+spark = SparkSession.builder.appName("monitor-files").getOrCreate()
+
+def analyze_file_distribution(table_path):
+    """
+    Analyze file size distribution for a table
+    """
+    # Get file metadata (Delta Lake example)
+    files_df = spark.sql(f"DESCRIBE DETAIL delta.`{table_path}`")
+
+    print("Table Statistics:")
+    files_df.select("numFiles", "sizeInBytes").show()
+
+    # For detailed analysis, query file-level metadata
+    # This requires accessing internal metadata (table-format specific)
+
+# Compare query performance before/after compaction
+import time
+
+def benchmark_query(table_path, query):
+    start = time.time()
+    spark.sql(query).collect()
+    duration = time.time() - start
+    return duration
+
+table = "s3://data-lake/silver/orders"
+
+# Before compaction
+before = benchmark_query(table, "SELECT COUNT(*) FROM orders WHERE dt = '2025-10-08'")
+print(f"Query time before compaction: {before:.2f}s")
+
+# Run compaction
+spark.sql("OPTIMIZE orders WHERE dt = '2025-10-08'")
+
+# After compaction
+after = benchmark_query(table, "SELECT COUNT(*) FROM orders WHERE dt = '2025-10-08'")
+print(f"Query time after compaction: {after:.2f}s")
+print(f"Performance improvement: {(before - after) / before * 100:.1f}%")
+```
+
+## References
+- Delta Lake: Auto Optimize and Auto Compaction
+- Apache Iceberg: Maintenance Operations
+- Apache Hudi: Compaction Strategies
+- AWS: Best Practices for Amazon S3
+- Databricks: Small File Problem Solutions

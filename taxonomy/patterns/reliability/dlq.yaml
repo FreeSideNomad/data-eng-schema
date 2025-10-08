@@ -1,0 +1,577 @@
+---
+uid: pat-dlq
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [reliability, error-handling, fault-tolerance, observability]
+---
+
+# Dead-Letter Queue
+
+## Intent
+Isolate and preserve messages that fail processing after retries, preventing them from blocking the main processing pipeline while enabling investigation and reprocessing.
+
+## Context
+- Message processing pipelines experience failures for various reasons
+- Some failures are permanent (schema violations, business rule failures)
+- Failed messages should not block processing of valid messages
+- Need to investigate and potentially fix and replay failed messages
+- Retrying indefinitely wastes resources and delays valid messages
+- Loss of failed messages makes debugging and recovery impossible
+
+## Problem
+How do we handle messages that persistently fail processing without:
+- Blocking the main pipeline with poison pill messages
+- Losing failed messages (need for investigation and recovery)
+- Wasting compute resources on unrecoverable retries
+- Alerting fatigue from repeated retry failures
+- Inability to understand and fix root causes
+
+## Forces
+- **Fault Isolation**: Failed messages should not affect healthy processing
+- **Data Preservation**: Need to retain failed messages for analysis
+- **Retry Exhaustion**: Must limit retry attempts to prevent infinite loops
+- **Observability**: Need visibility into failure patterns and root causes
+- **Recovery**: Should be able to reprocess messages after fixes
+- **Cost**: Storing and monitoring dead letters adds overhead
+
+## Solution
+Route messages that exceed retry limits to a separate Dead-Letter Queue (DLQ), where they can be:
+1. Monitored for patterns and alerts
+2. Analyzed to identify root causes
+3. Fixed and replayed after addressing issues
+4. Archived or purged after investigation
+
+### Architecture
+```
+Source → Main Queue → Consumer → [Try Process]
+                          ↓           ↓ Success
+                          ↓        [Ack/Commit]
+                          ↓ Failure
+                     [Retry Logic]
+                          ↓ Max Retries Exceeded
+                    Dead-Letter Queue → [Alert/Investigation]
+                                              ↓
+                                        [Fix & Replay]
+```
+
+### Key Components
+- **Main Queue**: Primary message queue for processing
+- **Consumer**: Processes messages with retry logic
+- **Retry Counter**: Tracks attempts per message
+- **DLQ**: Separate queue/storage for failed messages
+- **DLQ Monitor**: Detects and alerts on DLQ messages
+- **Replay Mechanism**: Reprocesses messages from DLQ
+
+## Structure
+
+### Message Metadata for DLQ
+```json
+{
+  "original_message": { /* original payload */ },
+  "dlq_metadata": {
+    "message_id": "msg-12345",
+    "original_topic": "orders",
+    "failed_at": "2025-10-08T14:30:00Z",
+    "retry_count": 3,
+    "failure_reason": "ValidationError: Invalid email format",
+    "error_stack_trace": "...",
+    "consumer_group": "order-processor",
+    "consumer_instance": "processor-pod-7",
+    "first_failed_at": "2025-10-08T14:25:00Z",
+    "last_retry_at": "2025-10-08T14:29:00Z"
+  }
+}
+```
+
+## Implementation Examples
+
+### AWS SQS with DLQ
+```python
+import boto3
+import json
+from datetime import datetime
+
+sqs = boto3.client('sqs')
+
+MAIN_QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456/orders-queue'
+DLQ_URL = 'https://sqs.us-east-1.amazonaws.com/123456/orders-dlq'
+
+def process_messages():
+    """Process messages with automatic DLQ routing after max retries"""
+
+    while True:
+        # Receive messages (SQS automatically handles retry count)
+        response = sqs.receive_message(
+            QueueUrl=MAIN_QUEUE_URL,
+            MaxNumberOfMessages=10,
+            WaitTimeSeconds=20,
+            AttributeNames=['ApproximateReceiveCount']
+        )
+
+        if 'Messages' not in response:
+            continue
+
+        for message in response['Messages']:
+            try:
+                # Process message
+                body = json.loads(message['Body'])
+                process_order(body)
+
+                # Success - delete from queue
+                sqs.delete_message(
+                    QueueUrl=MAIN_QUEUE_URL,
+                    ReceiptHandle=message['ReceiptHandle']
+                )
+
+            except Exception as e:
+                # SQS will automatically move to DLQ after maxReceiveCount
+                # Just log the error
+                print(f"Failed to process message: {e}")
+                # Message visibility timeout expires and it's retried
+                # After configured maxReceiveCount, SQS moves it to DLQ
+
+# Configure DLQ via AWS Console or CloudFormation:
+# Main Queue: maxReceiveCount = 3, deadLetterTargetArn = DLQ ARN
+```
+
+### CloudFormation: SQS with DLQ
+```yaml
+Resources:
+  OrdersDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: orders-dlq
+      MessageRetentionPeriod: 1209600  # 14 days
+      Tags:
+        - Key: Purpose
+          Value: DeadLetterQueue
+
+  OrdersQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: orders-queue
+      VisibilityTimeout: 300
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt OrdersDLQ.Arn
+        maxReceiveCount: 3  # Move to DLQ after 3 failed attempts
+
+  DLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: orders-dlq-messages
+      AlarmDescription: Alert when messages appear in DLQ
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt OrdersDLQ.QueueName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Ref SNSAlertTopic
+```
+
+### Kafka with DLQ Topic
+```java
+import org.apache.kafka.clients.consumer.*;
+import org.apache.kafka.clients.producer.*;
+import org.apache.kafka.common.TopicPartition;
+
+public class OrderProcessor {
+    private final Consumer<String, String> consumer;
+    private final Producer<String, String> dlqProducer;
+    private static final int MAX_RETRIES = 3;
+
+    public void processMessages() {
+        while (true) {
+            ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(100));
+
+            for (ConsumerRecord<String, String> record : records) {
+                int retryCount = getRetryCount(record);
+
+                try {
+                    // Process message
+                    processOrder(record.value());
+
+                    // Success - commit offset
+                    consumer.commitSync();
+
+                } catch (RecoverableException e) {
+                    if (retryCount >= MAX_RETRIES) {
+                        // Send to DLQ
+                        sendToDLQ(record, e, retryCount);
+                        consumer.commitSync();  // Acknowledge to prevent reprocessing
+                    } else {
+                        // Retry: don't commit, will be redelivered
+                        throw e;
+                    }
+                } catch (UnrecoverableException e) {
+                    // Immediately send to DLQ
+                    sendToDLQ(record, e, retryCount);
+                    consumer.commitSync();
+                }
+            }
+        }
+    }
+
+    private void sendToDLQ(ConsumerRecord<String, String> record, Exception e, int retryCount) {
+        DLQMessage dlqMessage = DLQMessage.builder()
+            .originalTopic(record.topic())
+            .partition(record.partition())
+            .offset(record.offset())
+            .key(record.key())
+            .value(record.value())
+            .timestamp(record.timestamp())
+            .retryCount(retryCount)
+            .failureReason(e.getClass().getName())
+            .errorMessage(e.getMessage())
+            .stackTrace(getStackTrace(e))
+            .failedAt(System.currentTimeMillis())
+            .build();
+
+        ProducerRecord<String, String> dlqRecord = new ProducerRecord<>(
+            "orders-dlq",
+            record.key(),
+            toJson(dlqMessage)
+        );
+
+        dlqProducer.send(dlqRecord);
+        logger.error("Sent message to DLQ: key={}, error={}", record.key(), e.getMessage());
+    }
+
+    private int getRetryCount(ConsumerRecord<String, String> record) {
+        // Track retries in external store (Redis, DynamoDB, etc.)
+        // or use headers if supported
+        return retryCountStore.get(record.key());
+    }
+}
+```
+
+### Apache Flink with Side Output DLQ
+```java
+import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
+import org.apache.flink.util.OutputTag;
+
+public class FlinkDLQExample {
+    // Define output tag for DLQ
+    private static final OutputTag<FailedMessage> DLQ_TAG =
+        new OutputTag<FailedMessage>("dlq"){};
+
+    public static void main(String[] args) throws Exception {
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+
+        // Main processing stream
+        SingleOutputStreamOperator<Order> processed = env
+            .fromSource(kafkaSource, WatermarkStrategy.noWatermarks(), "Kafka Source")
+            .process(new ProcessFunction<String, Order>() {
+                @Override
+                public void processElement(String value, Context ctx, Collector<Order> out) {
+                    try {
+                        Order order = parseAndValidate(value);
+                        out.collect(order);
+                    } catch (Exception e) {
+                        // Send to DLQ side output
+                        FailedMessage failed = new FailedMessage(
+                            value,
+                            e.getMessage(),
+                            System.currentTimeMillis()
+                        );
+                        ctx.output(DLQ_TAG, failed);
+                    }
+                }
+            });
+
+        // Main output
+        processed.sinkTo(mainSink);
+
+        // DLQ output
+        DataStream<FailedMessage> dlq = processed.getSideOutput(DLQ_TAG);
+        dlq.sinkTo(dlqSink);
+
+        env.execute("Order Processing with DLQ");
+    }
+}
+```
+
+### DLQ Monitoring Dashboard Query (SQL)
+```sql
+-- Count messages in DLQ by failure reason
+SELECT
+    dlq_metadata->>'failure_reason' AS failure_reason,
+    COUNT(*) AS count,
+    MIN(dlq_metadata->>'failed_at') AS first_occurrence,
+    MAX(dlq_metadata->>'failed_at') AS last_occurrence
+FROM dead_letter_queue
+WHERE dlq_metadata->>'failed_at' > NOW() - INTERVAL '24 hours'
+GROUP BY failure_reason
+ORDER BY count DESC;
+
+-- Identify messages with specific patterns
+SELECT
+    message_id,
+    original_message,
+    dlq_metadata->>'failure_reason' AS reason,
+    dlq_metadata->>'failed_at' AS failed_at
+FROM dead_letter_queue
+WHERE dlq_metadata->>'failure_reason' LIKE '%ValidationError%'
+ORDER BY failed_at DESC
+LIMIT 100;
+```
+
+### DLQ Replay Mechanism
+```python
+import boto3
+import json
+
+sqs = boto3.client('sqs')
+
+def replay_from_dlq(dlq_url, main_queue_url, max_messages=100):
+    """
+    Replay messages from DLQ back to main queue after fixes.
+    """
+    replayed_count = 0
+    failed_count = 0
+
+    while replayed_count < max_messages:
+        # Receive from DLQ
+        response = sqs.receive_message(
+            QueueUrl=dlq_url,
+            MaxNumberOfMessages=10,
+            WaitTimeSeconds=5
+        )
+
+        if 'Messages' not in response:
+            break
+
+        for message in response['Messages']:
+            try:
+                body = json.loads(message['Body'])
+
+                # Extract original message
+                original_message = body.get('original_message', body)
+
+                # Send back to main queue
+                sqs.send_message(
+                    QueueUrl=main_queue_url,
+                    MessageBody=json.dumps(original_message)
+                )
+
+                # Delete from DLQ
+                sqs.delete_message(
+                    QueueUrl=dlq_url,
+                    ReceiptHandle=message['ReceiptHandle']
+                )
+
+                replayed_count += 1
+                print(f"Replayed message {replayed_count}")
+
+            except Exception as e:
+                print(f"Failed to replay message: {e}")
+                failed_count += 1
+
+    print(f"Replay complete: {replayed_count} replayed, {failed_count} failed")
+    return replayed_count, failed_count
+```
+
+### DLQ Cleanup Job
+```python
+from datetime import datetime, timedelta
+import boto3
+
+def cleanup_old_dlq_messages(dlq_url, retention_days=30):
+    """
+    Archive and delete old DLQ messages to prevent unbounded growth.
+    """
+    sqs = boto3.client('sqs')
+    s3 = boto3.client('s3')
+    cutoff_time = datetime.utcnow() - timedelta(days=retention_days)
+
+    while True:
+        response = sqs.receive_message(
+            QueueUrl=dlq_url,
+            MaxNumberOfMessages=10,
+            WaitTimeSeconds=5,
+            AttributeNames=['SentTimestamp']
+        )
+
+        if 'Messages' not in response:
+            break
+
+        for message in response['Messages']:
+            sent_timestamp = int(message['Attributes']['SentTimestamp']) / 1000
+            sent_time = datetime.utcfromtimestamp(sent_timestamp)
+
+            if sent_time < cutoff_time:
+                # Archive to S3
+                body = json.loads(message['Body'])
+                message_id = body.get('dlq_metadata', {}).get('message_id', 'unknown')
+
+                s3.put_object(
+                    Bucket='dlq-archive-bucket',
+                    Key=f"dlq/{sent_time.strftime('%Y/%m/%d')}/{message_id}.json",
+                    Body=message['Body']
+                )
+
+                # Delete from DLQ
+                sqs.delete_message(
+                    QueueUrl=dlq_url,
+                    ReceiptHandle=message['ReceiptHandle']
+                )
+
+                print(f"Archived and deleted old message: {message_id}")
+```
+
+### DLQ Alert Configuration
+```yaml
+# Prometheus alert rules
+groups:
+  - name: dlq_alerts
+    interval: 30s
+    rules:
+      - alert: DLQMessagesPresent
+        expr: dlq_messages_count > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Messages in DLQ for {{ $labels.queue_name }}"
+          description: "{{ $value }} messages in DLQ - investigate failures"
+
+      - alert: DLQGrowthRate
+        expr: rate(dlq_messages_count[5m]) > 10
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DLQ growing rapidly for {{ $labels.queue_name }}"
+          description: "DLQ receiving {{ $value }} messages/sec - systemic issue"
+
+      - alert: DLQSizeThreshold
+        expr: dlq_messages_count > 1000
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DLQ size exceeded threshold"
+          description: "DLQ has {{ $value }} messages - requires immediate attention"
+```
+
+## Consequences
+
+### Benefits
+- **Fault Isolation**: Poison pills don't block main pipeline
+- **Data Preservation**: Failed messages retained for analysis
+- **Debugging**: Full context available for investigation
+- **Recovery**: Can replay after fixing root cause
+- **Observability**: Clear visibility into failure patterns
+- **Pipeline Health**: Main processing continues despite failures
+
+### Drawbacks
+- **Additional Storage**: Need to store failed messages
+- **Operational Overhead**: Must monitor and manage DLQ
+- **Complexity**: Additional queue/storage to configure
+- **Alert Noise**: Can generate many alerts if not tuned
+- **Manual Intervention**: Often requires human investigation
+- **Replay Risk**: Replaying may cause issues if not careful
+
+## Applicability
+
+**Use when**:
+- Processing messages from external sources (APIs, events)
+- Need to isolate failures from healthy processing
+- Must investigate and recover from failures
+- Retry limits prevent infinite loops
+- Compliance requires audit trail of failures
+
+**Avoid when**:
+- All failures are transient (simple retries sufficient)
+- Failed messages have no value (can be dropped)
+- System scale makes DLQ management impractical
+- Real-time processing prohibits DLQ overhead
+
+## Required Traits
+- **Retry Logic**: Must have retry attempts before DLQ routing
+- **Error Classification**: Distinguish retryable vs permanent failures
+- **Metadata Preservation**: Capture failure context for debugging
+- **Monitoring**: Alert on DLQ message presence
+- **Replay Capability**: Ability to reprocess DLQ messages
+
+## Related Patterns
+- **Complements**: `pat-retryable` (retry before DLQ)
+- **Complements**: `pat-circuit-breaker` (prevent DLQ flood)
+- **Complements**: `pat-poison-pill-handling` (specific DLQ use case)
+- **Requires**: Error classification and retry logic
+- **Alternative**: Direct failure logging (if replay not needed)
+
+## Tradeoffs
+
+| Aspect | With DLQ | Without DLQ |
+|--------|---------|-------------|
+| Failed Message Handling | Preserved for investigation | Lost or block pipeline |
+| Pipeline Availability | High (isolation) | Low (poison pills block) |
+| Operational Complexity | Higher (DLQ management) | Lower |
+| Storage Cost | Higher | Lower |
+| Recovery Capability | Can replay | Cannot recover |
+| Debugging | Full context available | Limited or no context |
+
+## Checks
+```yaml
+checks:
+  - id: chk-dlq-configured
+    type: configuration
+    description: Message queues must have DLQ configured
+    severity: warning
+
+  - id: chk-dlq-monitoring
+    type: observability
+    description: DLQ must have alerting configured
+    severity: error
+
+  - id: chk-dlq-retention
+    type: configuration
+    description: DLQ retention policy must be defined
+    severity: warning
+
+  - id: chk-replay-procedure
+    type: operation
+    description: DLQ replay runbook must exist
+    severity: warning
+```
+
+## Metrics to Watch
+- `dlq_messages_total` (counter) - Total messages sent to DLQ
+- `dlq_messages_count` (gauge) - Current DLQ depth
+- `dlq_age_seconds` (gauge) - Age of oldest message in DLQ
+- `dlq_replay_total` (counter) - Messages replayed from DLQ
+- `dlq_replay_success_rate` (gauge) - Success rate of replays
+- `failure_reason_distribution` (histogram) - Breakdown by error type
+
+## Known Uses
+- **E-Commerce Order Processing**: Route invalid orders to DLQ for manual review
+- **IoT Event Ingestion**: Handle malformed sensor data without blocking pipeline
+- **Payment Processing**: Isolate failed payment messages for investigation
+- **Data Warehouse ETL**: Route schema-violating records to DLQ
+- **Webhook Processing**: Handle failed webhook deliveries
+
+## Implementation Notes
+- Always include rich metadata (timestamps, retry count, error details)
+- Set appropriate retention for DLQ (balance storage cost vs investigation needs)
+- Implement monitoring and alerting on DLQ depth
+- Create runbooks for DLQ investigation and replay
+- Consider automatic archival to cheaper storage (S3, cold storage)
+- Test replay mechanism thoroughly to avoid reprocessing issues
+- Classify errors to route only unrecoverable failures to DLQ
+
+## References
+- AWS: Using Amazon SQS Dead-Letter Queues
+- Azure: Dead-Letter Queues in Service Bus
+- Google Cloud: Pub/Sub Dead-Letter Topics
+- Enterprise Integration Patterns: Dead Letter Channel
+- Martin Fowler: Fault Tolerance Patterns

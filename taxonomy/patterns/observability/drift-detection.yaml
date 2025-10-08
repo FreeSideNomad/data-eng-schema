@@ -1,0 +1,720 @@
+---
+uid: pat-drift-detection
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [observability, monitoring, drift, schema, distribution, quality]
+---
+
+# Drift Detection
+
+## Intent
+Detect and alert on unexpected changes in data schemas, statistical distributions, and data characteristics over time to identify data quality issues, upstream changes, and model degradation risks.
+
+## Context
+- Upstream systems evolve their schemas without notification
+- Data distributions shift due to business changes or data quality issues
+- ML models degrade when training/serving data distributions diverge
+- New data values appear that violate historical patterns
+- Column statistics change unexpectedly (cardinality, ranges, patterns)
+
+## Problem
+How do we automatically detect when data characteristics drift from expected patterns, whether due to legitimate business changes or data quality issues, and distinguish between the two?
+
+## Forces
+- **Change vs. Issues**: Legitimate evolution vs. data quality problems
+- **Sensitivity**: Too sensitive creates alert fatigue, too lenient misses issues
+- **Baseline Selection**: Recent data vs. long-term averages for comparison
+- **Performance**: Statistical analysis can be computationally expensive
+- **Dimensionality**: Tracking drift across many columns and metrics
+- **Actionability**: Alerts must provide enough context for investigation
+
+## Solution
+Implement multi-layered drift detection by continuously profiling data schemas and statistical distributions, comparing against baselines, and alerting when deviations exceed configurable thresholds. Track both schema drift (structural changes) and distribution drift (statistical changes).
+
+### Core Components
+
+**1. Drift Metadata Schema**
+```sql
+-- Schema drift tracking
+CREATE TABLE schema_drift_events (
+  id BIGSERIAL PRIMARY KEY,
+  dataset_id VARCHAR(255) NOT NULL,
+  detected_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  drift_type VARCHAR(50) NOT NULL, -- 'column_added', 'column_removed', 'type_changed', etc.
+  column_name VARCHAR(255),
+  old_schema JSONB,
+  new_schema JSONB,
+  severity VARCHAR(20), -- 'info', 'warning', 'critical'
+  is_breaking BOOLEAN,
+  metadata JSONB
+);
+
+-- Distribution drift tracking
+CREATE TABLE distribution_drift_metrics (
+  id BIGSERIAL PRIMARY KEY,
+  dataset_id VARCHAR(255) NOT NULL,
+  column_name VARCHAR(255) NOT NULL,
+  measurement_timestamp TIMESTAMP WITH TIME ZONE NOT NULL,
+  baseline_start_date DATE NOT NULL,
+  baseline_end_date DATE NOT NULL,
+
+  -- Statistical metrics
+  drift_score DECIMAL(10, 6), -- Overall drift score (0-1)
+  drift_method VARCHAR(50), -- 'ks_test', 'psi', 'chi_squared', etc.
+  p_value DECIMAL(10, 6),
+  is_drifted BOOLEAN,
+
+  -- Distribution characteristics
+  current_stats JSONB, -- {mean, std, min, max, percentiles, etc.}
+  baseline_stats JSONB,
+  distribution_type VARCHAR(50), -- 'numerical', 'categorical', 'temporal'
+
+  -- Value changes
+  new_values TEXT[], -- New categorical values not in baseline
+  missing_values TEXT[], -- Values present in baseline but missing now
+  cardinality_change INTEGER, -- Change in unique value count
+
+  metadata JSONB
+);
+
+CREATE INDEX idx_drift_detection ON distribution_drift_metrics(
+  dataset_id, column_name, measurement_timestamp DESC
+);
+
+CREATE INDEX idx_drifted_columns ON distribution_drift_metrics(is_drifted)
+WHERE is_drifted = TRUE;
+```
+
+**2. Drift Detection Configuration**
+```yaml
+drift_detection:
+  dataset: ds-orders-silver
+
+  # Schema drift monitoring
+  schema_monitoring:
+    enabled: true
+    check_frequency: "every_run"
+    rules:
+      - type: column_added
+        severity: warning
+        action: alert
+
+      - type: column_removed
+        severity: critical
+        action: alert_and_block
+
+      - type: type_changed
+        severity: critical
+        action: alert_and_block
+
+      - type: nullable_changed
+        severity: warning
+        action: alert
+
+  # Distribution drift monitoring
+  distribution_monitoring:
+    enabled: true
+    baseline_window_days: 30
+    comparison_window_days: 1
+    check_frequency: daily
+
+    # Numerical columns
+    numerical_drift:
+      method: kolmogorov_smirnov # or 'psi', 'wasserstein'
+      threshold: 0.05 # p-value threshold
+      columns:
+        - order_amount
+        - customer_lifetime_value
+        - discount_percent
+
+      metrics:
+        - mean_shift_threshold: 0.15  # 15% change
+        - std_shift_threshold: 0.20
+        - percentile_shift_threshold: 0.10
+
+    # Categorical columns
+    categorical_drift:
+      method: chi_squared # or 'psi', 'jensen_shannon'
+      threshold: 0.05
+      columns:
+        - order_status
+        - payment_method
+        - customer_segment
+
+      metrics:
+        - new_values_action: alert
+        - missing_values_action: alert
+        - frequency_shift_threshold: 0.10
+
+    # Temporal patterns
+    temporal_drift:
+      columns:
+        - order_timestamp
+      detect:
+        - seasonality_changes
+        - trend_breaks
+        - pattern_shifts
+
+  # Alert configuration
+  alerts:
+    critical_drift:
+      channels: [slack, pagerduty]
+      throttle_hours: 6
+
+    warning_drift:
+      channels: [slack]
+      throttle_hours: 24
+```
+
+**3. Schema Drift Detection**
+```python
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Any
+from datetime import datetime
+import json
+
+@dataclass
+class SchemaChange:
+    change_type: str  # 'column_added', 'column_removed', 'type_changed', etc.
+    column_name: str
+    old_value: Optional[Any]
+    new_value: Optional[Any]
+    is_breaking: bool
+    severity: str
+
+class SchemaDriftDetector:
+    def __init__(self, metadata_store):
+        self.metadata_store = metadata_store
+
+    def detect_schema_drift(
+        self,
+        dataset_id: str,
+        current_schema: Dict
+    ) -> List[SchemaChange]:
+        """Compare current schema against last known schema"""
+
+        # Retrieve last known schema
+        baseline_schema = self.metadata_store.get_latest_schema(dataset_id)
+
+        if not baseline_schema:
+            # First time seeing this dataset
+            self.metadata_store.store_schema(dataset_id, current_schema)
+            return []
+
+        changes = []
+
+        # Check for added columns
+        baseline_columns = set(baseline_schema.get('columns', {}).keys())
+        current_columns = set(current_schema.get('columns', {}).keys())
+
+        added_columns = current_columns - baseline_columns
+        for col in added_columns:
+            changes.append(SchemaChange(
+                change_type='column_added',
+                column_name=col,
+                old_value=None,
+                new_value=current_schema['columns'][col],
+                is_breaking=False,
+                severity='warning'
+            ))
+
+        # Check for removed columns
+        removed_columns = baseline_columns - current_columns
+        for col in removed_columns:
+            changes.append(SchemaChange(
+                change_type='column_removed',
+                column_name=col,
+                old_value=baseline_schema['columns'][col],
+                new_value=None,
+                is_breaking=True,
+                severity='critical'
+            ))
+
+        # Check for type changes in existing columns
+        common_columns = baseline_columns & current_columns
+        for col in common_columns:
+            old_type = baseline_schema['columns'][col].get('type')
+            new_type = current_schema['columns'][col].get('type')
+
+            if old_type != new_type:
+                changes.append(SchemaChange(
+                    change_type='type_changed',
+                    column_name=col,
+                    old_value=old_type,
+                    new_value=new_type,
+                    is_breaking=True,
+                    severity='critical'
+                ))
+
+            # Check nullable changes
+            old_nullable = baseline_schema['columns'][col].get('nullable', True)
+            new_nullable = current_schema['columns'][col].get('nullable', True)
+
+            if old_nullable != new_nullable:
+                changes.append(SchemaChange(
+                    change_type='nullable_changed',
+                    column_name=col,
+                    old_value=old_nullable,
+                    new_value=new_nullable,
+                    is_breaking=new_nullable is False,  # Making non-nullable is breaking
+                    severity='critical' if not new_nullable else 'warning'
+                ))
+
+        # Store current schema as new baseline if changes detected
+        if changes:
+            self.metadata_store.store_schema(dataset_id, current_schema)
+
+        return changes
+```
+
+**4. Distribution Drift Detection**
+```python
+import numpy as np
+import pandas as pd
+from scipy import stats
+from typing import Tuple
+
+class DistributionDriftDetector:
+    def __init__(self, baseline_df: pd.DataFrame):
+        self.baseline_df = baseline_df
+        self.baseline_stats = self._compute_baseline_stats()
+
+    def _compute_baseline_stats(self) -> Dict:
+        """Compute comprehensive baseline statistics"""
+        stats_dict = {}
+
+        for col in self.baseline_df.columns:
+            if pd.api.types.is_numeric_dtype(self.baseline_df[col]):
+                stats_dict[col] = {
+                    'type': 'numerical',
+                    'mean': self.baseline_df[col].mean(),
+                    'std': self.baseline_df[col].std(),
+                    'min': self.baseline_df[col].min(),
+                    'max': self.baseline_df[col].max(),
+                    'percentiles': {
+                        'p25': self.baseline_df[col].quantile(0.25),
+                        'p50': self.baseline_df[col].quantile(0.50),
+                        'p75': self.baseline_df[col].quantile(0.75),
+                        'p95': self.baseline_df[col].quantile(0.95),
+                        'p99': self.baseline_df[col].quantile(0.99),
+                    }
+                }
+            else:
+                # Categorical column
+                value_counts = self.baseline_df[col].value_counts()
+                stats_dict[col] = {
+                    'type': 'categorical',
+                    'cardinality': len(value_counts),
+                    'unique_values': value_counts.index.tolist(),
+                    'value_frequencies': value_counts.to_dict(),
+                    'top_values': value_counts.head(10).to_dict()
+                }
+
+        return stats_dict
+
+    def detect_numerical_drift(
+        self,
+        column: str,
+        current_df: pd.DataFrame,
+        method: str = 'ks_test',
+        threshold: float = 0.05
+    ) -> Tuple[bool, float, Dict]:
+        """Detect drift in numerical columns"""
+
+        baseline_data = self.baseline_df[column].dropna()
+        current_data = current_df[column].dropna()
+
+        # Kolmogorov-Smirnov test
+        if method == 'ks_test':
+            statistic, p_value = stats.ks_2samp(baseline_data, current_data)
+            is_drifted = p_value < threshold
+
+        # Population Stability Index (PSI)
+        elif method == 'psi':
+            psi_score = self._calculate_psi(baseline_data, current_data)
+            p_value = psi_score  # PSI doesn't have p-value, use score
+            is_drifted = psi_score > 0.2  # Common threshold
+
+        # Wasserstein distance
+        elif method == 'wasserstein':
+            distance = stats.wasserstein_distance(baseline_data, current_data)
+            # Normalize by baseline range
+            baseline_range = baseline_data.max() - baseline_data.min()
+            normalized_distance = distance / baseline_range if baseline_range > 0 else 0
+            p_value = normalized_distance
+            is_drifted = normalized_distance > threshold
+
+        else:
+            raise ValueError(f"Unknown method: {method}")
+
+        # Compute current statistics
+        current_stats = {
+            'mean': current_data.mean(),
+            'std': current_data.std(),
+            'min': current_data.min(),
+            'max': current_data.max(),
+        }
+
+        return is_drifted, p_value, current_stats
+
+    def detect_categorical_drift(
+        self,
+        column: str,
+        current_df: pd.DataFrame,
+        method: str = 'chi_squared',
+        threshold: float = 0.05
+    ) -> Tuple[bool, float, Dict]:
+        """Detect drift in categorical columns"""
+
+        baseline_counts = self.baseline_df[column].value_counts()
+        current_counts = current_df[column].value_counts()
+
+        # Align categories
+        all_categories = set(baseline_counts.index) | set(current_counts.index)
+        baseline_freq = [baseline_counts.get(cat, 0) for cat in all_categories]
+        current_freq = [current_counts.get(cat, 0) for cat in all_categories]
+
+        # Chi-squared test
+        if method == 'chi_squared':
+            statistic, p_value = stats.chisquare(current_freq, baseline_freq)
+            is_drifted = p_value < threshold
+
+        # Population Stability Index
+        elif method == 'psi':
+            psi_score = self._calculate_categorical_psi(baseline_counts, current_counts)
+            p_value = psi_score
+            is_drifted = psi_score > 0.2
+
+        else:
+            raise ValueError(f"Unknown method: {method}")
+
+        # Identify new and missing values
+        baseline_values = set(baseline_counts.index)
+        current_values = set(current_counts.index)
+
+        new_values = list(current_values - baseline_values)
+        missing_values = list(baseline_values - current_values)
+
+        drift_info = {
+            'new_values': new_values,
+            'missing_values': missing_values,
+            'cardinality_change': len(current_values) - len(baseline_values),
+            'current_cardinality': len(current_values)
+        }
+
+        return is_drifted, p_value, drift_info
+
+    def _calculate_psi(
+        self,
+        baseline: pd.Series,
+        current: pd.Series,
+        bins: int = 10
+    ) -> float:
+        """Calculate Population Stability Index for numerical data"""
+
+        # Create bins based on baseline
+        _, bin_edges = np.histogram(baseline, bins=bins)
+
+        # Get distributions
+        baseline_dist, _ = np.histogram(baseline, bins=bin_edges)
+        current_dist, _ = np.histogram(current, bins=bin_edges)
+
+        # Normalize to percentages
+        baseline_pct = baseline_dist / len(baseline)
+        current_pct = current_dist / len(current)
+
+        # Avoid division by zero
+        baseline_pct = np.where(baseline_pct == 0, 0.0001, baseline_pct)
+        current_pct = np.where(current_pct == 0, 0.0001, current_pct)
+
+        # Calculate PSI
+        psi = np.sum((current_pct - baseline_pct) * np.log(current_pct / baseline_pct))
+
+        return psi
+
+    def _calculate_categorical_psi(
+        self,
+        baseline_counts: pd.Series,
+        current_counts: pd.Series
+    ) -> float:
+        """Calculate PSI for categorical data"""
+
+        all_categories = set(baseline_counts.index) | set(current_counts.index)
+
+        baseline_pct = {cat: baseline_counts.get(cat, 0) / baseline_counts.sum()
+                       for cat in all_categories}
+        current_pct = {cat: current_counts.get(cat, 0) / current_counts.sum()
+                      for cat in all_categories}
+
+        psi = 0
+        for cat in all_categories:
+            b_pct = baseline_pct[cat] if baseline_pct[cat] > 0 else 0.0001
+            c_pct = current_pct[cat] if current_pct[cat] > 0 else 0.0001
+            psi += (c_pct - b_pct) * np.log(c_pct / b_pct)
+
+        return psi
+```
+
+## Structure
+
+### End-to-End Drift Detection Pipeline
+```python
+@dataclass
+class DriftDetectionResult:
+    dataset_id: str
+    timestamp: datetime
+    schema_changes: List[SchemaChange]
+    distribution_drift: Dict[str, Any]
+    has_critical_drift: bool
+    drift_summary: str
+
+def run_drift_detection_pipeline(
+    dataset_id: str,
+    current_df: pd.DataFrame,
+    config: dict
+) -> DriftDetectionResult:
+    """Complete drift detection workflow"""
+
+    # 1. Schema drift detection
+    current_schema = extract_schema(current_df)
+    schema_detector = SchemaDriftDetector(metadata_store)
+    schema_changes = schema_detector.detect_schema_drift(dataset_id, current_schema)
+
+    # 2. Load baseline data
+    baseline_df = load_baseline_data(dataset_id, config['baseline_window_days'])
+
+    if baseline_df is None or len(baseline_df) == 0:
+        # Store current data as baseline
+        store_baseline_data(dataset_id, current_df)
+        return DriftDetectionResult(
+            dataset_id=dataset_id,
+            timestamp=datetime.utcnow(),
+            schema_changes=[],
+            distribution_drift={},
+            has_critical_drift=False,
+            drift_summary="No baseline available - current data stored as baseline"
+        )
+
+    # 3. Distribution drift detection
+    dist_detector = DistributionDriftDetector(baseline_df)
+    distribution_results = {}
+
+    # Numerical columns
+    for col in config.get('numerical_columns', []):
+        if col in current_df.columns:
+            is_drifted, score, stats = dist_detector.detect_numerical_drift(
+                col, current_df,
+                method=config['numerical_drift']['method'],
+                threshold=config['numerical_drift']['threshold']
+            )
+            distribution_results[col] = {
+                'type': 'numerical',
+                'is_drifted': is_drifted,
+                'drift_score': score,
+                'current_stats': stats
+            }
+
+    # Categorical columns
+    for col in config.get('categorical_columns', []):
+        if col in current_df.columns:
+            is_drifted, score, info = dist_detector.detect_categorical_drift(
+                col, current_df,
+                method=config['categorical_drift']['method'],
+                threshold=config['categorical_drift']['threshold']
+            )
+            distribution_results[col] = {
+                'type': 'categorical',
+                'is_drifted': is_drifted,
+                'drift_score': score,
+                'drift_info': info
+            }
+
+    # 4. Determine overall drift status
+    has_critical_drift = (
+        any(change.severity == 'critical' for change in schema_changes) or
+        any(result['is_drifted'] for result in distribution_results.values())
+    )
+
+    # 5. Store drift metrics
+    store_drift_metrics(dataset_id, schema_changes, distribution_results)
+
+    return DriftDetectionResult(
+        dataset_id=dataset_id,
+        timestamp=datetime.utcnow(),
+        schema_changes=schema_changes,
+        distribution_drift=distribution_results,
+        has_critical_drift=has_critical_drift,
+        drift_summary=generate_drift_summary(schema_changes, distribution_results)
+    )
+```
+
+## Consequences
+
+### Benefits
+- **Early Warning**: Detect upstream changes before downstream impact
+- **Model Protection**: Prevent ML model degradation from distribution shift
+- **Quality Assurance**: Catch data quality issues masked as distribution changes
+- **Change Management**: Track schema evolution over time
+- **Root Cause Analysis**: Statistical evidence aids debugging
+
+### Drawbacks
+- **Computational Cost**: Statistical tests expensive on large datasets
+- **False Positives**: Legitimate business changes trigger alerts
+- **Baseline Selection**: Choosing appropriate comparison window is challenging
+- **Interpretability**: Statistical metrics may not be business-friendly
+- **Storage Overhead**: Historical baselines require significant storage
+
+## Applicability
+
+**Use when**:
+- ML models deployed in production (feature drift detection)
+- Upstream data sources are not fully controlled
+- Data contracts are informal or nonexistent
+- Business logic depends on statistical assumptions
+- Historical data patterns are stable and meaningful
+
+**Avoid when**:
+- Data is inherently chaotic with no stable patterns
+- Upstream sources have strong data contracts
+- Cost of false alerts exceeds cost of missed drift
+- No historical baseline available for comparison
+
+## Required Traits
+- **Historical Baselines**: Representative historical data for comparison
+- **Statistical Tooling**: Libraries for distribution comparison
+- **Metadata Storage**: Track schemas and statistics over time
+- **Alerting System**: Notify stakeholders of drift events
+
+## Related Patterns
+- **Complements**: `pat-contract-testing`, `pat-anomaly-detection`
+- **Requires**: Statistical profiling, metadata versioning
+- **Enables**: Automated model retraining triggers
+- **Alternative**: `pat-schema-enforcement` for strict schema validation
+
+## Tradeoffs
+| Aspect | Sensitive Detection | Conservative Detection |
+|--------|-------------------|----------------------|
+| False Positives | High | Low |
+| False Negatives | Low | High |
+| Computation Cost | Higher | Lower |
+| Change Detection Speed | Faster | Slower |
+| Alert Fatigue | Higher risk | Lower risk |
+
+## Checks
+```yaml
+checks:
+  - id: chk-drift-monitoring-enabled
+    type: configuration
+    description: Production datasets should have drift detection enabled
+    severity: warning
+    scope: production datasets
+
+  - id: chk-baseline-exists
+    type: presence
+    description: Drift detection requires valid baseline data
+    severity: error
+
+  - id: chk-drift-thresholds-defined
+    type: configuration
+    description: Drift detection thresholds must be explicitly configured
+    severity: warning
+```
+
+## Metrics to Watch
+- `schema_drift_events_total` (counter) - Schema changes detected
+- `distribution_drift_score` (gauge) - Drift score per column
+- `drifted_columns_count` (gauge) - Number of columns with detected drift
+- `drift_detection_duration_seconds` (histogram) - Detection performance
+- `baseline_age_days` (gauge) - Age of baseline data
+- `drift_false_positive_rate` (gauge) - Estimated false positive rate
+
+## Known Uses
+- **ML Model Monitoring**: Detect training/serving skew in features
+- **Data Lake Quality**: Monitor ingested data for schema evolution
+- **API Evolution**: Track changes in upstream API responses
+- **CDC Pipelines**: Detect source system schema changes
+- **A/B Testing**: Identify population drift between experiment groups
+
+## Implementation Examples
+
+### Evidently AI Integration
+```python
+from evidently import ColumnMapping
+from evidently.report import Report
+from evidently.metric_preset import DataDriftPreset
+
+def detect_drift_with_evidently(baseline_df, current_df, column_mapping):
+    """Use Evidently AI for comprehensive drift detection"""
+
+    report = Report(metrics=[
+        DataDriftPreset()
+    ])
+
+    report.run(
+        reference_data=baseline_df,
+        current_data=current_df,
+        column_mapping=column_mapping
+    )
+
+    # Extract drift results
+    result = report.as_dict()
+
+    drift_detected = result['metrics'][0]['result']['dataset_drift']
+    drifted_columns = [
+        col for col, info in result['metrics'][0]['result']['drift_by_columns'].items()
+        if info['drift_detected']
+    ]
+
+    return {
+        'drift_detected': drift_detected,
+        'drifted_columns': drifted_columns,
+        'drift_share': result['metrics'][0]['result']['share_of_drifted_columns']
+    }
+```
+
+### DBT Drift Detection Test
+```sql
+-- models/tests/test_distribution_drift.sql
+-- Detect significant changes in order amount distribution
+
+WITH baseline AS (
+  SELECT
+    AVG(amount) as mean_amount,
+    STDDEV(amount) as std_amount,
+    PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY amount) as median_amount
+  FROM {{ ref('orders_silver') }}
+  WHERE order_date BETWEEN CURRENT_DATE - INTERVAL '30 days' AND CURRENT_DATE - INTERVAL '7 days'
+),
+current AS (
+  SELECT
+    AVG(amount) as mean_amount,
+    STDDEV(amount) as std_amount,
+    PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY amount) as median_amount
+  FROM {{ ref('orders_silver') }}
+  WHERE order_date >= CURRENT_DATE - INTERVAL '1 day'
+),
+drift_check AS (
+  SELECT
+    ABS(c.mean_amount - b.mean_amount) / NULLIF(b.mean_amount, 0) as mean_shift_pct,
+    ABS(c.std_amount - b.std_amount) / NULLIF(b.std_amount, 0) as std_shift_pct,
+    ABS(c.median_amount - b.median_amount) / NULLIF(b.median_amount, 0) as median_shift_pct
+  FROM baseline b
+  CROSS JOIN current c
+)
+SELECT *
+FROM drift_check
+WHERE
+  mean_shift_pct > 0.15  -- 15% change in mean
+  OR std_shift_pct > 0.20  -- 20% change in std
+  OR median_shift_pct > 0.15  -- 15% change in median
+```
+
+## References
+- "Failing Loudly: An Empirical Study of Methods for Detecting Dataset Shift" (Rabanser et al., 2019)
+- Evidently AI Documentation: https://docs.evidentlyai.com/
+- "A Survey on Concept Drift Adaptation" (Gama et al., 2014)
+- AWS SageMaker Model Monitor: Data Drift Detection
+- Google Cloud Vertex AI: Model Monitoring for Drift

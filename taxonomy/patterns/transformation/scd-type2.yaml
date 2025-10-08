@@ -1,0 +1,117 @@
+---
+uid: pat-scd-type2
+name: SCD Type 2 (Slowly Changing Dimension)
+category: transformation
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Track full history of dimension changes by creating new rows with effective date ranges, enabling point-in-time and trend analysis.
+
+context: |
+  Dimensions like Customer, Product, or Employee change over time. Analysts need to answer questions like "What was the customer's address when this order was placed?" or "How have product prices changed over time?"
+
+problem: |
+  Overwriting dimension values (SCD Type 1) loses history. Storing only current values prevents historical analysis and violates auditing requirements.
+
+forces:
+  - Historical analysis requires tracking dimension changes over time.
+  - Storage costs increase with history retention.
+  - Queries become more complex (need to join on time ranges).
+  - Must define what constitutes a "change" (all columns vs. specific attributes).
+
+solution: |
+  When a dimension attribute changes:
+  1. Mark the current row as expired (set `effective_to` date, `is_current=false`).
+  2. Insert a new row with updated values (set `effective_from` date, `is_current=true`).
+  3. Assign surrogate key to new row (auto-increment or hash).
+
+  **Schema**:
+  ```sql
+  CREATE TABLE dim_customer (
+    customer_key BIGINT PRIMARY KEY,  -- Surrogate key
+    customer_id STRING,                -- Natural key
+    name STRING,
+    address STRING,
+    effective_from DATE,
+    effective_to DATE,                 -- NULL for current row
+    is_current BOOLEAN
+  );
+  ```
+
+  **Query Pattern** (point-in-time):
+  ```sql
+  SELECT *
+  FROM fact_orders f
+  JOIN dim_customer d
+    ON f.customer_id = d.customer_id
+   AND f.order_date BETWEEN d.effective_from AND COALESCE(d.effective_to, '9999-12-31');
+  ```
+
+structure:
+  - Input: Changed dimension records (from CDC, batch loads).
+  - Comparison: Detect changes by comparing with current row.
+  - Expiration: Update current row (set effective_to, is_current=false).
+  - Insertion: Insert new row with updated values.
+  - Output: Dimension table with full history.
+
+consequences:
+  benefits:
+    - Complete history for auditing and compliance.
+    - Enables trend analysis and point-in-time queries.
+    - Preserves context for historical fact records.
+  drawbacks:
+    - Dimension tables grow large (one row per change).
+    - Queries more complex (time range joins).
+    - Storage costs higher than SCD Type 1.
+    - Surrogate key management adds complexity.
+
+applicability:
+  use_when:
+    - Historical analysis is required.
+    - Compliance mandates audit trails.
+    - Dimension changes are moderate in frequency.
+    - Point-in-time accuracy is critical (e.g., pricing, addresses).
+  avoid_when:
+    - Only current state matters (use SCD Type 1).
+    - Dimensions change too frequently (use fact table timestamps).
+    - Storage costs prohibitive.
+
+tradeoffs:
+  - storage: High (rows per change)
+  - query_complexity: High (time range joins)
+  - historical_accuracy: High (full history)
+  - write_complexity: Medium (detect changes, expire, insert)
+
+required_traits: []
+
+must_have_checks:
+  - chk-scd-single-current-row
+  - chk-scd-no-gaps
+
+metrics_to_watch:
+  - scd_changes_per_day
+  - dimension_row_count
+  - scd_processing_duration
+
+known_uses:
+  - context: Retail data warehouse tracking product prices over time.
+    outcome: SCD Type 2 on dim_product enabled "price change impact" analysis; identified pricing errors causing revenue loss.
+  - context: HR analytics tracking employee department changes.
+    outcome: Maintained complete job history; enabled tenure and promotion analysis.
+
+related_patterns:
+  - uid: pat-scd-type1
+    relationship: alternative
+  - uid: pat-scd-type6
+    relationship: hybrid
+  - uid: pat-merge-upsert
+    relationship: implements_logic
+
+references:
+  - title: "The Data Warehouse Toolkit"
+    author: "Ralph Kimball & Margy Ross"
+    year: 2013
+    url: "https://www.kimballgroup.com/"
+    relevance: "Definitive guide to slowly changing dimensions and dimensional modeling."

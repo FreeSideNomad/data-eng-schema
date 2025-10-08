@@ -1,0 +1,565 @@
+---
+uid: pat-dimensional-modeling
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [analytics, data-warehouse, star-schema, modeling]
+---
+
+# Dimensional Modeling (Star Schema)
+
+## Intent
+Structure analytical data into fact and dimension tables to optimize query performance, simplify business logic, and enable intuitive self-service analytics.
+
+## Context
+- Analytical queries require joins across multiple business entities
+- Normalized schemas (3NF) require complex joins, degrading query performance
+- Business users need intuitive, denormalized views of data
+- Aggregations and metrics calculated repeatedly across queries
+- Historical tracking of dimensional attributes (SCD)
+
+## Problem
+How do we organize analytical data to balance query performance, storage efficiency, and ease of understanding for business users?
+
+## Forces
+- **Query Performance vs. Storage**: Denormalization improves queries but increases storage
+- **Flexibility vs. Structure**: Star schema is rigid but performant
+- **Historical Accuracy**: Need to track dimension changes over time
+- **Grain Definition**: Fact table granularity determines analytical capabilities
+- **Dimension Conformity**: Shared dimensions must be consistent across facts
+
+## Solution
+Organize data into fact tables (measurements/events) and dimension tables (context/attributes) in a star or snowflake schema.
+
+### Star Schema Components
+
+**Fact Table**: Measurements at a specific grain
+```sql
+CREATE TABLE fact_orders (
+    order_key BIGINT PRIMARY KEY,      -- Surrogate key
+    order_id STRING,                    -- Business key
+    order_date_key INT,                 -- FK to dim_date
+    customer_key INT,                   -- FK to dim_customer
+    product_key INT,                    -- FK to dim_product
+    store_key INT,                      -- FK to dim_store
+
+    -- Measures (additive)
+    quantity INT,
+    unit_price DECIMAL(10,2),
+    discount_amount DECIMAL(10,2),
+    tax_amount DECIMAL(10,2),
+    total_amount DECIMAL(10,2),
+
+    -- Semi-additive measures
+    inventory_balance INT,
+
+    -- Non-additive measures
+    unit_cost DECIMAL(10,2),
+    profit_margin_pct DECIMAL(5,2),
+
+    -- Metadata
+    created_at TIMESTAMP,
+    updated_at TIMESTAMP
+)
+PARTITIONED BY (order_date_key);
+```
+
+**Dimension Table**: Descriptive attributes
+```sql
+CREATE TABLE dim_customer (
+    customer_key INT PRIMARY KEY,       -- Surrogate key
+    customer_id STRING,                 -- Business key (natural key)
+
+    -- Attributes
+    customer_name STRING,
+    email STRING,
+    phone STRING,
+    customer_segment STRING,            -- e.g., 'premium', 'standard'
+    customer_type STRING,               -- e.g., 'retail', 'wholesale'
+    loyalty_tier STRING,
+
+    -- Geographic hierarchy
+    city STRING,
+    state STRING,
+    country STRING,
+    region STRING,
+
+    -- SCD Type 2 fields
+    effective_date DATE,
+    expiration_date DATE,
+    is_current BOOLEAN,
+    version INT,
+
+    -- Metadata
+    created_at TIMESTAMP,
+    updated_at TIMESTAMP
+);
+```
+
+## Structure
+
+### Star Schema Design
+```yaml
+data_warehouse:
+  schema_type: star
+
+  fact_tables:
+    - name: fact_orders
+      grain: one row per order line item
+      type: transaction
+      measures:
+        - quantity (additive)
+        - total_amount (additive)
+        - profit_margin_pct (non-additive)
+      dimensions:
+        - dim_date (order_date_key)
+        - dim_customer (customer_key)
+        - dim_product (product_key)
+        - dim_store (store_key)
+      partitioning: order_date_key
+
+    - name: fact_inventory_snapshot
+      grain: daily inventory balance per product per store
+      type: periodic_snapshot
+      measures:
+        - quantity_on_hand (semi-additive, not additive over time)
+        - quantity_allocated (semi-additive)
+      dimensions:
+        - dim_date (snapshot_date_key)
+        - dim_product (product_key)
+        - dim_store (store_key)
+
+  dimension_tables:
+    - name: dim_date
+      type: conformed
+      grain: one row per calendar day
+      scd_type: 0  # No changes
+      attributes:
+        - date, day_of_week, week_of_year, month, quarter, year
+        - is_holiday, is_weekend, fiscal_period
+
+    - name: dim_customer
+      type: conformed
+      grain: one row per customer version
+      scd_type: 2  # Track history
+      natural_key: customer_id
+      attributes:
+        - customer_name, email, segment, geographic_hierarchy
+
+    - name: dim_product
+      type: standard
+      grain: one row per product
+      scd_type: 1  # Overwrite
+      natural_key: product_id
+      attributes:
+        - product_name, category, brand, price
+```
+
+### Slowly Changing Dimensions (SCD)
+
+**Type 1: Overwrite (No History)**
+```sql
+-- Update existing record, lose history
+UPDATE dim_product
+SET product_name = 'New Product Name',
+    price = 99.99,
+    updated_at = CURRENT_TIMESTAMP
+WHERE product_id = 'PROD-123';
+```
+
+**Type 2: Add New Row (Track History)**
+```sql
+-- Expire current record
+UPDATE dim_customer
+SET is_current = FALSE,
+    expiration_date = CURRENT_DATE - 1
+WHERE customer_id = 'CUST-456' AND is_current = TRUE;
+
+-- Insert new version
+INSERT INTO dim_customer (
+    customer_key, customer_id, customer_name, customer_segment,
+    effective_date, expiration_date, is_current, version
+) VALUES (
+    NEXT_KEY(), 'CUST-456', 'Jane Doe', 'premium',
+    CURRENT_DATE, '9999-12-31', TRUE, 2
+);
+```
+
+**Type 3: Add Attribute Column (Limited History)**
+```sql
+ALTER TABLE dim_product
+ADD COLUMN previous_price DECIMAL(10,2);
+
+UPDATE dim_product
+SET previous_price = price,
+    price = 119.99
+WHERE product_id = 'PROD-789';
+```
+
+## Consequences
+
+### Benefits
+- **Query Performance**: Denormalized structure reduces joins (1 fact + N dimensions vs. 10+ normalized tables)
+- **Intuitive**: Business users understand star schema easily
+- **Consistent Metrics**: Conformed dimensions ensure consistent definitions
+- **Historical Analysis**: SCD Type 2 enables point-in-time queries
+- **BI Tool Friendly**: Most BI tools optimize for star schema
+
+### Drawbacks
+- **Storage Overhead**: Denormalization duplicates data
+- **Update Complexity**: SCD Type 2 requires careful update logic
+- **Dimension Size**: Large dimensions can become bottlenecks
+- **Rigid Structure**: Schema changes require planning
+- **ETL Complexity**: Building and maintaining dimensions requires effort
+
+## Applicability
+
+**Use when**:
+- Building analytical data warehouse or data mart
+- Queries are primarily aggregations with filters
+- Business users need self-service analytics
+- Historical tracking is important
+- Using BI tools (Tableau, Power BI, Looker)
+
+**Avoid when**:
+- Highly normalized OLTP queries (use 3NF instead)
+- Exploratory data science (data lake may be better)
+- Real-time operational reporting (use OLTP replicas)
+- Schema changes very frequently
+
+## Required Traits
+- **Grain Definition**: Each fact table must have clear, atomic grain
+- **Surrogate Keys**: Use surrogate keys for dimensions (not natural keys)
+- **Conformed Dimensions**: Shared dimensions must be identical
+- **Date Dimension**: Nearly always required for time-based analysis
+
+## Related Patterns
+- **Complements**: `pat-aggregation-tables`, `pat-bridge-tables`
+- **Requires**: `pat-scd-type-2`, `pat-conformed-dimensions`
+- **Alternative**: `pat-data-vault` (for more flexible modeling)
+- **Part of**: Kimball Dimensional Modeling methodology
+
+## Tradeoffs
+
+| Aspect | Star Schema | Snowflake Schema | Normalized (3NF) |
+|--------|-------------|------------------|------------------|
+| Query Performance | High (fewer joins) | Medium | Low (many joins) |
+| Storage Efficiency | Lower (denormalized) | Medium | High (normalized) |
+| BI Tool Support | Excellent | Good | Fair |
+| Maintenance | Medium | Higher | Lower |
+| Flexibility | Lower | Medium | Higher |
+
+## Checks
+```yaml
+checks:
+  - id: chk-grain-documented
+    type: documentation
+    description: Fact tables must document grain explicitly
+    severity: error
+
+  - id: chk-surrogate-keys
+    type: validation
+    description: Dimension tables should use surrogate keys
+    severity: warning
+
+  - id: chk-date-dimension
+    type: presence
+    description: Star schema should include date dimension
+    severity: warning
+
+  - id: chk-foreign-key-constraints
+    type: validation
+    description: Fact tables should have FKs to all dimensions
+    severity: error
+
+  - id: chk-fact-granularity
+    type: validation
+    description: Fact table should have consistent grain
+    severity: error
+```
+
+## Metrics to Watch
+- `dimension_table_size_rows` (gauge)
+- `fact_table_size_rows` (gauge)
+- `dimension_scd_updates_total` (counter)
+- `query_join_count_avg` (gauge) - Should be low in star schema
+- `query_response_time_p95` (histogram)
+- `dimension_cardinality` (gauge)
+
+## Known Uses
+- **Retail Analytics**: Sales fact with product, store, date, customer dimensions
+- **Financial Reporting**: Transaction fact with account, time, entity dimensions
+- **Marketing Analytics**: Campaign fact with campaign, channel, date dimensions
+- **Healthcare**: Patient visit fact with patient, provider, diagnosis, date dimensions
+
+## Implementation Examples
+
+### Building Dimension Table (SCD Type 2)
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, lit, current_date, max as _max
+from delta.tables import DeltaTable
+
+spark = SparkSession.builder.appName("dim-customer").getOrCreate()
+
+def upsert_customer_dimension(new_customers_df):
+    """
+    Upsert customer dimension with SCD Type 2
+    """
+    dim_path = "s3://warehouse/dim_customer"
+
+    # Load existing dimension
+    dim_table = DeltaTable.forPath(spark, dim_path)
+    existing_dim = dim_table.toDF()
+
+    # Get current records
+    current_dim = existing_dim.filter(col("is_current") == True)
+
+    # Identify changes (natural key = customer_id)
+    changes = new_customers_df.join(
+        current_dim,
+        new_customers_df.customer_id == current_dim.customer_id,
+        "left"
+    ).filter(
+        # Changed if attributes differ
+        (col("new.customer_name") != col("current.customer_name")) |
+        (col("new.customer_segment") != col("current.customer_segment"))
+    )
+
+    # Expire old records
+    dim_table.update(
+        condition = col("customer_id").isin([r.customer_id for r in changes.collect()]) & (col("is_current") == True),
+        set = {
+            "is_current": lit(False),
+            "expiration_date": current_date() - 1
+        }
+    )
+
+    # Insert new versions
+    new_versions = changes.select(
+        col("customer_id"),
+        col("customer_name"),
+        col("customer_segment"),
+        # ... other attributes
+    ).withColumn("customer_key", monotonically_increasing_id()) \
+     .withColumn("effective_date", current_date()) \
+     .withColumn("expiration_date", lit("9999-12-31").cast("date")) \
+     .withColumn("is_current", lit(True)) \
+     .withColumn("version", col("version") + 1)
+
+    new_versions.write.format("delta").mode("append").save(dim_path)
+```
+
+### Building Fact Table
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, broadcast
+
+spark = SparkSession.builder.appName("fact-orders").getOrCreate()
+
+# Read source data
+orders = spark.read.table("bronze.orders")
+
+# Load dimensions for key lookups
+dim_customer = spark.read.table("warehouse.dim_customer").filter(col("is_current") == True)
+dim_product = spark.read.table("warehouse.dim_product")
+dim_date = spark.read.table("warehouse.dim_date")
+
+# Join to get surrogate keys
+fact_orders = orders \
+    .join(broadcast(dim_customer), orders.customer_id == dim_customer.customer_id, "left") \
+    .join(broadcast(dim_product), orders.product_id == dim_product.product_id, "left") \
+    .join(broadcast(dim_date), orders.order_date == dim_date.date, "left") \
+    .select(
+        # Surrogate keys
+        dim_date.date_key.alias("order_date_key"),
+        dim_customer.customer_key.alias("customer_key"),
+        dim_product.product_key.alias("product_key"),
+
+        # Measures
+        orders.quantity,
+        orders.unit_price,
+        orders.total_amount,
+
+        # Degenerate dimensions (attributes only in fact)
+        orders.order_id,
+        orders.line_item_number
+    )
+
+# Write fact table (partitioned by date)
+fact_orders.write \
+    .format("delta") \
+    .mode("append") \
+    .partitionBy("order_date_key") \
+    .saveAsTable("warehouse.fact_orders")
+```
+
+### Date Dimension Generation
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, dayofweek, weekofyear, month, quarter, year
+from datetime import datetime, timedelta
+
+def generate_date_dimension(start_date, end_date):
+    """
+    Generate comprehensive date dimension
+    """
+    dates = []
+    current = start_date
+    while current <= end_date:
+        dates.append((current,))
+        current += timedelta(days=1)
+
+    date_df = spark.createDataFrame(dates, ["date"])
+
+    dim_date = date_df.select(
+        # Surrogate key
+        col("date").cast("string").replace("-", "").cast("int").alias("date_key"),
+
+        # Natural key
+        col("date"),
+
+        # Date parts
+        dayofweek("date").alias("day_of_week"),
+        weekofyear("date").alias("week_of_year"),
+        month("date").alias("month"),
+        quarter("date").alias("quarter"),
+        year("date").alias("year"),
+
+        # Business logic
+        when(dayofweek("date").isin([1, 7]), True).otherwise(False).alias("is_weekend"),
+        # Add is_holiday logic based on business calendar
+    )
+
+    return dim_date
+
+# Generate 10 years of dates
+start = datetime(2020, 1, 1).date()
+end = datetime(2030, 12, 31).date()
+dim_date = generate_date_dimension(start, end)
+
+dim_date.write.format("delta").mode("overwrite").saveAsTable("warehouse.dim_date")
+```
+
+### Analytical Query Example
+```sql
+-- Star schema query: Monthly sales by customer segment and product category
+SELECT
+    d.year,
+    d.month,
+    c.customer_segment,
+    p.product_category,
+    COUNT(DISTINCT f.order_id) as order_count,
+    SUM(f.quantity) as total_quantity,
+    SUM(f.total_amount) as total_revenue,
+    AVG(f.total_amount) as avg_order_value
+FROM fact_orders f
+JOIN dim_date d ON f.order_date_key = d.date_key
+JOIN dim_customer c ON f.customer_key = c.customer_key
+JOIN dim_product p ON f.product_key = p.product_key
+WHERE d.year = 2025
+  AND d.quarter IN (3, 4)
+  AND c.customer_segment = 'premium'
+GROUP BY d.year, d.month, c.customer_segment, p.product_category
+ORDER BY d.year, d.month, total_revenue DESC;
+```
+
+### Point-in-Time Query (SCD Type 2)
+```sql
+-- Find customer segment as of specific date (historical query)
+SELECT
+    f.order_id,
+    f.order_date,
+    c.customer_name,
+    c.customer_segment,  -- Segment as of order date
+    f.total_amount
+FROM fact_orders f
+JOIN dim_date d ON f.order_date_key = d.date_key
+JOIN dim_customer c ON f.customer_key = c.customer_key
+WHERE d.date = '2025-06-15'
+  AND c.effective_date <= d.date
+  AND c.expiration_date >= d.date;
+-- Returns customer segment as it was on 2025-06-15
+```
+
+### Bridge Table for Many-to-Many
+```sql
+-- Product can have multiple categories (many-to-many)
+CREATE TABLE bridge_product_category (
+    product_key INT,
+    category_key INT,
+    weight DECIMAL(5,4),  -- For weighted allocation
+    PRIMARY KEY (product_key, category_key)
+);
+
+-- Query using bridge table
+SELECT
+    d.year,
+    c.category_name,
+    SUM(f.total_amount * b.weight) as allocated_revenue
+FROM fact_orders f
+JOIN bridge_product_category b ON f.product_key = b.product_key
+JOIN dim_category c ON b.category_key = c.category_key
+JOIN dim_date d ON f.order_date_key = d.date_key
+WHERE d.year = 2025
+GROUP BY d.year, c.category_name;
+```
+
+### dbt Model for Dimension
+```yaml
+# models/warehouse/dim_customer.sql
+{{
+  config(
+    materialized='incremental',
+    unique_key='customer_key',
+    incremental_strategy='merge'
+  )
+}}
+
+WITH source_customers AS (
+    SELECT * FROM {{ ref('stg_customers') }}
+),
+
+current_dim AS (
+    {% if is_incremental() %}
+    SELECT * FROM {{ this }} WHERE is_current = TRUE
+    {% else %}
+    SELECT * FROM (VALUES (NULL, NULL)) AS t(customer_id, customer_name) WHERE 1=0
+    {% endif %}
+),
+
+changes AS (
+    SELECT
+        s.*,
+        c.customer_key,
+        c.version,
+        CASE
+            WHEN c.customer_id IS NULL THEN 'insert'
+            WHEN s.customer_name != c.customer_name OR s.customer_segment != c.customer_segment THEN 'update'
+            ELSE 'no_change'
+        END AS change_type
+    FROM source_customers s
+    LEFT JOIN current_dim c ON s.customer_id = c.customer_id
+)
+
+SELECT
+    COALESCE(customer_key, {{ generate_surrogate_key(['customer_id', 'current_date']) }}) AS customer_key,
+    customer_id,
+    customer_name,
+    customer_segment,
+    CURRENT_DATE AS effective_date,
+    DATE '9999-12-31' AS expiration_date,
+    TRUE AS is_current,
+    COALESCE(version, 0) + 1 AS version
+FROM changes
+WHERE change_type IN ('insert', 'update')
+```
+
+## References
+- Ralph Kimball: The Data Warehouse Toolkit
+- Kimball Group: Dimensional Modeling Techniques
+- Slowly Changing Dimensions (SCD) Best Practices
+- Star Schema vs. Snowflake Schema
+- Conformed Dimensions in Enterprise Data Warehouse

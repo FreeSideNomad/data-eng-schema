@@ -1,0 +1,108 @@
+---
+# Anti-Pattern Template - Copy this file to document harmful practices
+# See /docs/60-how-to-author-patterns.md for detailed instructions
+
+uid: apn-{kebab-case-name}
+name: Human-Readable Anti-Pattern Name
+severity: low|medium|high|critical
+version: 0.1.0
+status: draft
+---
+
+# One-sentence summary of what harm this anti-pattern causes.
+intent: |
+  Replace with clear statement of the negative impact.
+
+# Why do engineers fall into this trap?
+context: |
+  Describe the conditions or pressures that lead teams to adopt this anti-pattern.
+  What makes it seem appealing initially?
+
+# The core problem with this approach.
+problem: |
+  Explain what goes wrong when this anti-pattern is used.
+  Include failure modes, bugs, performance issues, or technical debt.
+
+# Why this pattern initially appears attractive.
+forces:
+  - Perceived benefit 1 (that turns out to be false or insufficient)
+  - Perceived benefit 2
+  - Pressure or constraint that drives adoption
+
+# What typically happens when this anti-pattern is implemented.
+typical_implementation: |
+  Describe how this anti-pattern typically manifests in code or architecture.
+  Provide pseudocode or configuration examples if helpful.
+
+# Negative outcomes and damage caused.
+consequences:
+  symptoms:
+    - Symptom 1 (e.g., data inconsistency, performance degradation)
+    - Symptom 2
+    - Symptom 3
+  impacts:
+    - Business impact 1 (e.g., lost revenue, compliance violation)
+    - Technical impact 2 (e.g., unrecoverable data, cascading failures)
+    - Organizational impact 3 (e.g., eroded trust, increased toil)
+
+# Correct patterns to use instead.
+alternatives:
+  - uid: pat-correct-pattern-1
+    why: "Explanation of why this pattern solves the problem correctly."
+
+  - uid: pat-correct-pattern-2
+    why: "Explanation of why this pattern is better."
+
+# How to detect and measure the presence of this anti-pattern.
+detection:
+  indicators:
+    - Indicator 1 (e.g., "Transactions span multiple databases")
+    - Indicator 2 (e.g., "No DLQ configured for failed messages")
+    - Indicator 3
+  queries:
+    - description: "Query or check to detect this anti-pattern"
+      example: "SELECT COUNT(*) FROM table WHERE ..."
+
+# How to migrate away from this anti-pattern.
+remediation:
+  steps:
+    - step: 1
+      action: "First step to fix"
+      note: "Considerations or risks"
+
+    - step: 2
+      action: "Second step"
+      note: "Additional details"
+
+  effort: low|medium|high|very-high
+  risk: low|medium|high
+
+# Real-world examples of this anti-pattern causing issues.
+known_incidents:
+  - context: "Description of scenario where this anti-pattern was used"
+    outcome: "What went wrong and the impact"
+    lesson: "Key takeaway"
+
+  - context: "Another real-world example"
+    outcome: "Result"
+    lesson: "Lesson learned"
+
+# Related anti-patterns and patterns.
+related:
+  - uid: apn-related-anti-pattern
+    relationship: similar|compounding
+
+  - uid: pat-prevents-this
+    relationship: solves
+
+# External references on this anti-pattern.
+references:
+  - title: "Reference Title"
+    url: "https://example.com"
+    relevance: "Why this reference is relevant."
+
+# Tags for categorization.
+tags:
+  - tag1
+  - tag2
+  - tag3

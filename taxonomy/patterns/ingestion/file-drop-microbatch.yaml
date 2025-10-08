@@ -1,0 +1,144 @@
+---
+uid: pat-file-drop-microbatch
+name: File Drop Micro-Batch Ingestion
+category: ingestion
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Ingest data from files dropped into cloud storage or SFTP locations using small, frequent batch windows to balance latency, cost, and reliability.
+
+context: |
+  Many upstream systems (ERP, CRM, third-party vendors, legacy applications) export data as files (CSV, JSON, Parquet, XML) on regular schedules or triggered events. These files land in shared storage locations (S3, GCS, Azure Blob, SFTP) and need to be ingested into data platforms. Traditional daily batches are too slow for modern analytics; pure streaming is overkill for file-based sources.
+
+problem: |
+  Large daily batch processing creates high latency and risks overwhelming downstream systems with massive spikes. Processing files individually as they arrive is inefficient and expensive (cold starts, compute spin-up). Need to balance freshness, cost, and reliability when ingesting file-based data.
+
+forces:
+  - Files may arrive irregularly (hourly, daily, or on-demand).
+  - File sizes vary from kilobytes to gigabytes.
+  - Must detect new files reliably without duplicates or missed files.
+  - Processing should be cost-efficient (avoid continuous polling).
+  - Downstream systems need data fresher than daily batches.
+  - Schema evolution and malformed files must be handled gracefully.
+
+solution: |
+  Use event-driven micro-batch processing triggered by file arrival notifications:
+
+  **Mechanism**:
+  - Storage system emits events on file creation (S3 Event Notifications, GCS Object Change Notifications).
+  - Event triggers processing function or queues batch job (Lambda, Cloud Functions, Airflow sensor).
+  - Files are grouped into micro-batches by time window (5min, 15min, hourly) or count threshold.
+  - Each micro-batch processes multiple files atomically with checkpointing.
+  - Successfully processed files are archived or marked complete.
+
+  **Batching Strategy**:
+  - Time-based: Process all files arrived in last N minutes.
+  - Count-based: Process when N files accumulate.
+  - Size-based: Process when cumulative size exceeds threshold.
+  - Hybrid: Trigger on first condition met (timeout or count).
+
+structure:
+  - Source: File drop location (S3 bucket, GCS bucket, SFTP)
+  - Event Source: Object storage notifications (S3 Events, Pub/Sub)
+  - Batch Coordinator: Scheduler or streaming job that groups files
+  - Processing Engine: Spark, Beam, Lambda, Glue
+  - Checkpoint Store: DynamoDB, Firestore, database tracking processed files
+  - Target: Data lake bronze layer, staging tables
+
+consequences:
+  benefits:
+    - Reduced latency compared to daily batches (minutes to hours vs. days).
+    - Better resource utilization than per-file processing (amortized startup costs).
+    - Event-driven reduces polling overhead and costs.
+    - Natural backpressure via batch size limits.
+    - Simplified error handling (retry entire batch vs. individual records).
+    - Can leverage serverless compute for cost efficiency.
+  drawbacks:
+    - More complex than simple daily batch jobs.
+    - Requires reliable file notification mechanism.
+    - Small batches may not fully utilize parallel processing.
+    - Late-arriving files may create multiple versions of same time window.
+    - File ordering within batch may be non-deterministic.
+
+applicability:
+  use_when:
+    - Files arrive throughout the day requiring <1 hour latency.
+    - File volumes justify batch processing (10s to 1000s of files per day).
+    - Storage platform supports event notifications.
+    - Cost optimization requires avoiding continuous processing.
+    - Downstream systems can handle micro-batch arrivals.
+  avoid_when:
+    - Files arrive once per day (use simple scheduled batch).
+    - Sub-second latency required (use streaming ingestion).
+    - File arrival is too sparse (<10 files/day) for batching efficiency.
+    - No event notification capability (must poll).
+
+tradeoffs:
+  - latency: Medium (5-60 minutes typical)
+  - cost: Low to medium (event-driven reduces waste)
+  - complexity: Medium (requires event handling and batching logic)
+  - throughput: High (can process many files in parallel)
+  - reliability: High (at-least-once with checkpointing)
+
+required_traits:
+  - pat-idempotent
+  - pat-retryable
+
+must_have_checks:
+  - chk-file-arrival-rate
+  - chk-batch-processing-lag
+  - chk-duplicate-file-detection
+  - chk-schema-validation
+
+metrics_to_watch:
+  - files_processed_per_batch
+  - batch_processing_duration_seconds
+  - file_to_ingestion_lag_minutes
+  - failed_files_count
+  - batch_size_mb
+  - duplicate_files_skipped
+
+known_uses:
+  - context: Retail company ingesting POS transaction exports from 500 stores, each dropping CSV files hourly.
+    outcome: 15-minute micro-batches reduced data availability from next-day to <30 minutes; S3 events + Glue eliminated polling costs.
+
+  - context: Healthcare provider receiving insurance claims as SFTP file drops from multiple payers.
+    outcome: Implemented 1-hour batching with schema validation; caught malformed files early and reduced manual intervention by 80%.
+
+  - context: Financial services firm ingesting market data feeds arriving as JSON files every 5 minutes.
+    outcome: Combined time-based (5min) and size-based (100MB) triggers; achieved 99.9% SLA for freshness while optimizing Spark cluster usage.
+
+related_patterns:
+  - uid: pat-streaming-ingest
+    relationship: alternative
+  - uid: pat-batch-microbatch-continuum
+    relationship: implements
+  - uid: pat-idempotent
+    relationship: requires
+  - uid: pat-schema-enforcement
+    relationship: complements
+  - uid: pat-watermarking
+    relationship: complements
+
+references:
+  - title: "AWS S3 Event Notifications"
+    url: "https://docs.aws.amazon.com/AmazonS3/latest/userguide/NotificationHowTo.html"
+    relevance: "Documentation for triggering Lambda or SNS on S3 object creation."
+
+  - title: "Google Cloud Storage Object Change Notifications"
+    url: "https://cloud.google.com/storage/docs/pubsub-notifications"
+    relevance: "Guide to event-driven processing of GCS files via Pub/Sub."
+
+  - title: "Designing Event-Driven Systems"
+    author: "Ben Stopford"
+    year: 2018
+    url: "https://www.confluent.io/designing-event-driven-systems/"
+    relevance: "Chapter on event-driven architectures for data integration."
+
+  - title: "The Data Engineering Cookbook"
+    author: "Andreas Kretz"
+    year: 2021
+    url: "https://github.com/andkret/Cookbook"
+    relevance: "Patterns for file-based data ingestion in cloud environments."

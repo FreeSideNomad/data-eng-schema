@@ -1,0 +1,815 @@
+---
+uid: pat-iceberg-maintenance
+name: Iceberg Maintenance Operations
+category: storage
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [iceberg, snapshot-expiration, orphan-files, manifest-optimization, maintenance]
+---
+
+# Iceberg Maintenance Operations
+
+## Intent
+Maintain Apache Iceberg table health through snapshot expiration, orphan file cleanup, manifest optimization, and metadata compaction to ensure optimal performance and controlled storage costs.
+
+## Context
+- Iceberg tables maintain metadata for every snapshot (version) of the table
+- Each write operation creates new data files and metadata files
+- Manifests track which files belong to which snapshot
+- Orphan files can accumulate from failed writes or concurrent operations
+- Metadata overhead grows with snapshot history
+- Time travel and rollback require snapshot retention
+- Cloud storage costs scale with both data and metadata files
+- Production systems require balanced retention policies
+
+## Problem
+How do we maintain Iceberg table performance and control storage costs while preserving necessary snapshot history for time travel, rollback, and audit requirements?
+
+## Forces
+- **Snapshot History vs. Storage Cost**: Long history enables time travel but increases costs
+- **Metadata Overhead vs. Query Performance**: Large metadata slows query planning
+- **Safety vs. Aggressiveness**: Conservative cleanup prevents accidents, aggressive saves storage
+- **Orphan Detection vs. Concurrency**: Must not delete files from in-flight writes
+- **Manifest Size vs. Planning Speed**: Small manifests speed planning but increase file count
+- **Write Frequency vs. Maintenance Frequency**: High-velocity tables need more frequent maintenance
+
+## Solution
+Implement a comprehensive Iceberg maintenance strategy using built-in procedures for snapshot expiration, orphan file removal, manifest rewriting, and metadata compaction, tuned to workload characteristics.
+
+### Core Maintenance Operations
+
+**1. Expire Snapshots**
+Remove old snapshots and their associated data files.
+
+**2. Remove Orphan Files**
+Delete data files not referenced by any snapshot.
+
+**3. Rewrite Manifests**
+Consolidate small manifest files for faster query planning.
+
+**4. Rewrite Data Files**
+Compact small data files into larger files.
+
+**5. Delete Orphan Metadata**
+Clean up unreferenced metadata files.
+
+### Maintenance Patterns
+
+**Pattern 1: High-Velocity Streaming Table**
+```yaml
+maintenance:
+  streaming_table:
+    expire_snapshots:
+      schedule: "0 */12 * * *"  # Every 12 hours
+      older_than_days: 7
+      retain_last: 100
+      max_concurrent_deletes: 100
+
+    remove_orphan_files:
+      schedule: "0 4 * * *"  # Daily at 4 AM
+      older_than_days: 3  # Safety margin
+      location: "s3://data-lake/events/"
+
+    rewrite_manifests:
+      schedule: "0 3 * * *"  # Daily at 3 AM
+      use_caching: true
+```
+
+**Pattern 2: Batch Processing Table**
+```yaml
+maintenance:
+  batch_table:
+    expire_snapshots:
+      schedule: "0 2 * * *"  # Daily at 2 AM
+      older_than_days: 30
+      retain_last: 50
+      snapshot_ttl_hours: 720  # 30 days
+
+    remove_orphan_files:
+      schedule: "0 5 * * SUN"  # Weekly Sunday
+      older_than_days: 7
+
+    rewrite_data_files:
+      schedule: "0 3 * * *"
+      strategy: binpack
+      target_file_size_mb: 512
+```
+
+**Pattern 3: Compliance/Audit Table**
+```yaml
+maintenance:
+  audit_table:
+    expire_snapshots:
+      schedule: "0 2 1 * *"  # Monthly on 1st
+      older_than_days: 365  # 1 year retention
+      retain_last: 1000
+
+    remove_orphan_files:
+      schedule: "0 3 1 * *"
+      older_than_days: 30
+
+    rewrite_manifests:
+      schedule: "0 4 1 * *"
+```
+
+## Structure
+
+### Iceberg Table Configuration
+```yaml
+tables:
+  - id: tbl-events
+    name: events
+    format: iceberg
+    catalog: glue_catalog
+    database: production
+    location: s3://data-lake/iceberg/events/
+
+    partitioning:
+      spec:
+        - type: day
+          field: event_timestamp
+        - type: identity
+          field: region
+
+    table_properties:
+      write.format.default: parquet
+      write.parquet.compression-codec: zstd
+      write.metadata.compression-codec: gzip
+      write.target-file-size-bytes: 536870912  # 512MB
+
+      # Snapshot retention
+      history.expire.max-snapshot-age-ms: 604800000  # 7 days
+      history.expire.min-snapshots-to-keep: 100
+
+      # Metadata optimization
+      commit.manifest.min-count-to-merge: 5
+      commit.manifest-merge.enabled: true
+
+    maintenance:
+      expire_snapshots:
+        enabled: true
+        schedule: "0 2 * * *"
+
+        retention_policy:
+          older_than_days: 7
+          retain_last_n: 100
+          max_snapshot_age_days: 30
+
+        execution:
+          max_concurrent_deletes: 100
+          stream_results: true
+
+        safety:
+          dry_run_first: false
+          validate_before_delete: true
+
+      remove_orphan_files:
+        enabled: true
+        schedule: "0 4 * * *"
+
+        detection:
+          older_than_days: 3  # Safety buffer for in-flight writes
+          location: "s3://data-lake/iceberg/events/"
+
+        execution:
+          max_concurrent_deletes: 50
+          batch_size: 1000
+
+        validation:
+          check_concurrent_writes: true
+          confirm_not_referenced: true
+
+      rewrite_manifests:
+        enabled: true
+        schedule: "0 3 * * *"
+
+        strategy:
+          use_caching: true
+          spec_id: latest
+
+        thresholds:
+          min_manifest_count: 10
+          target_manifest_size_mb: 8
+
+      rewrite_data_files:
+        enabled: true
+        schedule: "0 5 * * *"
+
+        strategy: binpack  # or sort
+        options:
+          target-file-size-bytes: 536870912  # 512MB
+          min-input-files: 5
+          max-concurrent-file-group-rewrites: 10
+          partial-progress-enabled: true
+          partial-progress-max-commits: 10
+
+        filter:
+          where_clause: "event_timestamp >= current_date() - interval 7 days"
+
+      monitoring:
+        enabled: true
+        collect_metadata_stats: true
+        track_file_counts: true
+        alert_on_failures: true
+```
+
+### Expire Snapshots Implementation
+```python
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName("iceberg-expire-snapshots") \
+    .config("spark.sql.catalog.glue_catalog", "org.apache.iceberg.spark.SparkCatalog") \
+    .config("spark.sql.catalog.glue_catalog.warehouse", "s3://data-lake/iceberg/") \
+    .config("spark.sql.catalog.glue_catalog.catalog-impl", "org.apache.iceberg.aws.glue.GlueCatalog") \
+    .getOrCreate()
+
+# Expire snapshots older than 7 days
+spark.sql("""
+    CALL glue_catalog.system.expire_snapshots(
+        table => 'production.events',
+        older_than => TIMESTAMP '2025-10-01 00:00:00',
+        retain_last => 100
+    )
+""").show()
+
+# Expire with date calculation
+from datetime import datetime, timedelta
+
+expire_date = (datetime.now() - timedelta(days=7)).strftime('%Y-%m-%d %H:%M:%S')
+
+spark.sql(f"""
+    CALL glue_catalog.system.expire_snapshots(
+        table => 'production.events',
+        older_than => TIMESTAMP '{expire_date}',
+        retain_last => 100,
+        max_concurrent_deletes => 100,
+        stream_results => true
+    )
+""").show()
+
+# Expire by snapshot age in milliseconds
+spark.sql("""
+    CALL glue_catalog.system.expire_snapshots(
+        table => 'production.events',
+        max_snapshot_age_ms => 604800000  -- 7 days
+    )
+""").show()
+```
+
+### Remove Orphan Files Implementation
+```python
+# Remove orphan files older than 3 days
+spark.sql("""
+    CALL glue_catalog.system.remove_orphan_files(
+        table => 'production.events',
+        older_than => TIMESTAMP '2025-10-05 00:00:00'
+    )
+""").show()
+
+# Remove orphans from specific location
+spark.sql("""
+    CALL glue_catalog.system.remove_orphan_files(
+        table => 'production.events',
+        older_than => TIMESTAMP '2025-10-05 00:00:00',
+        location => 's3://data-lake/iceberg/events/data/',
+        max_concurrent_deletes => 50
+    )
+""").show()
+
+# Dry run to see what would be deleted
+spark.sql("""
+    CALL glue_catalog.system.remove_orphan_files(
+        table => 'production.events',
+        older_than => TIMESTAMP '2025-10-05 00:00:00',
+        dry_run => true
+    )
+""").show()
+```
+
+### Rewrite Manifests Implementation
+```python
+# Rewrite manifests to consolidate metadata
+spark.sql("""
+    CALL glue_catalog.system.rewrite_manifests(
+        table => 'production.events'
+    )
+""").show()
+
+# Rewrite with caching enabled
+spark.sql("""
+    CALL glue_catalog.system.rewrite_manifests(
+        table => 'production.events',
+        use_caching => true
+    )
+""").show()
+
+# Rewrite for specific partition spec
+spark.sql("""
+    CALL glue_catalog.system.rewrite_manifests(
+        table => 'production.events',
+        spec_id => 1
+    )
+""").show()
+```
+
+### Rewrite Data Files Implementation
+```python
+# Compact small files using binpack strategy
+spark.sql("""
+    CALL glue_catalog.system.rewrite_data_files(
+        table => 'production.events',
+        strategy => 'binpack',
+        options => map(
+            'target-file-size-bytes', '536870912',  -- 512MB
+            'min-input-files', '5',
+            'partial-progress.enabled', 'true',
+            'partial-progress.max-commits', '10'
+        )
+    )
+""").show()
+
+# Compact with filtering (recent partitions only)
+spark.sql("""
+    CALL glue_catalog.system.rewrite_data_files(
+        table => 'production.events',
+        strategy => 'binpack',
+        where => 'event_date >= current_date() - interval 7 days',
+        options => map(
+            'target-file-size-bytes', '536870912',
+            'max-concurrent-file-group-rewrites', '10'
+        )
+    )
+""").show()
+
+# Sort strategy for range queries
+spark.sql("""
+    CALL glue_catalog.system.rewrite_data_files(
+        table => 'production.events',
+        strategy => 'sort',
+        sort_order => 'user_id, event_timestamp',
+        options => map(
+            'target-file-size-bytes', '536870912'
+        )
+    )
+""").show()
+```
+
+## Consequences
+
+### Benefits
+- **Controlled Storage Costs**: Snapshot expiration prevents unbounded growth
+- **Faster Query Planning**: Manifest optimization reduces metadata scan time
+- **Improved Query Performance**: Data file compaction optimizes read performance
+- **Storage Reclamation**: Orphan file cleanup recovers wasted storage
+- **Audit Trail**: Configurable retention balances compliance and cost
+- **Concurrency Safety**: Iceberg's atomic operations prevent corruption
+- **Incremental Progress**: Partial progress commits prevent lost work
+- **Flexible Retention**: Independent control of snapshots, data, and metadata
+
+### Drawbacks
+- **Compute Cost**: Maintenance operations consume significant resources
+- **Limited Time Travel**: Expired snapshots cannot be queried
+- **Complexity**: Multiple maintenance procedures need coordination
+- **Storage Amplification**: Temporary 2x storage during rewrites
+- **Blocking Operations**: Large rewrites can take hours
+- **Careful Tuning Required**: Aggressive cleanup risks data loss
+- **Metadata Overhead**: Iceberg metadata can be substantial for small tables
+
+## Applicability
+
+**Use when**:
+- Using Apache Iceberg table format
+- Tables have high write velocity (many snapshots)
+- Snapshot history accumulates over time
+- Storage costs are a concern
+- Query planning time degrades
+- Failed writes create orphan files
+- Time travel requirements are bounded
+
+**Avoid when**:
+- Tables are rarely written (few snapshots)
+- Unlimited time travel is required
+- Storage is not a concern
+- Tables are temporary or short-lived
+- Write frequency is very low
+
+## Required Traits
+- `pat-compaction` - Data file consolidation
+- `pat-time-travel` - Snapshot-based versioning
+- `pat-idempotent` - Safe to retry maintenance operations
+- `pat-monitoring-observability` - Track maintenance metrics
+
+## Related Patterns
+- **Complements**: `pat-delta-lake-maintenance`, `pat-hudi-maintenance`
+- **Requires**: `pat-compaction`, `pat-time-travel`
+- **Solves**: Storage bloat, metadata overhead, orphan files
+- **Alternative**: `pat-vacuum` (Delta Lake equivalent)
+
+## Tradeoffs
+
+| Dimension | Aggressive Maintenance | Conservative Maintenance |
+|-----------|----------------------|--------------------------|
+| Storage Cost | Low | High |
+| Time Travel Window | Short | Long |
+| Query Planning Speed | Fast | Slow |
+| Compute Cost | High | Low |
+| Risk of Data Loss | Higher | Lower |
+| Operational Complexity | Higher | Lower |
+| Audit Capability | Limited | Comprehensive |
+
+## Checks
+```yaml
+checks:
+  - id: chk-snapshot-expiration-scheduled
+    type: configuration
+    description: All Iceberg tables must have snapshot expiration scheduled
+    severity: warning
+    condition: |
+      table.format == 'iceberg' AND
+      table.maintenance.expire_snapshots.enabled == true
+
+  - id: chk-snapshot-retention-minimum
+    type: validation
+    description: Ensure minimum snapshot retention for time travel
+    severity: error
+    condition: |
+      table.maintenance.expire_snapshots.retain_last_n >= 10
+
+  - id: chk-orphan-file-safety-margin
+    type: validation
+    description: Orphan file cleanup must have safety buffer
+    severity: error
+    condition: |
+      table.maintenance.remove_orphan_files.older_than_days >= 3
+
+  - id: chk-manifest-file-count
+    type: metric
+    description: Alert on excessive manifest files
+    severity: warning
+    threshold:
+      max_manifest_files: 100
+
+  - id: chk-metadata-size-ratio
+    type: metric
+    description: Metadata should not exceed 5% of data size
+    severity: warning
+    threshold:
+      metadata_to_data_ratio: 0.05
+
+  - id: chk-maintenance-success-rate
+    type: metric
+    description: Maintenance procedures should succeed
+    severity: error
+    threshold:
+      success_rate: 95
+```
+
+## Metrics to Watch
+- `iceberg_snapshot_count` (gauge) - Total snapshots in table
+- `iceberg_snapshot_expiration_duration_seconds` (histogram)
+- `iceberg_snapshots_expired` (counter)
+- `iceberg_data_files_deleted` (counter)
+- `iceberg_orphan_files_found` (gauge)
+- `iceberg_orphan_files_deleted` (counter)
+- `iceberg_orphan_cleanup_duration_seconds` (histogram)
+- `iceberg_manifest_file_count` (gauge)
+- `iceberg_manifest_rewrite_duration_seconds` (histogram)
+- `iceberg_data_file_count` (gauge)
+- `iceberg_data_file_size_distribution` (histogram)
+- `iceberg_metadata_size_bytes` (gauge)
+- `iceberg_query_planning_duration_seconds` (histogram)
+- `iceberg_storage_cost_usd_daily` (gauge)
+
+## Known Uses
+
+**Use Case 1: Real-time Event Analytics**
+- Context: Streaming events from Kinesis to Iceberg, 500K events/sec
+- Maintenance: Expire snapshots every 12h (7-day retention), rewrite manifests daily
+- Outcome: Query planning <5s, storage cost reduction 60%
+
+**Use Case 2: Data Lakehouse for ML**
+- Context: Daily feature engineering jobs creating many snapshots
+- Maintenance: Expire snapshots daily (30-day retention), compact data files weekly
+- Outcome: Stable metadata size, 10x faster queries
+
+**Use Case 3: Regulatory Compliance Data**
+- Context: Financial transactions with 7-year retention requirement
+- Maintenance: Expire snapshots monthly (1-year retention for snapshots, 7-year for data)
+- Outcome: Compliance maintained, 40% storage savings from manifest optimization
+
+## Implementation Examples
+
+### Comprehensive Maintenance Framework
+```python
+from pyspark.sql import SparkSession
+from datetime import datetime, timedelta
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+class IcebergMaintenanceJob:
+    def __init__(self, spark, catalog, database, table):
+        self.spark = spark
+        self.catalog = catalog
+        self.database = database
+        self.table = table
+        self.full_table_name = f"{catalog}.{database}.{table}"
+
+    def expire_snapshots(self, older_than_days=7, retain_last=100, dry_run=False):
+        """
+        Expire old snapshots
+        """
+        expire_date = (datetime.now() - timedelta(days=older_than_days)).strftime('%Y-%m-%d %H:%M:%S')
+
+        logger.info(f"Expiring snapshots for {self.full_table_name} older than {expire_date}")
+
+        sql = f"""
+            CALL {self.catalog}.system.expire_snapshots(
+                table => '{self.database}.{self.table}',
+                older_than => TIMESTAMP '{expire_date}',
+                retain_last => {retain_last},
+                max_concurrent_deletes => 100,
+                stream_results => true
+            )
+        """
+
+        if dry_run:
+            logger.info(f"DRY RUN: Would execute: {sql}")
+            return None
+
+        start_time = datetime.now()
+        result = self.spark.sql(sql)
+        duration = (datetime.now() - start_time).total_seconds()
+
+        logger.info(f"Snapshot expiration completed in {duration:.2f}s")
+        result.show(truncate=False)
+        return result
+
+    def remove_orphan_files(self, older_than_days=3, location=None, dry_run=True):
+        """
+        Remove orphan files not referenced by any snapshot
+        """
+        older_than_date = (datetime.now() - timedelta(days=older_than_days)).strftime('%Y-%m-%d %H:%M:%S')
+
+        logger.info(f"Removing orphan files for {self.full_table_name} older than {older_than_date}")
+
+        sql = f"""
+            CALL {self.catalog}.system.remove_orphan_files(
+                table => '{self.database}.{self.table}',
+                older_than => TIMESTAMP '{older_than_date}',
+                dry_run => {str(dry_run).lower()}
+        """
+
+        if location:
+            sql += f", location => '{location}'"
+
+        sql += ")"
+
+        start_time = datetime.now()
+        result = self.spark.sql(sql)
+        duration = (datetime.now() - start_time).total_seconds()
+
+        mode = "DRY RUN" if dry_run else "EXECUTION"
+        logger.info(f"Orphan file cleanup ({mode}) completed in {duration:.2f}s")
+        result.show(truncate=False)
+        return result
+
+    def rewrite_manifests(self, use_caching=True):
+        """
+        Consolidate manifest files
+        """
+        logger.info(f"Rewriting manifests for {self.full_table_name}")
+
+        sql = f"""
+            CALL {self.catalog}.system.rewrite_manifests(
+                table => '{self.database}.{self.table}',
+                use_caching => {str(use_caching).lower()}
+            )
+        """
+
+        start_time = datetime.now()
+        result = self.spark.sql(sql)
+        duration = (datetime.now() - start_time).total_seconds()
+
+        logger.info(f"Manifest rewriting completed in {duration:.2f}s")
+        result.show(truncate=False)
+        return result
+
+    def rewrite_data_files(self, strategy='binpack', target_size_mb=512,
+                          recent_days=None, min_input_files=5):
+        """
+        Compact small data files
+        """
+        logger.info(f"Rewriting data files for {self.full_table_name} using {strategy} strategy")
+
+        target_size_bytes = target_size_mb * 1024 * 1024
+
+        sql = f"""
+            CALL {self.catalog}.system.rewrite_data_files(
+                table => '{self.database}.{self.table}',
+                strategy => '{strategy}',
+                options => map(
+                    'target-file-size-bytes', '{target_size_bytes}',
+                    'min-input-files', '{min_input_files}',
+                    'partial-progress.enabled', 'true',
+                    'partial-progress.max-commits', '10',
+                    'max-concurrent-file-group-rewrites', '10'
+                )
+        """
+
+        if recent_days:
+            where_clause = f"event_date >= current_date() - interval {recent_days} days"
+            sql += f", where => '{where_clause}'"
+
+        sql += ")"
+
+        start_time = datetime.now()
+        result = self.spark.sql(sql)
+        duration = (datetime.now() - start_time).total_seconds()
+
+        logger.info(f"Data file rewriting completed in {duration:.2f}s")
+        result.show(truncate=False)
+        return result
+
+    def get_table_metadata(self):
+        """
+        Get comprehensive table metadata
+        """
+        # Get snapshots
+        snapshots = self.spark.sql(f"""
+            SELECT * FROM {self.full_table_name}.snapshots
+            ORDER BY committed_at DESC
+        """)
+
+        snapshot_count = snapshots.count()
+
+        # Get metadata log
+        metadata_log = self.spark.sql(f"""
+            SELECT * FROM {self.full_table_name}.metadata_log_entries
+        """)
+
+        # Get current snapshot files
+        files = self.spark.sql(f"""
+            SELECT * FROM {self.full_table_name}.files
+        """)
+
+        file_count = files.count()
+
+        stats = {
+            'snapshot_count': snapshot_count,
+            'data_file_count': file_count,
+            'table': self.full_table_name
+        }
+
+        logger.info(f"Table metadata: {stats}")
+        return stats
+
+    def run_full_maintenance(self):
+        """
+        Execute complete maintenance routine
+        """
+        logger.info(f"Starting full maintenance for {self.full_table_name}")
+
+        # 1. Rewrite data files (compaction)
+        logger.info("Step 1: Compacting data files")
+        self.rewrite_data_files(recent_days=7)
+
+        # 2. Rewrite manifests
+        logger.info("Step 2: Optimizing manifests")
+        self.rewrite_manifests()
+
+        # 3. Expire snapshots
+        logger.info("Step 3: Expiring old snapshots")
+        self.expire_snapshots(older_than_days=7, retain_last=100)
+
+        # 4. Remove orphan files (dry run first)
+        logger.info("Step 4: Checking for orphan files")
+        orphans_dry = self.remove_orphan_files(older_than_days=3, dry_run=True)
+
+        # If orphans found, execute cleanup
+        logger.info("Step 5: Removing orphan files")
+        self.remove_orphan_files(older_than_days=3, dry_run=False)
+
+        # 6. Get final stats
+        logger.info("Step 6: Collecting final statistics")
+        final_stats = self.get_table_metadata()
+
+        logger.info(f"Full maintenance completed for {self.full_table_name}")
+        return final_stats
+
+# Usage
+spark = SparkSession.builder \
+    .appName("iceberg-maintenance") \
+    .config("spark.sql.catalog.glue_catalog", "org.apache.iceberg.spark.SparkCatalog") \
+    .config("spark.sql.catalog.glue_catalog.warehouse", "s3://data-lake/iceberg/") \
+    .config("spark.sql.catalog.glue_catalog.catalog-impl", "org.apache.iceberg.aws.glue.GlueCatalog") \
+    .getOrCreate()
+
+job = IcebergMaintenanceJob(
+    spark=spark,
+    catalog="glue_catalog",
+    database="production",
+    table="events"
+)
+
+# Run full maintenance
+job.run_full_maintenance()
+```
+
+### Airflow DAG for Iceberg Maintenance
+```python
+from airflow import DAG
+from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
+from datetime import datetime, timedelta
+
+default_args = {
+    'owner': 'data-platform',
+    'depends_on_past': False,
+    'start_date': datetime(2025, 10, 1),
+    'email_on_failure': True,
+    'retries': 2,
+    'retry_delay': timedelta(minutes=5)
+}
+
+with DAG(
+    'iceberg_maintenance',
+    default_args=default_args,
+    description='Iceberg table maintenance',
+    schedule_interval='0 2 * * *',
+    catchup=False,
+    tags=['iceberg', 'maintenance', 'storage']
+) as dag:
+
+    compact_data_files = SparkSubmitOperator(
+        task_id='compact_data_files',
+        application='/opt/scripts/iceberg_compact.py',
+        application_args=[
+            '--catalog', 'glue_catalog',
+            '--database', 'production',
+            '--table', 'events',
+            '--strategy', 'binpack',
+            '--target-size-mb', '512',
+            '--recent-days', '7'
+        ]
+    )
+
+    rewrite_manifests = SparkSubmitOperator(
+        task_id='rewrite_manifests',
+        application='/opt/scripts/iceberg_manifests.py',
+        application_args=[
+            '--catalog', 'glue_catalog',
+            '--database', 'production',
+            '--table', 'events'
+        ]
+    )
+
+    expire_snapshots = SparkSubmitOperator(
+        task_id='expire_snapshots',
+        application='/opt/scripts/iceberg_expire.py',
+        application_args=[
+            '--catalog', 'glue_catalog',
+            '--database', 'production',
+            '--table', 'events',
+            '--older-than-days', '7',
+            '--retain-last', '100'
+        ]
+    )
+
+    remove_orphans = SparkSubmitOperator(
+        task_id='remove_orphan_files',
+        application='/opt/scripts/iceberg_orphans.py',
+        application_args=[
+            '--catalog', 'glue_catalog',
+            '--database', 'production',
+            '--table', 'events',
+            '--older-than-days', '3'
+        ]
+    )
+
+    # Maintenance sequence
+    compact_data_files >> rewrite_manifests >> expire_snapshots >> remove_orphans
+```
+
+## References
+- title: "Apache Iceberg: Maintenance"
+  url: "https://iceberg.apache.org/docs/latest/maintenance/"
+  relevance: "Official maintenance procedures documentation"
+
+- title: "Apache Iceberg: Spark Procedures"
+  url: "https://iceberg.apache.org/docs/latest/spark-procedures/"
+  relevance: "Complete reference for Spark-based maintenance operations"
+
+- title: "Apache Iceberg: Snapshot Management"
+  url: "https://iceberg.apache.org/docs/latest/spark-queries/#time-travel"
+  relevance: "Snapshot lifecycle and time travel"
+
+- title: "AWS: Optimizing Iceberg Tables"
+  author: "AWS"
+  year: 2024
+  url: "https://docs.aws.amazon.com/athena/latest/ug/querying-iceberg-data-optimization.html"
+  relevance: "Best practices for Iceberg on AWS"

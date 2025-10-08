@@ -1,0 +1,468 @@
+---
+uid: pat-contract-evolution
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [schema-evolution, compatibility, governance, versioning]
+---
+
+# Contract Evolution
+
+## Intent
+Evolve data contracts over time while maintaining backward and forward compatibility, enabling producers and consumers to upgrade independently.
+
+## Context
+- Data schemas change as business requirements evolve
+- Producers and consumers upgrade at different rates (temporal decoupling)
+- Breaking changes cause downstream pipeline failures
+- Multiple schema versions may coexist during migration periods
+- Need to balance innovation velocity with system stability
+
+## Problem
+How do we evolve data contracts without breaking existing consumers or forcing synchronized deployments across distributed systems?
+
+## Forces
+- **Compatibility vs. Flexibility**: Strict compatibility limits evolution; loose compatibility risks breaking changes
+- **Version Proliferation**: Too many versions increase maintenance burden
+- **Migration Coordination**: Synchronized upgrades are difficult in distributed systems
+- **Technical Debt**: Old schema versions accumulate if not deprecated properly
+- **Documentation**: Schema changes must be discoverable and documented
+
+## Solution
+Implement governed schema evolution with compatibility checks, versioning, and migration strategies.
+
+### Compatibility Modes
+
+**1. Backward Compatibility**
+```yaml
+schema_evolution:
+  compatibility_mode: backward
+  # Consumers using old schema can read data written with new schema
+  allowed_changes:
+    - add_optional_field
+    - delete_optional_field
+    - widen_type  # int -> long, float -> double
+  blocked_changes:
+    - add_required_field  # Would break old consumers
+    - delete_field
+    - rename_field
+    - narrow_type  # long -> int
+```
+
+**2. Forward Compatibility**
+```yaml
+schema_evolution:
+  compatibility_mode: forward
+  # Consumers using new schema can read data written with old schema
+  allowed_changes:
+    - delete_optional_field
+    - add_optional_field_with_default
+  blocked_changes:
+    - add_required_field
+    - delete_required_field
+```
+
+**3. Full Compatibility**
+```yaml
+schema_evolution:
+  compatibility_mode: full
+  # Both backward and forward compatible
+  allowed_changes:
+    - add_optional_field_with_default
+  blocked_changes:
+    - delete_field
+    - rename_field
+    - change_type
+```
+
+## Structure
+
+### Schema Registry with Version Control
+```yaml
+schema_registry:
+  type: confluent_schema_registry
+  url: https://schema-registry.company.com
+
+  subjects:
+    - name: orders-value
+      compatibility: BACKWARD
+      versions:
+        - version: 1
+          schema_file: schemas/orders-v1.avsc
+          status: deprecated
+          deprecation_date: 2025-01-01
+          sunset_date: 2025-06-01
+
+        - version: 2
+          schema_file: schemas/orders-v2.avsc
+          status: active
+          migration_guide: docs/orders-v1-to-v2.md
+
+        - version: 3
+          schema_file: schemas/orders-v3.avsc
+          status: preview
+          preview_consumers: [analytics-team, ml-platform]
+```
+
+### Schema Evolution Example (Avro)
+```json
+{
+  "type": "record",
+  "name": "Order",
+  "namespace": "com.company.orders",
+  "version": 2,
+  "fields": [
+    {
+      "name": "order_id",
+      "type": "string",
+      "doc": "Unique order identifier"
+    },
+    {
+      "name": "customer_id",
+      "type": "string"
+    },
+    {
+      "name": "amount",
+      "type": "long",
+      "doc": "Changed from int to long for larger amounts"
+    },
+    {
+      "name": "currency",
+      "type": "string",
+      "default": "USD",
+      "doc": "Added in v2 with default for backward compatibility"
+    },
+    {
+      "name": "items",
+      "type": {
+        "type": "array",
+        "items": "string"
+      },
+      "default": [],
+      "doc": "Added in v2 as optional field"
+    }
+  ]
+}
+```
+
+### Data Contract Document
+```yaml
+data_contract:
+  id: dc-orders-stream
+  version: 2.0.0
+  status: active
+
+  schema:
+    type: avro
+    registry: confluent
+    subject: orders-value
+    version: 2
+
+  compatibility:
+    mode: backward
+    check_on_publish: true
+    block_breaking_changes: true
+
+  evolution_policy:
+    version_increment:
+      major: breaking_change  # Requires consumer coordination
+      minor: backward_compatible_addition
+      patch: documentation_or_default_change
+
+    deprecation_process:
+      notice_period_days: 90
+      sunset_period_days: 180
+      requires_approval: true
+      approval_team: data-governance
+
+  changelog:
+    - version: 2.0.0
+      date: 2025-10-01
+      changes:
+        - type: add_field
+          field: currency
+          description: "Added currency field with USD default"
+          backward_compatible: true
+        - type: type_change
+          field: amount
+          from: int
+          to: long
+          description: "Widened to support larger amounts"
+          backward_compatible: true
+
+    - version: 1.0.0
+      date: 2024-01-01
+      changes:
+        - type: initial_release
+          description: "Initial order schema"
+```
+
+## Consequences
+
+### Benefits
+- **Independent Deployments**: Producers and consumers can upgrade independently
+- **Reduced Risk**: Compatibility checks prevent breaking changes
+- **Clear Migration Path**: Versioning and changelog guide upgrades
+- **Temporal Decoupling**: Systems don't require synchronized releases
+- **Auditability**: Complete history of schema changes
+
+### Drawbacks
+- **Compatibility Constraints**: Limits certain types of changes
+- **Version Management Overhead**: Must track and maintain multiple versions
+- **Migration Complexity**: Transitioning consumers requires planning
+- **Testing Burden**: Must test across schema version combinations
+- **Schema Registry Dependency**: Requires infrastructure and governance
+
+## Applicability
+
+**Use when**:
+- Multiple teams consume the same data
+- Producer and consumer deployments are not coordinated
+- Data contracts are long-lived (months to years)
+- Breaking changes would cause significant disruption
+- Using streaming platforms (Kafka, Pulsar) or shared data lakes
+
+**Avoid when**:
+- Single producer and consumer with coordinated deployments
+- Exploratory/experimental data (no stability guarantees)
+- Data is internal to a single microservice
+- Schema is highly volatile and unpredictable
+
+## Required Traits
+- **Schema Registry**: Centralized version management (Confluent, AWS Glue, etc.)
+- **Compatibility Validation**: Automated checks on schema changes
+- **Versioning Strategy**: Semantic versioning or similar
+- **Documentation**: Migration guides and changelogs
+- **Governance**: Approval process for breaking changes
+
+## Related Patterns
+- **Requires**: `pat-schema-enforcement`, `pat-schema-registry`
+- **Complements**: `pat-contract-testing`, `pat-catalog-registration`
+- **Enables**: `pat-data-contract`, `pat-multi-version-support`
+- **Prevents**: `apn-breaking-change-deployment`
+
+## Tradeoffs
+
+| Aspect | Strict Compatibility | Loose Compatibility |
+|--------|---------------------|---------------------|
+| Breaking Change Risk | Low | High |
+| Evolution Flexibility | Limited | High |
+| Migration Effort | Low (automatic) | High (manual) |
+| Version Proliferation | Higher | Lower |
+| Deployment Coupling | Loose | Tight |
+
+## Checks
+```yaml
+checks:
+  - id: chk-compatibility-mode-set
+    type: configuration
+    description: Data contracts must specify compatibility mode
+    severity: error
+
+  - id: chk-breaking-change-blocked
+    type: validation
+    description: Breaking changes must be blocked or approved
+    severity: error
+    rule: |
+      if compatibility_mode in [BACKWARD, FULL]:
+        assert not has_breaking_changes(new_schema, old_schema)
+
+  - id: chk-version-increment-valid
+    type: validation
+    description: Version increment must match change type
+    severity: warning
+    rule: |
+      if is_breaking_change:
+        assert version.major > previous.major
+
+  - id: chk-default-values-present
+    type: validation
+    description: New fields must have default values for backward compat
+    severity: error
+    condition: compatibility_mode in [BACKWARD, FULL]
+
+  - id: chk-deprecation-notice
+    type: documentation
+    description: Deprecated schemas must have sunset date
+    severity: warning
+```
+
+## Metrics to Watch
+- `schema_versions_active` (gauge) - Number of active versions per subject
+- `schema_compatibility_failures_total` (counter) - Blocked incompatible changes
+- `schema_version_adoption_rate` (gauge) - % of consumers on latest version
+- `deprecated_schema_usage` (gauge) - Events using deprecated schemas
+- `schema_evolution_lead_time_days` (histogram) - Time from proposal to production
+
+## Known Uses
+- **Event Streaming**: Kafka with Avro/Protobuf schema evolution
+- **Data Lake Schemas**: Iceberg/Delta table schema evolution
+- **API Versioning**: REST/GraphQL API backward compatibility
+- **Database Migrations**: Column additions with defaults
+
+## Implementation Examples
+
+### Confluent Schema Registry with Compatibility Check
+```python
+from confluent_kafka.schema_registry import SchemaRegistryClient
+from confluent_kafka.schema_registry.avro import AvroSerializer
+
+schema_registry_client = SchemaRegistryClient({
+    'url': 'http://schema-registry:8081'
+})
+
+# Register new schema version with compatibility check
+new_schema_str = """
+{
+  "type": "record",
+  "name": "Order",
+  "fields": [
+    {"name": "order_id", "type": "string"},
+    {"name": "amount", "type": "long"},
+    {"name": "currency", "type": "string", "default": "USD"}
+  ]
+}
+"""
+
+try:
+    # This will fail if schema is not backward compatible
+    schema_id = schema_registry_client.register_schema(
+        subject_name='orders-value',
+        schema=Schema(new_schema_str, schema_type='AVRO')
+    )
+    print(f"Schema registered with ID: {schema_id}")
+except Exception as e:
+    print(f"Schema compatibility check failed: {e}")
+```
+
+### Apache Iceberg Schema Evolution
+```python
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder.appName("schema-evolution").getOrCreate()
+
+# Add optional column (backward compatible)
+spark.sql("""
+    ALTER TABLE prod.orders
+    ADD COLUMN currency STRING COMMENT 'Order currency'
+""")
+
+# Widen type (backward compatible)
+spark.sql("""
+    ALTER TABLE prod.orders
+    ALTER COLUMN amount TYPE BIGINT
+""")
+
+# NOT ALLOWED: Remove column (breaking change)
+# spark.sql("ALTER TABLE prod.orders DROP COLUMN customer_id")
+# This would fail with Iceberg's default backward compatibility
+```
+
+### Schema Compatibility Testing
+```python
+import json
+from fastavro import parse_schema, validate
+
+def check_backward_compatibility(old_schema_str, new_schema_str):
+    """
+    Verify new schema can read data written with old schema
+    """
+    old_schema = parse_schema(json.loads(old_schema_str))
+    new_schema = parse_schema(json.loads(new_schema_str))
+
+    # Test with old data format
+    old_record = {
+        "order_id": "ORD-123",
+        "customer_id": "CUST-456",
+        "amount": 100
+    }
+
+    try:
+        # New schema should be able to read old data
+        validate(old_record, new_schema)
+        return True
+    except Exception as e:
+        print(f"Backward compatibility broken: {e}")
+        return False
+
+def check_forward_compatibility(old_schema_str, new_schema_str):
+    """
+    Verify old schema can read data written with new schema
+    """
+    old_schema = parse_schema(json.loads(old_schema_str))
+    new_schema = parse_schema(json.loads(new_schema_str))
+
+    # Test with new data format
+    new_record = {
+        "order_id": "ORD-123",
+        "customer_id": "CUST-456",
+        "amount": 100,
+        "currency": "USD"  # New field
+    }
+
+    try:
+        # Old schema should be able to read new data (ignoring new fields)
+        old_record = {k: v for k, v in new_record.items() if k in old_schema['fields']}
+        validate(old_record, old_schema)
+        return True
+    except Exception as e:
+        print(f"Forward compatibility broken: {e}")
+        return False
+```
+
+### Migration Workflow
+```yaml
+# CI/CD Pipeline for Schema Changes
+schema_evolution_pipeline:
+  - stage: validate
+    steps:
+      - name: compatibility_check
+        tool: confluent_schema_validator
+        config:
+          subject: orders-value
+          compatibility_mode: BACKWARD
+          fail_on_incompatible: true
+
+      - name: lint_schema
+        tool: avro_lint
+        rules:
+          - require_docs_on_fields
+          - require_default_on_new_fields
+
+  - stage: preview
+    steps:
+      - name: register_preview
+        action: register_schema
+        version: preview
+        consumers: [analytics-team]
+        duration_days: 7
+
+  - stage: approval
+    condition: is_major_version
+    approvers: [data-governance-team]
+    sla_days: 3
+
+  - stage: production
+    steps:
+      - name: register_schema
+        action: register_schema
+        subject: orders-value
+
+      - name: notify_consumers
+        channels: [slack, email]
+        message: "New schema version available with migration guide"
+
+      - name: monitor_adoption
+        duration_days: 30
+        alerts:
+          - condition: adoption_rate < 50% after 14 days
+            severity: warning
+```
+
+## References
+- Martin Kleppmann: Schema Evolution in Avro, Protocol Buffers and Thrift
+- Confluent: Schema Evolution and Compatibility
+- Apache Iceberg: Schema Evolution
+- Thoughtworks Technology Radar: Schema Registry

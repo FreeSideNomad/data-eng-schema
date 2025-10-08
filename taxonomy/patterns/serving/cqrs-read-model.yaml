@@ -1,0 +1,726 @@
+---
+uid: pat-cqrs-read-model
+name: CQRS Read Model Optimization
+category: serving
+version: 0.1.0
+status: draft
+maturity: emerging
+owners: [data-platform-team, backend-team]
+last_updated: 2025-10-08
+tags: [cqrs, read-model, event-sourcing, denormalization, performance]
+---
+
+# CQRS Read Model Optimization
+
+## Intent
+Separate read (query) operations from write (command) operations by maintaining optimized, denormalized read models that are asynchronously updated from authoritative write models, enabling high-performance queries without compromising write model integrity.
+
+## Context
+- Applications have asymmetric read/write patterns (90%+ reads)
+- Write models optimized for consistency, validation, business rules (normalized)
+- Read queries require complex joins, aggregations across multiple entities
+- Different read use cases need different data shapes (reports, dashboards, APIs)
+- Write throughput and read scalability need to scale independently
+- Strong consistency not required for all read operations
+- Event-driven architecture already in place (or being adopted)
+
+## Problem
+How do we optimize read performance and scalability without compromising the integrity of write models, while supporting diverse query patterns and allowing independent scaling of read and write workloads?
+
+## Forces
+- **Consistency vs. Performance**: Normalized write models slow down reads
+- **Flexibility vs. Simplicity**: Multiple read models add operational complexity
+- **Freshness vs. Throughput**: Synchronous updates limit write throughput
+- **Storage vs. Query Speed**: Denormalized read models duplicate data
+- **Coupling vs. Independence**: Shared schema couples read/write concerns
+- **Complexity vs. Scalability**: Separate models enable scaling but increase complexity
+
+## Solution
+Implement Command Query Responsibility Segregation (CQRS) by maintaining separate read models optimized for query patterns. Write operations update the authoritative write model and emit events. Read models subscribe to events and asynchronously update their denormalized projections. Each read model is tailored to specific query needs.
+
+### Architecture
+
+```yaml
+cqrs_architecture:
+  write_side:
+    - command_handlers (business logic)
+    - write_model (normalized, ACID)
+    - event_publisher (domain events)
+    - command_validation
+
+  event_bus:
+    - event_store (complete history)
+    - message_broker (kafka, rabbitmq, kinesis)
+    - event_schema_registry
+
+  read_side:
+    read_models:
+      - customer_summary_model (denormalized customer data)
+      - order_history_model (optimized for queries)
+      - analytics_model (pre-aggregated metrics)
+      - search_model (full-text optimized)
+
+    projections:
+      - event_handlers (update read models)
+      - idempotent_updates
+      - eventually_consistent
+
+  query_side:
+    - query_handlers (read from read models)
+    - caching_layer
+    - api_endpoints
+```
+
+### Write Model (Normalized, Authoritative)
+
+```python
+# Write Model: Order Aggregate (DDD style)
+from dataclasses import dataclass
+from typing import List
+from datetime import datetime
+
+@dataclass
+class Order:
+    """Normalized write model optimized for consistency"""
+    order_id: str
+    customer_id: str
+    status: str  # pending, confirmed, shipped, delivered
+    created_at: datetime
+    updated_at: datetime
+
+    def __post_init__(self):
+        self.line_items = []
+        self.events = []
+
+    def add_line_item(self, product_id: str, quantity: int, price: float):
+        """Business logic - validates and adds line item"""
+        if quantity <= 0:
+            raise ValueError("Quantity must be positive")
+
+        line_item = OrderLineItem(
+            order_id=self.order_id,
+            product_id=product_id,
+            quantity=quantity,
+            price=price
+        )
+        self.line_items.append(line_item)
+
+        # Emit domain event
+        self.events.append({
+            'type': 'OrderLineItemAdded',
+            'order_id': self.order_id,
+            'product_id': product_id,
+            'quantity': quantity,
+            'price': price,
+            'timestamp': datetime.utcnow().isoformat()
+        })
+
+    def confirm(self):
+        """Transition order to confirmed state"""
+        if self.status != 'pending':
+            raise ValueError("Can only confirm pending orders")
+
+        self.status = 'confirmed'
+        self.updated_at = datetime.utcnow()
+
+        # Emit domain event
+        self.events.append({
+            'type': 'OrderConfirmed',
+            'order_id': self.order_id,
+            'timestamp': datetime.utcnow().isoformat()
+        })
+
+@dataclass
+class OrderLineItem:
+    """Normalized line item entity"""
+    order_id: str
+    product_id: str
+    quantity: int
+    price: float
+```
+
+### Event Publishing
+
+```python
+from kafka import KafkaProducer
+import json
+
+class EventPublisher:
+    """
+    Publish domain events to event bus
+    """
+    def __init__(self, kafka_bootstrap_servers):
+        self.producer = KafkaProducer(
+            bootstrap_servers=kafka_bootstrap_servers,
+            value_serializer=lambda v: json.dumps(v).encode('utf-8'),
+            key_serializer=lambda k: k.encode('utf-8') if k else None
+        )
+
+    def publish_events(self, aggregate_id: str, events: List[dict]):
+        """
+        Publish events with guaranteed ordering per aggregate
+        """
+        for event in events:
+            self.producer.send(
+                topic='order_events',
+                key=aggregate_id,  # Ensures ordering per aggregate
+                value=event
+            )
+        self.producer.flush()
+
+# Command handler (write side)
+def handle_create_order_command(command, event_publisher):
+    """
+    Process write command and publish events
+    """
+    # Create aggregate
+    order = Order(
+        order_id=command['order_id'],
+        customer_id=command['customer_id'],
+        status='pending',
+        created_at=datetime.utcnow(),
+        updated_at=datetime.utcnow()
+    )
+
+    # Apply business logic
+    for item in command['line_items']:
+        order.add_line_item(
+            product_id=item['product_id'],
+            quantity=item['quantity'],
+            price=item['price']
+        )
+
+    # Persist to write model (database)
+    save_to_write_db(order)
+
+    # Publish events for read models
+    event_publisher.publish_events(order.order_id, order.events)
+
+    return {'order_id': order.order_id, 'status': 'created'}
+```
+
+### Read Model 1: Customer Summary (Denormalized)
+
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, sum, avg, count, max, struct, collect_list
+from delta.tables import DeltaTable
+
+def build_customer_summary_read_model():
+    """
+    Create denormalized customer summary optimized for customer profile queries
+    """
+    spark = SparkSession.builder.getOrCreate()
+
+    # Read from write models (normalized tables)
+    customers = spark.read.table("write_db.customers")
+    orders = spark.read.table("write_db.orders")
+    order_items = spark.read.table("write_db.order_line_items")
+    products = spark.read.table("write_db.products")
+
+    # Join and aggregate
+    customer_summary = customers.alias("c").join(
+        orders.alias("o"),
+        col("c.customer_id") == col("o.customer_id"),
+        "left"
+    ).join(
+        order_items.alias("oi"),
+        col("o.order_id") == col("oi.order_id"),
+        "left"
+    ).join(
+        products.alias("p"),
+        col("oi.product_id") == col("p.product_id"),
+        "left"
+    ).groupBy(
+        col("c.customer_id"),
+        col("c.name"),
+        col("c.email"),
+        col("c.segment"),
+        col("c.created_at")
+    ).agg(
+        # Order statistics
+        count("o.order_id").alias("total_orders"),
+        sum(col("oi.quantity") * col("oi.price")).alias("lifetime_value"),
+        avg(col("oi.quantity") * col("oi.price")).alias("avg_order_value"),
+        max("o.created_at").alias("last_order_date"),
+
+        # Product preferences (nested)
+        collect_list(
+            struct(
+                col("p.product_id"),
+                col("p.name").alias("product_name"),
+                col("p.category"),
+                sum(col("oi.quantity")).alias("quantity_purchased")
+            )
+        ).alias("purchase_history")
+    )
+
+    # Write to read model store
+    customer_summary.write \
+        .format("delta") \
+        .mode("overwrite") \
+        .option("overwriteSchema", "true") \
+        .saveAsTable("read_db.customer_summary")
+
+    return customer_summary
+```
+
+### Read Model 2: Order History (Optimized for Timeline Queries)
+
+```sql
+-- Read model optimized for "recent orders" timeline queries
+CREATE TABLE read_db.order_history_timeline (
+    customer_id STRING,
+    order_id STRING,
+    order_date TIMESTAMP,
+    order_status STRING,
+
+    -- Denormalized customer info
+    customer_name STRING,
+    customer_email STRING,
+
+    -- Denormalized order items (array)
+    items ARRAY<STRUCT<
+        product_id: STRING,
+        product_name: STRING,
+        quantity: INT,
+        price: DECIMAL(10,2),
+        subtotal: DECIMAL(10,2)
+    >>,
+
+    -- Pre-calculated totals
+    total_items INT,
+    total_amount DECIMAL(10,2),
+    tax_amount DECIMAL(10,2),
+    shipping_amount DECIMAL(10,2),
+
+    -- Metadata
+    updated_at TIMESTAMP,
+    version INT
+)
+PARTITIONED BY (customer_id)
+CLUSTERED BY (order_date) INTO 16 BUCKETS;
+```
+
+### Event-Driven Read Model Update (Projection)
+
+```python
+from kafka import KafkaConsumer
+import json
+from datetime import datetime
+
+class OrderSummaryProjection:
+    """
+    Event handler that maintains order summary read model
+    """
+    def __init__(self, kafka_bootstrap_servers, delta_table_path):
+        self.consumer = KafkaConsumer(
+            'order_events',
+            bootstrap_servers=kafka_bootstrap_servers,
+            value_deserializer=lambda m: json.loads(m.decode('utf-8')),
+            group_id='order_summary_projection',
+            enable_auto_commit=False
+        )
+        self.delta_table_path = delta_table_path
+
+    def project_events(self):
+        """
+        Subscribe to events and update read model
+        """
+        spark = SparkSession.builder.getOrCreate()
+
+        for message in self.consumer:
+            event = message.value
+            event_type = event['type']
+
+            # Handle different event types
+            if event_type == 'OrderCreated':
+                self._handle_order_created(event, spark)
+            elif event_type == 'OrderLineItemAdded':
+                self._handle_line_item_added(event, spark)
+            elif event_type == 'OrderConfirmed':
+                self._handle_order_confirmed(event, spark)
+            elif event_type == 'OrderShipped':
+                self._handle_order_shipped(event, spark)
+
+            self.consumer.commit()
+
+    def _handle_order_created(self, event, spark):
+        """
+        Create new order summary record
+        """
+        order_summary = spark.createDataFrame([{
+            'order_id': event['order_id'],
+            'customer_id': event['customer_id'],
+            'status': 'pending',
+            'total_items': 0,
+            'total_amount': 0.0,
+            'created_at': event['timestamp'],
+            'updated_at': event['timestamp'],
+            'version': 1
+        }])
+
+        # Append to Delta table (idempotent with deduplication)
+        order_summary.write \
+            .format("delta") \
+            .mode("append") \
+            .option("mergeSchema", "true") \
+            .save(self.delta_table_path)
+
+    def _handle_line_item_added(self, event, spark):
+        """
+        Update order summary when line item added
+        """
+        delta_table = DeltaTable.forPath(spark, self.delta_table_path)
+
+        # Calculate line item total
+        line_total = event['quantity'] * event['price']
+
+        # Update existing record
+        delta_table.update(
+            condition=f"order_id = '{event['order_id']}'",
+            set={
+                "total_items": "total_items + " + str(event['quantity']),
+                "total_amount": "total_amount + " + str(line_total),
+                "updated_at": f"'{event['timestamp']}'",
+                "version": "version + 1"
+            }
+        )
+
+    def _handle_order_confirmed(self, event, spark):
+        """
+        Update order status to confirmed
+        """
+        delta_table = DeltaTable.forPath(spark, self.delta_table_path)
+
+        delta_table.update(
+            condition=f"order_id = '{event['order_id']}'",
+            set={
+                "status": "'confirmed'",
+                "updated_at": f"'{event['timestamp']}'",
+                "version": "version + 1"
+            }
+        )
+
+# Run projection
+projection = OrderSummaryProjection(
+    kafka_bootstrap_servers=['localhost:9092'],
+    delta_table_path='s3://read-models/order_summary'
+)
+projection.project_events()
+```
+
+### Query Handlers (Read Side)
+
+```python
+from flask import Flask, jsonify, request
+from pyspark.sql import SparkSession
+
+app = Flask(__name__)
+spark = SparkSession.builder.getOrCreate()
+
+@app.route('/api/customers/<customer_id>/summary', methods=['GET'])
+def get_customer_summary(customer_id):
+    """
+    Query optimized customer summary read model
+    """
+    # Read from denormalized read model (fast!)
+    summary = spark.read.table("read_db.customer_summary") \
+        .filter(col("customer_id") == customer_id) \
+        .first()
+
+    if not summary:
+        return jsonify({'error': 'Customer not found'}), 404
+
+    return jsonify({
+        'customer_id': summary.customer_id,
+        'name': summary.name,
+        'email': summary.email,
+        'segment': summary.segment,
+        'total_orders': summary.total_orders,
+        'lifetime_value': float(summary.lifetime_value),
+        'avg_order_value': float(summary.avg_order_value),
+        'last_order_date': summary.last_order_date.isoformat(),
+        'purchase_history': summary.purchase_history
+    })
+
+@app.route('/api/customers/<customer_id>/orders', methods=['GET'])
+def get_customer_orders(customer_id):
+    """
+    Query order history timeline (optimized for pagination)
+    """
+    page = request.args.get('page', 1, type=int)
+    page_size = request.args.get('page_size', 20, type=int)
+
+    # Query denormalized order history
+    orders = spark.read.table("read_db.order_history_timeline") \
+        .filter(col("customer_id") == customer_id) \
+        .orderBy(col("order_date").desc()) \
+        .limit(page_size) \
+        .offset((page - 1) * page_size) \
+        .collect()
+
+    return jsonify({
+        'customer_id': customer_id,
+        'page': page,
+        'orders': [
+            {
+                'order_id': o.order_id,
+                'order_date': o.order_date.isoformat(),
+                'status': o.order_status,
+                'total_amount': float(o.total_amount),
+                'items': [
+                    {
+                        'product_id': item.product_id,
+                        'product_name': item.product_name,
+                        'quantity': item.quantity,
+                        'price': float(item.price)
+                    }
+                    for item in o.items
+                ]
+            }
+            for o in orders
+        ]
+    })
+
+@app.route('/api/analytics/sales-summary', methods=['GET'])
+def get_sales_summary():
+    """
+    Query pre-aggregated analytics read model
+    """
+    # Read from pre-aggregated read model
+    summary = spark.read.table("read_db.sales_analytics_daily") \
+        .filter(col("date") >= "2025-01-01") \
+        .groupBy("date") \
+        .agg(
+            sum("total_orders").alias("orders"),
+            sum("total_revenue").alias("revenue")
+        ) \
+        .orderBy("date") \
+        .collect()
+
+    return jsonify({
+        'period': 'daily',
+        'data': [
+            {
+                'date': row.date.isoformat(),
+                'orders': row.orders,
+                'revenue': float(row.revenue)
+            }
+            for row in summary
+        ]
+    })
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000)
+```
+
+### Read Model Rebuilding (Replay Events)
+
+```python
+def rebuild_read_model_from_events(event_store_path, read_model_path):
+    """
+    Rebuild read model by replaying all events from event store
+    Useful for schema changes, bug fixes, or creating new projections
+    """
+    spark = SparkSession.builder.getOrCreate()
+
+    # Read all events from event store
+    events = spark.read \
+        .format("delta") \
+        .load(event_store_path) \
+        .orderBy("timestamp")  # Ensure chronological order
+
+    # Initialize empty read model
+    spark.sql(f"DROP TABLE IF EXISTS {read_model_path}")
+
+    # Replay events to rebuild read model
+    projection = OrderSummaryProjection(
+        kafka_bootstrap_servers=None,  # Not consuming from Kafka
+        delta_table_path=read_model_path
+    )
+
+    for event in events.collect():
+        event_dict = event.asDict()
+        event_type = event_dict['type']
+
+        if event_type == 'OrderCreated':
+            projection._handle_order_created(event_dict, spark)
+        elif event_type == 'OrderLineItemAdded':
+            projection._handle_line_item_added(event_dict, spark)
+        # ... handle other event types
+
+    print(f"Read model rebuilt from {events.count()} events")
+
+# Rebuild read model
+rebuild_read_model_from_events(
+    event_store_path='s3://events/order_events',
+    read_model_path='s3://read-models/order_summary'
+)
+```
+
+### Hybrid: Materialized View (PostgreSQL Example)
+
+```sql
+-- For smaller-scale CQRS, use materialized views in same database
+
+-- Create materialized view as read model
+CREATE MATERIALIZED VIEW read_models.customer_order_summary AS
+SELECT
+    c.customer_id,
+    c.name,
+    c.email,
+    COUNT(o.order_id) AS total_orders,
+    SUM(oi.quantity * oi.price) AS lifetime_value,
+    AVG(oi.quantity * oi.price) AS avg_order_value,
+    MAX(o.created_at) AS last_order_date
+FROM customers c
+LEFT JOIN orders o ON c.customer_id = o.customer_id
+LEFT JOIN order_line_items oi ON o.order_id = oi.order_id
+GROUP BY c.customer_id, c.name, c.email;
+
+-- Create index for fast queries
+CREATE INDEX idx_customer_summary_customer_id
+ON read_models.customer_order_summary(customer_id);
+
+-- Refresh strategy (scheduled)
+REFRESH MATERIALIZED VIEW CONCURRENTLY read_models.customer_order_summary;
+
+-- Trigger-based incremental refresh (for critical views)
+CREATE OR REPLACE FUNCTION refresh_customer_summary()
+RETURNS TRIGGER AS $$
+BEGIN
+    REFRESH MATERIALIZED VIEW CONCURRENTLY read_models.customer_order_summary;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trigger_refresh_customer_summary
+AFTER INSERT OR UPDATE OR DELETE ON orders
+FOR EACH STATEMENT
+EXECUTE FUNCTION refresh_customer_summary();
+```
+
+## Consequences
+
+### Benefits
+- **Query Performance**: Read models optimized for specific query patterns (10-100x faster)
+- **Scalability**: Read and write workloads scale independently
+- **Flexibility**: Multiple read models for different use cases without impacting writes
+- **Availability**: Read models can remain available even if writes are degraded
+- **Simplicity**: Queries simplified (no complex joins in read models)
+- **Caching**: Easy to cache denormalized read models
+- **Evolution**: Can add new read models without changing write model
+
+### Drawbacks
+- **Eventual Consistency**: Read models lag behind writes (seconds to minutes)
+- **Complexity**: More moving parts (event bus, projections, multiple stores)
+- **Storage Overhead**: Data duplicated across write model and read models
+- **Operational Burden**: Monitoring, rebuilding, version management
+- **Development Overhead**: Need to maintain both write and read side logic
+- **Debugging**: Harder to trace issues across async boundaries
+
+## Applicability
+
+### Use When
+- Read/write ratio is highly asymmetric (>10:1)
+- Read queries require complex joins, aggregations
+- Need to support multiple query patterns from same data
+- Write model complexity impacting read performance
+- Different scaling requirements for reads vs writes
+- Already using event-driven architecture
+- Eventual consistency acceptable for reads
+
+### Avoid When
+- Strong consistency required for all reads
+- Simple CRUD application with balanced read/write
+- Small scale where overhead not justified
+- Team lacks experience with event-driven architectures
+- Real-time sync critical (millisecond latency requirements)
+
+## Tradeoffs
+
+| Dimension | CQRS Read Model | Shared Model | Materialized View |
+|-----------|-----------------|--------------|-------------------|
+| Read Performance | Excellent | Poor-Good | Good |
+| Write Performance | Excellent | Good | Good |
+| Consistency | Eventual | Strong | Near-real-time |
+| Complexity | High | Low | Medium |
+| Scalability | Excellent | Limited | Medium |
+| Flexibility | High | Low | Medium |
+
+## Required Traits
+- Event sourcing or event publishing from write model
+- Idempotent event handlers
+- Versioning for read model schema evolution
+- Monitoring for projection lag
+- Rebuild capability from event store
+
+## Must Have Checks
+
+```yaml
+checks:
+  - id: chk-read-model-lag
+    type: monitoring
+    description: Read model should be updated within SLA
+    severity: warning
+    threshold: 30s
+
+  - id: chk-projection-errors
+    type: monitoring
+    description: Event projection errors should be below threshold
+    severity: error
+    threshold: 0.1%
+
+  - id: chk-read-model-consistency
+    type: validation
+    description: Sample read model records should match write model
+    severity: warning
+
+  - id: chk-event-ordering
+    type: validation
+    description: Events must be processed in order per aggregate
+    severity: error
+```
+
+## Metrics to Watch
+- `read_model_lag_seconds` (gauge) - Time lag between event and projection
+- `projection_throughput_events_per_sec` (gauge) - Event processing rate
+- `projection_errors_total` (counter) - Failed event processing
+- `read_query_latency_p95` (histogram) - Read model query performance
+- `write_command_latency_p95` (histogram) - Write side performance
+- `event_bus_lag_seconds` (gauge) - Event bus consumer lag
+
+## Known Uses
+
+- **E-commerce Platform**: Separate read models for product catalog, customer profiles, order history
+  - Outcome: Read query latency reduced from 2s to 50ms, write throughput increased 5x
+
+- **SaaS Analytics Dashboard**: Pre-aggregated read models for real-time dashboards
+  - Outcome: Dashboard loads 20x faster, reduced database load by 80%
+
+- **Banking System**: Event-sourced transactions with multiple read models (statements, analytics, compliance)
+  - Outcome: Enabled complex reporting without impacting transaction processing
+
+## Related Patterns
+- **Complements**: `pat-event-sourcing`, `pat-dimensional-mart`
+- **Requires**: `pat-idempotent`, `pat-outbox-cdc`
+- **Alternative**: `pat-database-view`, `pat-cache-aside`
+- **Part of**: Event-Driven Architecture, Domain-Driven Design
+
+## References
+- title: "CQRS and Event Sourcing"
+  author: "Greg Young"
+  year: 2010
+  url: "https://cqrs.files.wordpress.com/2010/11/cqrs_documents.pdf"
+  relevance: "Original introduction to CQRS pattern and its relationship to event sourcing."
+
+- title: "Implementing Domain-Driven Design"
+  author: "Vaughn Vernon"
+  year: 2013
+  relevance: "Practical guidance on implementing CQRS in domain-driven systems."
+
+- title: "Building Event-Driven Microservices"
+  author: "Adam Bellemare"
+  year: 2020
+  relevance: "Modern approaches to event-driven architectures including CQRS patterns."

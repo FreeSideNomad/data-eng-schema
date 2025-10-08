@@ -1,0 +1,727 @@
+---
+uid: pat-access-tiers
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-governance-team, security-team]
+last_updated: 2025-10-08
+tags: [governance, security, access-control, rbac, row-level-security, column-masking]
+---
+
+# Access Tiers
+
+## Intent
+Implement layered access control with role-based permissions, column-level masking, and row-level security to provide differentiated data access based on user roles and data sensitivity.
+
+## Context
+- Data contains varying levels of sensitivity (PII, PHI, financial, etc.)
+- Different user groups need different levels of access
+- Regulatory requirements mandate access restrictions (GDPR, HIPAA, SOX)
+- Single all-or-nothing access is too coarse
+- Need to share data broadly while protecting sensitive fields
+- Audit requirements demand detailed access logging
+- Self-service analytics requires controlled data access
+
+## Problem
+How do we provide flexible, fine-grained access control that balances data democratization with security and compliance, allowing users to access the data they need while protecting sensitive information?
+
+## Forces
+- **Security vs. Usability**: Strict controls vs. user productivity
+- **Granularity vs. Complexity**: Fine-grained control vs. management overhead
+- **Performance vs. Security**: Access checks add query latency
+- **Centralized vs. Decentralized**: Global policies vs. dataset-specific rules
+- **Static vs. Dynamic**: Predefined roles vs. context-based access
+- **Auditability**: Need to track who accessed what, when
+
+## Solution
+Implement multi-tier access control with role-based access control (RBAC), column-level masking for sensitive fields, row-level security for data segmentation, and comprehensive audit logging.
+
+### Access Tier Structure
+
+**1. Complete Access Control Configuration**
+```yaml
+access_control:
+  dataset_id: ds-customers-360
+  enforcement: strict  # strict, permissive, audit_only
+
+  default_policy: deny  # deny, allow
+
+  # Tier 1: Role-Based Access Control (RBAC)
+  roles:
+    # Public tier - Minimal access
+    - name: public_read
+      permissions: [select]
+      granted_to:
+        - group:all_employees
+        - group:contractors
+      access_level: public
+      column_access: public_columns_only
+      row_filter: is_public == true
+
+    # Analytics tier - Business data
+    - name: analytics_read
+      permissions: [select]
+      granted_to:
+        - group:analytics_team
+        - group:bi_users
+        - group:data_scientists
+      access_level: analytics
+      column_masking:
+        - customer_email: hash_sha256
+        - ssn: redact
+        - phone_number: mask_last_4
+      row_filter: region IN (user.authorized_regions)
+
+    # Business tier - Full data except sensitive
+    - name: business_admin
+      permissions: [select, insert, update]
+      granted_to:
+        - group:business_operations
+        - group:customer_success
+      access_level: business
+      column_masking:
+        - ssn: redact
+        - credit_card: tokenize
+      row_filter: null  # No row restrictions
+
+    # Operations tier - Full access for platform
+    - name: platform_admin
+      permissions: [select, insert, update, delete, alter]
+      granted_to:
+        - group:data_platform_team
+        - group:dba_team
+      access_level: admin
+      column_masking: null  # No masking
+      row_filter: null  # No restrictions
+      bypass_audit: false  # Still audit admin access
+
+    # ML tier - Tokenized PII for training
+    - name: ml_training
+      permissions: [select]
+      granted_to:
+        - service:ml_training_pipeline
+        - service:feature_store
+      access_level: ml
+      column_masking:
+        - customer_email: hash_sha256
+        - customer_id: tokenize_consistent  # Same customer = same token
+        - name: redact
+      row_filter: consent_ml_usage == true
+
+  # Tier 2: Column-Level Security
+  column_security:
+    - column_name: customer_email
+      classification: pii
+      sensitivity: high
+
+      masking_policies:
+        - role: analytics_read
+          method: hash_sha256
+          description: "One-way hash for analytics"
+
+        - role: ml_training
+          method: hash_sha256
+          description: "Consistent hash for ML"
+
+        - role: business_admin
+          method: mask_domain  # show username, hide domain
+          description: "Partial visibility"
+
+    - column_name: ssn
+      classification: pii
+      sensitivity: critical
+
+      masking_policies:
+        - role: analytics_read
+          method: redact
+          replacement: "***-**-****"
+
+        - role: business_admin
+          method: redact
+          replacement: "***-**-****"
+
+        - role: platform_admin
+          method: none  # No masking for admins
+
+    - column_name: credit_card_number
+      classification: pci
+      sensitivity: critical
+
+      masking_policies:
+        - role: analytics_read
+          method: tokenize
+          token_service: vault
+          preserve_format: true  # Keeps numeric format
+
+        - role: business_admin
+          method: mask_middle
+          visible_digits: 4  # Show last 4 only
+
+    - column_name: annual_income
+      classification: financial
+      sensitivity: medium
+
+      masking_policies:
+        - role: analytics_read
+          method: bucket
+          buckets: ["<50k", "50k-100k", "100k-200k", "200k+"]
+
+        - role: ml_training
+          method: noise_addition
+          noise_scale: 0.05  # Add 5% random noise
+
+  # Tier 3: Row-Level Security
+  row_level_security:
+    - policy_name: region_access
+      description: "Users can only see data from their authorized regions"
+      applies_to: [analytics_read, business_admin]
+      filter: |
+        customer_region IN (
+          SELECT region FROM user_authorized_regions
+          WHERE user_id = current_user()
+        )
+      enabled: true
+
+    - policy_name: customer_tier_access
+      description: "Restrict access to enterprise customers"
+      applies_to: [analytics_read]
+      filter: customer_tier != 'enterprise' OR user_has_role('enterprise_access')
+      enabled: true
+
+    - policy_name: gdpr_consent
+      description: "ML training only on consented users"
+      applies_to: [ml_training]
+      filter: gdpr_consent_analytics == true
+      enabled: true
+
+    - policy_name: active_customers_only
+      description: "Public tier sees only active customers"
+      applies_to: [public_read]
+      filter: customer_status == 'active' AND is_public == true
+      enabled: true
+
+  # Tier 4: Time-Based Access
+  temporal_access:
+    - role: analytics_read
+      time_restrictions:
+        - type: business_hours
+          timezone: UTC
+          allowed_hours: "08:00-18:00"
+          allowed_days: [mon, tue, wed, thu, fri]
+
+        - type: date_range
+          column: order_date
+          max_age_days: 365  # Only see last year
+
+    - role: ml_training
+      time_restrictions:
+        - type: snapshot
+          allow_historical: true
+          max_age_days: 730  # 2 years for training
+
+  # Tier 5: Context-Based Access
+  context_policies:
+    - name: ip_allowlist
+      description: "Restrict to corporate network"
+      applies_to: [business_admin]
+      condition: client_ip IN ('10.0.0.0/8', '172.16.0.0/12')
+
+    - name: device_compliance
+      description: "Require managed devices"
+      applies_to: [platform_admin]
+      condition: device.is_managed == true AND device.compliant == true
+
+    - name: mfa_required
+      description: "Require MFA for sensitive data"
+      applies_to: [platform_admin]
+      condition: auth.mfa_verified == true
+
+  # Tier 6: Audit and Compliance
+  audit_config:
+    enabled: true
+    log_level: detailed  # minimal, standard, detailed
+
+    log_events:
+      - select_queries: true
+      - write_operations: true
+      - schema_changes: true
+      - access_denied: true
+      - permission_changes: true
+
+    log_destination:
+      - type: cloudwatch
+        log_group: /aws/data-access-logs/customers
+        retention_days: 2555  # 7 years
+
+      - type: s3
+        bucket: s3://audit-logs/data-access/
+        encryption: aws:kms
+        partition_by: [date, user]
+
+    sensitive_column_tracking:
+      enabled: true
+      columns: [ssn, credit_card_number, customer_email]
+      alert_threshold: 100  # Alert if >100 PII records accessed
+
+    compliance_reports:
+      - type: gdpr_access_log
+        schedule: daily
+        recipients: [dpo@company.com]
+
+      - type: sox_access_report
+        schedule: monthly
+        recipients: [compliance@company.com]
+
+  # Tier 7: Data Minimization
+  data_minimization:
+    - role: analytics_read
+      restrict_columns:
+        exclude: [ssn, credit_card_number, full_address]
+        reason: "Not needed for analytics"
+
+    - role: ml_training
+      restrict_columns:
+        include_only: [customer_id, age_bucket, region, product_affinities]
+        reason: "Minimize PII exposure"
+
+  # Dynamic Access Grants
+  temporary_access:
+    enabled: true
+
+    grants:
+      - grant_id: grant-incident-2025-001
+        granted_to: user:jane.doe@company.com
+        role: platform_admin
+        reason: "Production incident investigation"
+        granted_by: security_team
+        expires_at: 2025-10-09T18:00:00Z
+        audit_extra: true  # Enhanced audit logging
+
+      - grant_id: grant-audit-2025-q3
+        granted_to: group:external_auditors
+        role: analytics_read
+        reason: "Q3 financial audit"
+        granted_by: compliance_team
+        expires_at: 2025-11-30T23:59:59Z
+```
+
+**2. Simplified Three-Tier Access**
+```yaml
+access_control:
+  dataset_id: ds-sales-metrics
+
+  # Tier 1: Public (Aggregated only)
+  public_tier:
+    granted_to: [group:all_employees]
+    access:
+      - aggregated_views_only: true
+      - min_aggregation_size: 10  # k-anonymity
+      - columns: [region, product_category, total_sales, order_count]
+
+  # Tier 2: Analyst (Row-level data, masked PII)
+  analyst_tier:
+    granted_to: [group:analysts]
+    access:
+      - row_level_access: true
+      - column_masking:
+          customer_id: hash
+          salesperson_name: first_initial_only
+      - row_filter: sale_date >= current_date - interval '1 year'
+
+  # Tier 3: Admin (Full access)
+  admin_tier:
+    granted_to: [group:finance_team, group:data_platform]
+    access:
+      - full_access: true
+      - no_masking: true
+      - no_row_filter: true
+```
+
+## Structure
+
+### Access Enforcement Flow
+
+```yaml
+access_enforcement_flow:
+  1_authentication:
+    - verify_user_identity
+    - validate_credentials
+    - check_mfa_if_required
+
+  2_authorization:
+    - lookup_user_roles
+    - determine_applicable_policies
+    - check_temporal_restrictions
+    - validate_context_conditions
+
+  3_query_rewrite:
+    - apply_row_level_filters
+    - apply_column_masking
+    - restrict_column_visibility
+    - enforce_aggregation_requirements
+
+  4_execution:
+    - execute_modified_query
+    - apply_runtime_checks
+    - enforce_query_limits
+
+  5_audit:
+    - log_access_attempt
+    - track_sensitive_column_access
+    - record_rows_returned
+    - alert_on_anomalies
+
+  6_result_delivery:
+    - apply_final_masking
+    - redact_if_needed
+    - return_results
+```
+
+## Consequences
+
+### Benefits
+- **Security**: Multi-layered defense protecting sensitive data
+- **Compliance**: Meets regulatory requirements (GDPR, HIPAA, SOX)
+- **Flexibility**: Different access levels for different needs
+- **Auditability**: Complete access logs for compliance
+- **Self-Service**: Users get appropriate access without manual intervention
+- **Data Democratization**: Broader access while maintaining security
+
+### Drawbacks
+- **Performance**: Access checks and masking add query latency
+- **Complexity**: Managing policies across many datasets is overhead
+- **Maintenance**: Keeping roles and policies current requires effort
+- **User Confusion**: Users may not understand why data is masked
+- **Testing Burden**: Must test access policies thoroughly
+- **Storage Overhead**: Audit logs consume significant storage
+
+## Applicability
+
+**Use when**:
+- Data contains PII, PHI, or other regulated information
+- Multiple user groups with different access needs
+- Regulatory compliance requires access controls
+- Self-service analytics is a goal
+- Need to audit data access
+- Data sharing across organizational boundaries
+
+**Avoid when**:
+- All data is public or low-sensitivity
+- Single homogeneous user group
+- Performance is critical and access checks unacceptable
+- Team too small to maintain access policies
+
+## Required Traits
+- **IAM System**: User and role management
+- **Policy Engine**: Evaluate and enforce access rules
+- **Query Rewriter**: Modify queries to apply filters/masking
+- **Audit System**: Log and monitor data access
+- **Metadata Store**: Track data classification and sensitivity
+
+## Related Patterns
+- **Complements**: `pat-data-contract`, `pat-catalog-registration`, `pat-pii-detection`
+- **Enables**: `pat-self-service-analytics`, `pat-data-mesh`
+- **Requires**: `pat-authentication`, `pat-role-management`
+
+## Tradeoffs
+
+| Approach | Security | Complexity | Performance | Flexibility |
+|----------|----------|------------|-------------|-------------|
+| **No Access Control** | None | Low | Fast | Maximum |
+| **Table-Level RBAC** | Low | Low | Fast | Low |
+| **Column Masking** | Medium | Medium | Medium | Medium |
+| **Row-Level Security** | High | High | Slow | High |
+| **Multi-Tier (This Pattern)** | Maximum | High | Slowest | Maximum |
+
+## Checks
+```yaml
+checks:
+  - id: chk-default-deny
+    type: configuration
+    description: Access control default must be deny
+    severity: error
+
+  - id: chk-pii-masked
+    type: validation
+    description: PII columns must have masking policy for non-admin roles
+    severity: error
+    condition: column.pii == true
+
+  - id: chk-audit-enabled
+    type: configuration
+    description: Audit logging must be enabled for sensitive data
+    severity: error
+    condition: dataset.classification IN ['confidential', 'restricted']
+
+  - id: chk-rls-tested
+    type: validation
+    description: Row-level security policies must have test coverage
+    severity: warning
+
+  - id: chk-admin-mfa
+    type: configuration
+    description: Admin access must require MFA
+    severity: error
+    condition: role.access_level == 'admin'
+```
+
+## Metrics to Watch
+- `access_denied_total` (counter) - By user, role, dataset
+- `pii_access_count` (counter) - Sensitive column access
+- `row_level_filter_applied` (counter) - RLS policy usage
+- `query_latency_access_control` (histogram) - Performance impact
+- `policy_violations_total` (counter) - Access policy violations
+- `audit_log_size_bytes` (gauge) - Audit storage consumption
+
+## Known Uses
+- **Snowflake**: Row Access Policies and Column Masking
+- **BigQuery**: Authorized Views and Column-Level Security
+- **Databricks**: Table ACLs and Dynamic View Functions
+- **AWS Lake Formation**: Fine-Grained Access Control
+- **PostgreSQL**: Row-Level Security (RLS) policies
+
+## Implementation Examples
+
+### Snowflake Row Access Policy
+```sql
+-- Create row access policy
+CREATE OR REPLACE ROW ACCESS POLICY customer_region_policy
+AS (customer_region VARCHAR) RETURNS BOOLEAN ->
+  CASE
+    WHEN CURRENT_ROLE() IN ('PLATFORM_ADMIN') THEN TRUE
+    WHEN CURRENT_ROLE() IN ('ANALYTICS_READ') THEN
+      customer_region IN (
+        SELECT region FROM user_authorized_regions
+        WHERE user_name = CURRENT_USER()
+      )
+    ELSE FALSE
+  END;
+
+-- Apply policy to table
+ALTER TABLE customers
+  ADD ROW ACCESS POLICY customer_region_policy
+  ON (customer_region);
+
+-- Create masking policy for email
+CREATE OR REPLACE MASKING POLICY email_mask AS (val STRING) RETURNS STRING ->
+  CASE
+    WHEN CURRENT_ROLE() IN ('PLATFORM_ADMIN') THEN val
+    WHEN CURRENT_ROLE() IN ('BUSINESS_ADMIN') THEN
+      REGEXP_REPLACE(val, '@.*', '@*****.com')
+    ELSE '***@*****.com'
+  END;
+
+-- Apply masking policy
+ALTER TABLE customers
+  MODIFY COLUMN customer_email
+  SET MASKING POLICY email_mask;
+```
+
+### BigQuery Authorized Views
+```sql
+-- Create base table (restricted)
+CREATE TABLE `project.dataset.customers_raw` (
+  customer_id STRING,
+  email STRING,
+  ssn STRING,
+  annual_income INT64,
+  region STRING
+);
+
+-- Create authorized view with column masking
+CREATE VIEW `project.dataset_analytics.customers_masked` AS
+SELECT
+  customer_id,
+  SHA256(email) as email_hash,  -- Hash email
+  '***-**-****' as ssn,  -- Redact SSN
+  CASE
+    WHEN annual_income < 50000 THEN '<50k'
+    WHEN annual_income < 100000 THEN '50k-100k'
+    WHEN annual_income < 200000 THEN '100k-200k'
+    ELSE '200k+'
+  END as income_bucket,
+  region
+FROM `project.dataset.customers_raw`
+WHERE region IN (
+  SELECT region FROM `project.dataset_analytics.user_regions`
+  WHERE user_email = SESSION_USER()
+);
+
+-- Grant access to view, not base table
+GRANT `roles/bigquery.dataViewer`
+ON TABLE `project.dataset_analytics.customers_masked`
+TO 'group:analytics-team@company.com';
+```
+
+### Databricks Dynamic Views
+```python
+# Create dynamic masking function
+spark.sql("""
+CREATE OR REPLACE FUNCTION mask_email(email STRING)
+RETURNS STRING
+RETURN CASE
+  WHEN is_account_group_member('platform_admin') THEN email
+  WHEN is_account_group_member('business_admin') THEN
+    concat(split(email, '@')[0], '@*****.com')
+  ELSE '***@*****.com'
+END
+""")
+
+# Create view with dynamic masking
+spark.sql("""
+CREATE OR REPLACE VIEW customers_secured AS
+SELECT
+  customer_id,
+  mask_email(customer_email) as customer_email,
+  CASE
+    WHEN is_account_group_member('platform_admin') THEN ssn
+    ELSE '***-**-****'
+  END as ssn,
+  annual_income,
+  region
+FROM customers_raw
+WHERE
+  CASE
+    WHEN is_account_group_member('platform_admin') THEN TRUE
+    WHEN is_account_group_member('analytics_read') THEN
+      region IN (SELECT region FROM user_authorized_regions
+                 WHERE user_name = current_user())
+    ELSE FALSE
+  END
+""")
+```
+
+### AWS Lake Formation Fine-Grained Access
+```python
+import boto3
+
+lakeformation = boto3.client('lakeformation')
+
+# Grant column-level permissions
+lakeformation.grant_permissions(
+    Principal={'DataLakePrincipalIdentifier': 'arn:aws:iam::123456789012:role/AnalyticsRole'},
+    Resource={
+        'TableWithColumns': {
+            'DatabaseName': 'customer_db',
+            'Name': 'customers',
+            'ColumnNames': ['customer_id', 'region', 'annual_income'],
+            'ColumnWildcard': {'ExcludedColumnNames': ['ssn', 'email', 'phone']}
+        }
+    },
+    Permissions=['SELECT']
+)
+
+# Create data filter for row-level security
+lakeformation.create_data_cells_filter(
+    TableData={
+        'DatabaseName': 'customer_db',
+        'TableName': 'customers',
+        'Name': 'region_filter',
+        'RowFilter': {
+            'FilterExpression': "region IN ('US-WEST', 'US-EAST')"
+        },
+        'ColumnNames': ['*']
+    }
+)
+```
+
+### Custom Policy Engine (Python)
+```python
+from typing import List, Dict, Any
+import hashlib
+
+class AccessPolicyEngine:
+    """Evaluate and enforce access policies"""
+
+    def __init__(self, policies: Dict):
+        self.policies = policies
+
+    def apply_row_filter(self, user: str, role: str, query: str) -> str:
+        """Apply row-level security filter to query"""
+
+        policy = self._get_rls_policy(role)
+        if not policy:
+            return query
+
+        # Inject WHERE clause
+        filter_expr = policy['filter'].replace('current_user()', f"'{user}'")
+
+        if 'WHERE' in query.upper():
+            modified = query.replace('WHERE', f"WHERE ({filter_expr}) AND")
+        else:
+            modified = query + f" WHERE {filter_expr}"
+
+        return modified
+
+    def mask_columns(self, df: Any, role: str) -> Any:
+        """Apply column masking based on role"""
+
+        masking_policies = self.policies['column_security']
+
+        for policy in masking_policies:
+            column = policy['column_name']
+            mask_config = self._get_mask_for_role(policy, role)
+
+            if mask_config:
+                method = mask_config['method']
+                df = self._apply_masking(df, column, method)
+
+        return df
+
+    def _apply_masking(self, df: Any, column: str, method: str) -> Any:
+        """Apply specific masking method"""
+
+        if method == 'hash_sha256':
+            return df.withColumn(
+                column,
+                hashlib.sha256(df[column].encode()).hexdigest()
+            )
+        elif method == 'redact':
+            return df.withColumn(column, lit('***REDACTED***'))
+        elif method == 'mask_last_4':
+            return df.withColumn(
+                column,
+                concat(lit('***-***-'), substring(df[column], -4, 4))
+            )
+        # ... more masking methods
+
+        return df
+
+    def audit_access(self, user: str, table: str, columns: List[str]):
+        """Log data access for audit"""
+
+        # Check if accessing sensitive columns
+        sensitive_cols = [c for c in columns if self._is_sensitive(table, c)]
+
+        log_entry = {
+            'timestamp': datetime.now().isoformat(),
+            'user': user,
+            'table': table,
+            'columns': columns,
+            'sensitive_columns': sensitive_cols,
+            'row_count': None  # Fill after query execution
+        }
+
+        # Write to audit log
+        self._write_audit_log(log_entry)
+
+        # Alert if accessing many sensitive records
+        if len(sensitive_cols) > 0:
+            self._check_alert_threshold(user, table, sensitive_cols)
+```
+
+## References
+- Snowflake. "Row Access Policies and Column Masking." 2023.
+  https://docs.snowflake.com/en/user-guide/security-row
+  Relevance: Comprehensive fine-grained access control
+
+- AWS. "Lake Formation Fine-Grained Access Control." 2023.
+  https://docs.aws.amazon.com/lake-formation/latest/dg/fine-grained-access-control.html
+  Relevance: Cell-level security in data lakes
+
+- PostgreSQL. "Row Security Policies." 2023.
+  https://www.postgresql.org/docs/current/ddl-rowsecurity.html
+  Relevance: Row-level security implementation
+
+- NIST. "Guide to Attribute Based Access Control." 2020.
+  Relevance: Context-based access control theory

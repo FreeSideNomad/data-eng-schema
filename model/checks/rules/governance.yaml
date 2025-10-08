@@ -1,0 +1,458 @@
+---
+# Governance Conformance Rules
+# Ensures compliance with data governance, privacy, and regulatory requirements
+
+meta:
+  id: governance-rules
+  name: Governance Rules
+  description: Rules for PII handling, retention policies, access control, and compliance
+  version: 1.0.0
+  authors:
+    - name: Data Governance Team
+      email: data-governance@example.com
+  created: 2025-10-08
+  last_updated: 2025-10-08
+  tags: [governance, compliance, privacy, gdpr]
+
+rules:
+  # ===== PII RETENTION POLICY =====
+  - id: gov-pii-retention-required
+    name: PII Datasets Must Have Retention Policy
+    description: |
+      All datasets containing PII must have a defined retention policy to comply
+      with GDPR Article 5(1)(e) - Storage limitation principle.
+
+    severity: error
+    tags: [pii, retention, gdpr]
+
+    references:
+      - name: GDPR Article 5
+        url: https://gdpr.eu/article-5-how-to-process-personal-data-legally/
+
+    selector:
+      type: dataset
+      conditions:
+        - field: contains_pii
+          equals: true
+
+    assertions:
+      - type: related_exists
+        entity_type: governance.retention
+        where:
+          dataset: $current.id
+
+    message: |
+      Dataset {entity.id} contains PII but has no retention policy.
+
+      Regulatory Requirement: GDPR Article 5(1)(e) requires that personal data
+      be kept in a form which permits identification of data subjects for no
+      longer than is necessary.
+
+      Business Impact: Without retention policies:
+      - Regulatory compliance violations (potential fines)
+      - Increased storage costs
+      - Data breach exposure
+
+      Solution: Add a retention policy under governance.retention:
+
+      governance:
+        retention:
+          - dataset: {entity.id}
+            policy: delete-after-days  # or archive-after-years
+            days: 90  # Adjust based on business requirements
+            # OR
+            # policy: archive-after-years
+            # years: 7
+
+      Common retention periods:
+      - Customer data: 90 days to 7 years (varies by jurisdiction)
+      - Transaction data: 7-10 years (financial regulations)
+      - Marketing data: 2-3 years
+      - Log data: 30-90 days
+
+  # ===== PII MASKING =====
+  - id: gov-pii-masking-required
+    name: PII Datasets Must Define Masking Strategy
+    description: |
+      Datasets containing PII must specify how PII fields are masked or encrypted
+      to prevent unauthorized access and comply with privacy regulations.
+
+    severity: error
+    tags: [pii, masking, encryption]
+
+    selector:
+      type: dataset
+      conditions:
+        - field: contains_pii
+          equals: true
+
+    assertions:
+      - type: related_exists
+        entity_type: governance.pii_handling
+        where:
+          dataset: $current.id
+
+    message: |
+      Dataset {entity.id} contains PII but doesn't define masking strategy.
+
+      Problem: Without PII masking/encryption:
+      - Unauthorized users may access sensitive data
+      - Higher risk of data breaches
+      - Compliance violations (GDPR, CCPA, HIPAA)
+
+      Solution: Add PII handling rules under governance.pii_handling:
+
+      governance:
+        pii_handling:
+          - dataset: {entity.id}
+            masking: [email, phone, ssn]  # List PII fields
+            masking_method: hash  # hash, tokenize, encrypt, redact, pseudonymize
+
+      Masking methods:
+      - hash: One-way hashing (irreversible)
+      - tokenize: Replace with tokens (reversible with vault)
+      - encrypt: Encryption (reversible with key)
+      - redact: Complete removal
+      - pseudonymize: Replace with pseudonyms
+
+  # ===== PII FIELD DECLARATION =====
+  - id: gov-pii-fields-declared
+    name: PII Fields Must Be Explicitly Declared
+    description: |
+      If a dataset contains PII, all PII fields must be explicitly listed
+      in the pii_fields array and marked with pii: true in the schema.
+
+    severity: error
+    tags: [pii, schema]
+
+    selector:
+      type: dataset
+      conditions:
+        - field: contains_pii
+          equals: true
+
+    assertions:
+      - type: field_exists
+        path: pii_fields
+      - type: field_not_empty
+        path: pii_fields
+      - type: schema_pii_consistency
+        # All fields in pii_fields must have pii: true in schema
+        # All schema fields with pii: true must be in pii_fields
+
+    message: |
+      Dataset {entity.id} is marked as contains_pii but PII fields are not properly declared.
+
+      Problem: Without explicit PII field declarations:
+      - Cannot enforce field-level masking
+      - Cannot audit PII access
+      - Cannot validate compliance
+
+      Solution: Declare PII fields in two places:
+
+      1. Dataset level:
+         contains_pii: true
+         pii_fields: [email, phone, ssn, address]
+
+      2. Schema level:
+         schema:
+           fields:
+             - name: email
+               type: string
+               pii: true
+             - name: phone
+               type: string
+               pii: true
+
+      Ensure both lists are consistent!
+
+  # ===== CLASSIFICATION REQUIRED =====
+  - id: gov-classification-required
+    name: All Datasets Must Have Classification
+    description: |
+      All datasets must specify a data classification level (public, internal,
+      restricted, confidential) for proper access control.
+
+    severity: error
+    tags: [classification, access-control]
+
+    selector:
+      type: dataset
+
+    assertions:
+      - type: field_exists
+        path: classification
+      - type: field_in
+        path: classification
+        values: [public, internal, restricted, confidential]
+
+    message: |
+      Dataset {entity.id} doesn't specify a classification level.
+
+      Problem: Without classification:
+      - Cannot enforce proper access controls
+      - Cannot apply appropriate security measures
+      - Cannot comply with data handling policies
+
+      Solution: Add classification to dataset:
+
+      classification: internal  # Choose appropriate level
+
+      Classification levels:
+      - public: Publicly accessible data
+      - internal: Internal use only, no PII
+      - restricted: Limited access, may contain sensitive data
+      - confidential: Highly sensitive, PII, regulated data
+
+  # ===== CONFIDENTIAL ACCESS CONTROL =====
+  - id: gov-confidential-access-control
+    name: Confidential Datasets Must Have Access Controls
+    description: |
+      Datasets classified as confidential must define explicit access controls
+      specifying which roles can access them.
+
+    severity: error
+    tags: [access-control, confidential]
+
+    selector:
+      type: dataset
+      conditions:
+        - field: classification
+          equals: confidential
+
+    assertions:
+      - type: related_exists
+        entity_type: governance.access
+        where:
+          dataset: $current.id
+
+    message: |
+      Dataset {entity.id} is classified as confidential but lacks access controls.
+
+      Problem: Without access controls:
+      - Anyone with system access can read confidential data
+      - Cannot audit who accessed what
+      - Compliance violations
+
+      Solution: Define access controls under governance.access:
+
+      governance:
+        access:
+          - dataset: {entity.id}
+            tier: confidential
+            roles: [data-steward, compliance-officer, authorized-analyst]
+
+      Only users with these roles will be able to access this dataset.
+
+  # ===== RETENTION PERIOD REASONABLE =====
+  - id: gov-retention-period-reasonable
+    name: Retention Periods Must Be Reasonable
+    description: |
+      Retention periods should be reasonable and not indefinite unless justified.
+      Very long retention periods should be reviewed.
+
+    severity: warning
+    tags: [retention]
+
+    selector:
+      type: governance.retention
+      conditions:
+        - field: policy
+          in: [delete-after-days, archive-after-years]
+
+    assertions:
+      - type: any_of
+        checks:
+          - type: field_less_than
+            path: days
+            value: 3650  # 10 years
+          - type: field_less_than
+            path: years
+            value: 10
+
+    message: |
+      Retention policy for dataset {entity.dataset} specifies very long retention.
+
+      Impact: Long retention periods:
+      - Increase storage costs
+      - Increase compliance risk
+      - May violate data minimization principles
+
+      Recommendation: Review if such long retention is necessary.
+      Consider archiving to cold storage or implementing tiered retention:
+
+      retention:
+        - dataset: {entity.dataset}
+          policy: archive-after-years
+          years: 7  # Move to archive
+        - dataset: {entity.dataset}-archive
+          policy: delete-after-days
+          days: 3650  # Delete after 10 years total
+
+  # ===== INDEFINITE RETENTION JUSTIFICATION =====
+  - id: gov-indefinite-retention-justification
+    name: Indefinite Retention Must Be Justified
+    description: |
+      Datasets with indefinite retention should document the business or legal
+      justification for keeping data forever.
+
+    severity: warning
+    tags: [retention]
+
+    selector:
+      type: governance.retention
+      conditions:
+        - field: policy
+          equals: retain-indefinitely
+
+    assertions:
+      - type: field_exists
+        path: justification
+
+    message: |
+      Dataset {entity.dataset} has indefinite retention without justification.
+
+      Impact: Indefinite retention:
+      - May violate data minimization principles
+      - Increases liability and storage costs
+      - May not comply with GDPR "right to be forgotten"
+
+      Recommendation: Add justification for indefinite retention:
+
+      retention:
+        - dataset: {entity.dataset}
+          policy: retain-indefinitely
+          justification: |
+            Required for legal compliance (e.g., audit trails, tax records).
+            Specific regulation: [cite regulation]
+
+      Valid reasons for indefinite retention:
+      - Regulatory requirements (audit trails, financial records)
+      - Historical archives for analytics
+      - Legal hold requirements
+
+  # ===== PCI COMPLIANCE =====
+  - id: gov-pci-compliance
+    name: Payment Data Must Follow PCI-DSS Requirements
+    description: |
+      Datasets containing payment card data must be tagged as PCI-scope
+      and follow PCI-DSS requirements.
+
+    severity: error
+    tags: [pci-dss, payment, compliance]
+
+    selector:
+      type: dataset
+      conditions:
+        - field: tags
+          contains_any: [payment, credit-card, pci]
+
+    assertions:
+      - type: field_contains
+        path: tags
+        value: pci-scope
+      - type: field_equals
+        path: classification
+        value: confidential
+      - type: field_equals
+        path: contains_pii
+        value: true
+
+    message: |
+      Dataset {entity.id} contains payment data but doesn't meet PCI-DSS requirements.
+
+      PCI-DSS Requirements:
+      1. Must be classified as 'confidential'
+      2. Must be marked as contains_pii: true
+      3. Must be tagged with 'pci-scope'
+      4. Must have encryption (tags: encrypted-at-rest)
+
+      Solution:
+
+      classification: confidential
+      contains_pii: true
+      tags: [pci-scope, payment, encrypted-at-rest]
+
+  # ===== DATA OWNER REQUIRED =====
+  - id: gov-dataset-owner-required
+    name: Datasets Should Have Designated Owners
+    description: |
+      Important datasets should have designated data owners for accountability
+      and governance.
+
+    severity: warning
+    tags: [ownership, accountability]
+
+    selector:
+      type: dataset
+      conditions:
+        - field: classification
+          in: [restricted, confidential]
+
+    assertions:
+      - type: field_exists
+        path: owners
+      - type: field_not_empty
+        path: owners
+
+    message: |
+      Dataset {entity.id} is {entity.classification} but has no designated owner.
+
+      Impact: Without data owners:
+      - Unclear accountability for data quality
+      - No clear contact for access requests
+      - Difficult to enforce governance policies
+
+      Recommendation: Add data owner information:
+
+      datasets:
+        - id: {entity.id}
+          owners:
+            - team: data-stewards
+              contact: stewards@example.com
+
+    autofix:
+      suggestion: |
+        Add owners to your dataset definition based on your organization's
+        data stewardship model.
+
+  # ===== CROSS-REGION DATA TRANSFER =====
+  - id: gov-cross-region-transfer
+    name: Cross-Region Data Transfers Must Be Documented
+    description: |
+      Datasets that transfer PII across geographic regions must document
+      the transfer for GDPR compliance.
+
+    severity: warning
+    tags: [gdpr, cross-border, transfer]
+
+    selector:
+      type: dataset
+      conditions:
+        - field: contains_pii
+          equals: true
+        - field: location
+          matches: ".*://.*(eu|us|asia).*"
+
+    assertions:
+      - type: field_exists
+        path: data_residency
+
+    message: |
+      Dataset {entity.id} contains PII and may involve cross-region transfers.
+
+      GDPR Article 44-50: Transfers of personal data to third countries or
+      international organizations are restricted.
+
+      Recommendation: Document data residency and transfer mechanisms:
+
+      data_residency:
+        primary_region: eu-west-1
+        replicated_to: [us-east-1]
+        transfer_mechanism: standard-contractual-clauses
+        # or: adequacy-decision, binding-corporate-rules, etc.
+
+config:
+  fail_fast: false
+  max_violations_per_rule: 50
+  suggest_autofixes: true

@@ -1,0 +1,624 @@
+---
+uid: pat-delta-lake-maintenance
+name: Delta Lake Maintenance Operations
+category: storage
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [delta-lake, optimize, vacuum, z-order, maintenance, storage-optimization]
+---
+
+# Delta Lake Maintenance Operations
+
+## Intent
+Maintain Delta Lake table health and performance through periodic OPTIMIZE, VACUUM, and Z-ORDER operations to consolidate small files, remove obsolete data, and optimize data layout.
+
+## Context
+- Delta Lake tables accumulate transaction log entries and data files over time
+- Streaming writes and frequent updates create many small files
+- Old file versions consume storage after updates/deletes
+- Query performance degrades without regular maintenance
+- Z-ordering can dramatically improve query performance for specific access patterns
+- Production tables require scheduled maintenance jobs
+- Cloud storage costs scale with file count and storage volume
+
+## Problem
+How do we maintain optimal performance, minimize storage costs, and ensure data quality in Delta Lake tables that experience continuous writes, updates, and deletes?
+
+## Forces
+- **Write Performance vs. Read Performance**: Small files from streaming hurt read performance
+- **Storage Cost vs. Time Travel**: Vacuum removes old versions, limiting time travel capability
+- **Maintenance Cost vs. Query Speed**: Optimization consumes compute but accelerates queries
+- **Data Locality vs. Write Amplification**: Z-ordering improves reads but rewrites data
+- **Freshness vs. Optimization**: Aggressive optimization delays data availability
+- **Concurrency Safety**: Maintenance must not corrupt concurrent operations
+
+## Solution
+Implement a comprehensive maintenance strategy combining OPTIMIZE for file consolidation, VACUUM for storage reclamation, and Z-ORDER for query optimization, scheduled based on workload characteristics.
+
+### Core Maintenance Operations
+
+**1. OPTIMIZE - File Compaction**
+Consolidates small files into larger files for better query performance.
+
+**2. VACUUM - Garbage Collection**
+Removes old data file versions that are no longer needed.
+
+**3. Z-ORDER - Data Layout Optimization**
+Colocates related data using multi-dimensional clustering.
+
+### Maintenance Patterns
+
+**Pattern 1: Streaming Table Maintenance**
+```yaml
+maintenance:
+  streaming_table:
+    optimize:
+      schedule: "0 */6 * * *"  # Every 6 hours
+      target_partitions: recent  # Last 7 days
+      z_order_columns: [user_id, event_type]
+      where_clause: "dt >= current_date() - interval 7 days"
+
+    vacuum:
+      schedule: "0 3 * * SUN"  # Weekly Sunday 3 AM
+      retention_hours: 168  # 7 days
+      dry_run_first: true
+```
+
+**Pattern 2: Batch Updated Table Maintenance**
+```yaml
+maintenance:
+  batch_table:
+    optimize:
+      schedule: "0 2 * * *"  # Daily 2 AM
+      trigger_after_writes: true
+      min_files_to_optimize: 50
+      target_file_size_mb: 512
+
+    vacuum:
+      schedule: "0 4 * * *"  # Daily 4 AM
+      retention_hours: 720  # 30 days (compliance requirement)
+```
+
+**Pattern 3: Historical Data Maintenance**
+```yaml
+maintenance:
+  historical_table:
+    optimize:
+      schedule: "0 2 * * MON"  # Weekly Monday 2 AM
+      partition_selection: all
+      z_order_columns: [customer_id, transaction_date]
+
+    vacuum:
+      schedule: "0 3 1 * *"  # Monthly on 1st at 3 AM
+      retention_hours: 2160  # 90 days
+```
+
+## Structure
+
+### Delta Lake Table Configuration
+```yaml
+tables:
+  - id: tbl-events
+    name: events
+    format: delta
+    location: s3://data-lake/silver/events/
+    partitioning:
+      columns: [dt, region]
+      partition_filter_required: true
+
+    properties:
+      delta.logRetentionDuration: "interval 30 days"
+      delta.deletedFileRetentionDuration: "interval 7 days"
+      delta.autoOptimize.optimizeWrite: "true"
+      delta.autoOptimize.autoCompact: "true"
+      delta.checkpoint.writeStatsAsJson: "true"
+      delta.checkpoint.writeStatsAsStruct: "true"
+
+    maintenance:
+      optimize:
+        enabled: true
+        schedule: "0 */4 * * *"
+        strategy: adaptive
+        partitions:
+          recent:
+            age_hours: 48
+            frequency: "0 */4 * * *"
+          historical:
+            age_hours: 720  # 30 days
+            frequency: "0 2 * * SUN"
+
+        z_order:
+          enabled: true
+          columns: [user_id, event_timestamp]
+          schedule: "0 3 * * *"
+
+        target_file_size_mb: 512
+        max_file_size_mb: 1024
+        min_files_to_optimize: 10
+        max_files_per_trigger: 1000
+
+      vacuum:
+        enabled: true
+        schedule: "0 5 * * *"
+        retention_hours: 168
+        parallel_delete_enabled: true
+        dry_run_before_execution: true
+
+        validation:
+          check_active_streams: true
+          check_time_travel_queries: true
+          confirm_retention_period: true
+
+      monitoring:
+        collect_stats: true
+        stats_schedule: "0 1 * * *"
+        metrics:
+          - file_count_by_partition
+          - file_size_distribution
+          - maintenance_duration
+          - storage_saved_gb
+          - query_performance_improvement
+```
+
+### OPTIMIZE Implementation
+```python
+# Basic OPTIMIZE
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName("delta-optimize") \
+    .config("spark.databricks.delta.optimizeWrite.enabled", "true") \
+    .config("spark.databricks.delta.autoCompact.enabled", "true") \
+    .getOrCreate()
+
+# Optimize entire table
+spark.sql("OPTIMIZE events")
+
+# Optimize specific partitions
+spark.sql("""
+    OPTIMIZE events
+    WHERE dt >= current_date() - interval 7 days
+""")
+
+# Optimize with Z-ORDER
+spark.sql("""
+    OPTIMIZE events
+    WHERE dt >= current_date() - interval 7 days
+    ZORDER BY (user_id, event_type)
+""")
+
+# Check table details
+spark.sql("DESCRIBE DETAIL events").show(truncate=False)
+
+# View table history
+spark.sql("DESCRIBE HISTORY events").show(20, truncate=False)
+```
+
+### VACUUM Implementation
+```python
+from delta.tables import DeltaTable
+
+# Get Delta table
+delta_table = DeltaTable.forPath(spark, "s3://data-lake/silver/events")
+
+# Dry run to see what would be deleted
+vacuum_result = delta_table.vacuum(168, dryRun=True)
+print(f"Would delete {vacuum_result.count()} files")
+
+# Execute vacuum (7 days retention)
+delta_table.vacuum(168)
+
+# Vacuum with custom retention (requires configuration)
+spark.sql("SET spark.databricks.delta.retentionDurationCheck.enabled = false")
+delta_table.vacuum(24)  # Aggressive 1-day retention
+spark.sql("SET spark.databricks.delta.retentionDurationCheck.enabled = true")
+
+# SQL approach
+spark.sql("""
+    VACUUM events RETAIN 168 HOURS
+""")
+```
+
+### Z-ORDER Implementation
+```python
+# Z-ORDER for multi-dimensional clustering
+spark.sql("""
+    OPTIMIZE events
+    ZORDER BY (user_id, event_timestamp, event_type)
+""")
+
+# Partition-aware Z-ORDER
+spark.sql("""
+    OPTIMIZE events
+    WHERE dt = '2025-10-08'
+    ZORDER BY (user_id, session_id)
+""")
+
+# Incremental Z-ORDER (recent data only)
+from datetime import datetime, timedelta
+
+recent_date = (datetime.now() - timedelta(days=7)).strftime('%Y-%m-%d')
+
+spark.sql(f"""
+    OPTIMIZE events
+    WHERE dt >= '{recent_date}'
+    ZORDER BY (customer_id, product_id)
+""")
+```
+
+## Consequences
+
+### Benefits
+- **Query Performance**: 10-100x faster queries with optimized file layout
+- **Storage Savings**: 30-50% reduction in storage costs through vacuum
+- **Reduced Metadata**: Fewer files reduce metadata overhead and listing costs
+- **Improved Caching**: Better data locality improves cache hit rates
+- **Cost Optimization**: Lower S3 request costs with fewer, larger files
+- **Data Locality**: Z-ordering colocates related data for faster access
+- **Concurrent Safety**: Delta's ACID guarantees prevent corruption
+- **Simplified Operations**: Built-in maintenance commands vs. custom scripts
+
+### Drawbacks
+- **Compute Cost**: Maintenance operations consume significant compute resources
+- **Write Amplification**: Data is rewritten multiple times (OPTIMIZE, Z-ORDER)
+- **Temporary Storage**: May require 2x storage during optimization
+- **Limited Time Travel**: Vacuum removes old versions
+- **Scheduling Complexity**: Multiple maintenance jobs need coordination
+- **Blocking Operations**: Large optimizations can take hours
+- **Cold Start**: Initial Z-ORDER of large tables is expensive
+
+## Applicability
+
+**Use when**:
+- Using Delta Lake format for data lakes
+- Streaming ingestion creates many small files
+- Tables experience frequent updates/deletes
+- Query performance degrades over time
+- Storage costs are significant
+- Specific query patterns benefit from Z-ordering (e.g., point lookups, range scans)
+- Time travel requirements are bounded (days/weeks, not months)
+
+**Avoid when**:
+- Tables are write-once, append-only with optimal file sizes
+- Storage is not a concern
+- Tables are short-lived or temporary
+- No specific query patterns to optimize
+- Time travel over long periods is critical
+- Tables are too small to benefit from optimization
+
+## Required Traits
+- `pat-compaction` - Small file consolidation
+- `pat-partitioning-strategies` - Efficient partition-based maintenance
+- `pat-idempotent` - Maintenance operations must be safe to retry
+- `pat-monitoring-observability` - Track maintenance impact
+
+## Related Patterns
+- **Complements**: `pat-iceberg-maintenance`, `pat-hudi-maintenance`
+- **Requires**: `pat-compaction`, `pat-partitioning-strategies`
+- **Alternative**: `pat-time-travel` (conflicts with aggressive vacuum)
+- **Solves**: Small files problem, storage bloat, query performance degradation
+
+## Tradeoffs
+
+| Dimension | Frequent Maintenance | Infrequent Maintenance |
+|-----------|---------------------|------------------------|
+| Query Performance | Excellent | Degraded |
+| Compute Cost | High | Low |
+| Storage Cost | Low | High |
+| Time Travel Window | Short | Long |
+| Write Amplification | High | Low |
+| Data Freshness | Lower | Higher |
+| Operational Complexity | Higher | Lower |
+
+## Checks
+```yaml
+checks:
+  - id: chk-delta-optimize-scheduled
+    type: configuration
+    description: All Delta tables must have OPTIMIZE scheduled
+    severity: error
+    condition: |
+      table.format == 'delta' AND
+      table.maintenance.optimize.enabled == true
+
+  - id: chk-vacuum-retention-safe
+    type: validation
+    description: Vacuum retention must allow time travel and concurrent operations
+    severity: error
+    condition: |
+      table.maintenance.vacuum.retention_hours >= 168  # Minimum 7 days
+
+  - id: chk-file-count-threshold
+    type: metric
+    description: Alert when file count exceeds threshold
+    severity: warning
+    threshold:
+      max_files_per_partition: 1000
+
+  - id: chk-small-files-percent
+    type: metric
+    description: Monitor small file percentage
+    severity: warning
+    threshold:
+      small_files_percent: 30  # < 64MB
+
+  - id: chk-zorder-columns-cardinality
+    type: validation
+    description: Z-ORDER columns should have high cardinality
+    severity: warning
+    condition: |
+      cardinality(z_order_columns) > 1000
+
+  - id: chk-maintenance-success-rate
+    type: metric
+    description: Maintenance jobs should succeed consistently
+    severity: error
+    threshold:
+      success_rate: 95
+```
+
+## Metrics to Watch
+- `delta_optimize_duration_seconds` (histogram) - Time to complete OPTIMIZE
+- `delta_optimize_files_added` (counter) - New files created
+- `delta_optimize_files_removed` (counter) - Old files removed
+- `delta_optimize_bytes_rewritten` (counter) - Data rewritten
+- `delta_vacuum_duration_seconds` (histogram)
+- `delta_vacuum_files_deleted` (counter)
+- `delta_vacuum_bytes_reclaimed` (counter)
+- `delta_file_count_by_partition` (gauge)
+- `delta_file_size_distribution` (histogram)
+- `delta_query_latency_p95_seconds` (gauge)
+- `delta_storage_cost_usd_daily` (gauge)
+- `delta_maintenance_cost_usd` (counter)
+
+## Known Uses
+
+**Use Case 1: Real-time Analytics Platform**
+- Context: Streaming events from Kafka to Delta Lake, 1M events/sec
+- Maintenance: OPTIMIZE every 4 hours, VACUUM weekly, Z-ORDER by user_id
+- Outcome: 50x query speedup, 40% storage reduction
+
+**Use Case 2: Customer 360 Data Warehouse**
+- Context: Daily batch updates to dimension tables with SCD Type 2
+- Maintenance: OPTIMIZE daily after updates, VACUUM monthly, Z-ORDER by customer_id
+- Outcome: Point lookup queries <100ms, storage stable over time
+
+**Use Case 3: IoT Telemetry Data Lake**
+- Context: Time-series data from millions of devices, partitioned by date and region
+- Maintenance: Adaptive OPTIMIZE (hourly for recent, weekly for old), VACUUM quarterly
+- Outcome: 70% reduction in file count, 10x faster time-range queries
+
+## Implementation Examples
+
+### Comprehensive Maintenance Script
+```python
+from pyspark.sql import SparkSession
+from delta.tables import DeltaTable
+from datetime import datetime, timedelta
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+class DeltaMaintenanceJob:
+    def __init__(self, spark, table_path, table_name):
+        self.spark = spark
+        self.table_path = table_path
+        self.table_name = table_name
+        self.delta_table = DeltaTable.forPath(spark, table_path)
+
+    def optimize_recent_partitions(self, days=7, z_order_cols=None):
+        """
+        Optimize recent partitions with optional Z-ordering
+        """
+        logger.info(f"Optimizing {self.table_name} for last {days} days")
+
+        where_clause = f"dt >= current_date() - interval {days} days"
+
+        if z_order_cols:
+            z_order_str = ", ".join(z_order_cols)
+            sql = f"""
+                OPTIMIZE {self.table_name}
+                WHERE {where_clause}
+                ZORDER BY ({z_order_str})
+            """
+        else:
+            sql = f"""
+                OPTIMIZE {self.table_name}
+                WHERE {where_clause}
+            """
+
+        start_time = datetime.now()
+        result = self.spark.sql(sql)
+        duration = (datetime.now() - start_time).total_seconds()
+
+        logger.info(f"Optimization completed in {duration:.2f}s")
+        result.show(truncate=False)
+
+        return result
+
+    def optimize_all_partitions(self, z_order_cols=None):
+        """
+        Optimize entire table (use for historical/one-time optimization)
+        """
+        logger.info(f"Optimizing entire {self.table_name} table")
+
+        if z_order_cols:
+            z_order_str = ", ".join(z_order_cols)
+            sql = f"OPTIMIZE {self.table_name} ZORDER BY ({z_order_str})"
+        else:
+            sql = f"OPTIMIZE {self.table_name}"
+
+        start_time = datetime.now()
+        result = self.spark.sql(sql)
+        duration = (datetime.now() - start_time).total_seconds()
+
+        logger.info(f"Full optimization completed in {duration:.2f}s")
+        return result
+
+    def vacuum_table(self, retention_hours=168, dry_run=True):
+        """
+        Vacuum old file versions
+        """
+        logger.info(f"Vacuuming {self.table_name} (retention: {retention_hours}h, dry_run: {dry_run})")
+
+        if dry_run:
+            files = self.delta_table.vacuum(retention_hours, dryRun=True)
+            count = len(files)
+            logger.info(f"Would delete {count} files")
+            return count
+        else:
+            start_time = datetime.now()
+            self.delta_table.vacuum(retention_hours)
+            duration = (datetime.now() - start_time).total_seconds()
+            logger.info(f"Vacuum completed in {duration:.2f}s")
+
+    def get_table_stats(self):
+        """
+        Get table statistics
+        """
+        detail = self.spark.sql(f"DESCRIBE DETAIL {self.table_name}").collect()[0]
+
+        stats = {
+            'num_files': detail['numFiles'],
+            'size_in_bytes': detail['sizeInBytes'],
+            'size_in_gb': detail['sizeInBytes'] / (1024**3),
+            'avg_file_size_mb': detail['sizeInBytes'] / detail['numFiles'] / (1024**2) if detail['numFiles'] > 0 else 0
+        }
+
+        logger.info(f"Table stats: {stats}")
+        return stats
+
+    def analyze_maintenance_impact(self):
+        """
+        Compare before/after statistics
+        """
+        before = self.get_table_stats()
+
+        # Perform optimization
+        self.optimize_recent_partitions(days=7)
+
+        after = self.get_table_stats()
+
+        impact = {
+            'files_reduced': before['num_files'] - after['num_files'],
+            'files_reduction_pct': (before['num_files'] - after['num_files']) / before['num_files'] * 100,
+            'avg_file_size_increase_mb': after['avg_file_size_mb'] - before['avg_file_size_mb']
+        }
+
+        logger.info(f"Maintenance impact: {impact}")
+        return impact
+
+# Usage
+spark = SparkSession.builder \
+    .appName("delta-maintenance") \
+    .config("spark.databricks.delta.optimizeWrite.enabled", "true") \
+    .config("spark.databricks.delta.autoCompact.enabled", "true") \
+    .getOrCreate()
+
+job = DeltaMaintenanceJob(
+    spark=spark,
+    table_path="s3://data-lake/silver/events",
+    table_name="events"
+)
+
+# Daily maintenance routine
+job.optimize_recent_partitions(days=7, z_order_cols=['user_id', 'event_type'])
+job.vacuum_table(retention_hours=168, dry_run=False)
+job.get_table_stats()
+```
+
+### Airflow DAG for Scheduled Maintenance
+```python
+from airflow import DAG
+from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
+from airflow.operators.python import PythonOperator
+from datetime import datetime, timedelta
+
+default_args = {
+    'owner': 'data-platform',
+    'depends_on_past': False,
+    'start_date': datetime(2025, 10, 1),
+    'email_on_failure': True,
+    'email_on_retry': False,
+    'retries': 2,
+    'retry_delay': timedelta(minutes=5)
+}
+
+with DAG(
+    'delta_lake_maintenance',
+    default_args=default_args,
+    description='Delta Lake table maintenance',
+    schedule_interval='0 2 * * *',  # Daily at 2 AM
+    catchup=False,
+    tags=['delta', 'maintenance', 'storage']
+) as dag:
+
+    optimize_events = SparkSubmitOperator(
+        task_id='optimize_events',
+        application='/opt/airflow/scripts/delta_optimize.py',
+        conf={
+            'spark.sql.adaptive.enabled': 'true',
+            'spark.databricks.delta.optimizeWrite.enabled': 'true',
+            'spark.databricks.delta.autoCompact.enabled': 'true'
+        },
+        application_args=[
+            '--table', 'events',
+            '--days', '7',
+            '--z-order', 'user_id,event_type'
+        ]
+    )
+
+    optimize_orders = SparkSubmitOperator(
+        task_id='optimize_orders',
+        application='/opt/airflow/scripts/delta_optimize.py',
+        application_args=[
+            '--table', 'orders',
+            '--days', '7',
+            '--z-order', 'customer_id,order_date'
+        ]
+    )
+
+    vacuum_events = SparkSubmitOperator(
+        task_id='vacuum_events',
+        application='/opt/airflow/scripts/delta_vacuum.py',
+        application_args=[
+            '--table', 'events',
+            '--retention-hours', '168'
+        ]
+    )
+
+    vacuum_orders = SparkSubmitOperator(
+        task_id='vacuum_orders',
+        application='/opt/airflow/scripts/delta_vacuum.py',
+        application_args=[
+            '--table', 'orders',
+            '--retention-hours', '720'  # 30 days for compliance
+        ]
+    )
+
+    # Define dependencies
+    [optimize_events, optimize_orders] >> [vacuum_events, vacuum_orders]
+```
+
+## References
+- title: "Delta Lake: OPTIMIZE"
+  url: "https://docs.delta.io/latest/optimizations-oss.html"
+  relevance: "Official documentation for Delta Lake optimization"
+
+- title: "Delta Lake: VACUUM"
+  url: "https://docs.delta.io/latest/delta-utility.html#vacuum"
+  relevance: "Garbage collection and storage reclamation"
+
+- title: "Delta Lake: Z-Ordering"
+  url: "https://docs.delta.io/latest/optimizations-oss.html#z-ordering-multi-dimensional-clustering"
+  relevance: "Multi-dimensional clustering for query optimization"
+
+- title: "Databricks: Best Practices for Delta Lake"
+  author: "Databricks"
+  year: 2024
+  url: "https://docs.databricks.com/delta/best-practices.html"
+  relevance: "Production optimization strategies"

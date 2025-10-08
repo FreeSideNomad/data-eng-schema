@@ -1,0 +1,161 @@
+---
+uid: pat-streaming-ingest
+name: Streaming Data Ingestion
+category: ingestion
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Continuously ingest data from streaming platforms (Kafka, Kinesis, Pub/Sub) with low latency, maintaining ordering and delivery guarantees for real-time analytics and event-driven systems.
+
+context: |
+  Modern applications generate continuous streams of events (user actions, IoT sensor readings, application logs, transactions). These events must be ingested into data platforms with minimal latency for real-time dashboards, fraud detection, recommendations, and operational monitoring. Batch ingestion is too slow; sub-second to sub-minute latency is required.
+
+problem: |
+  Batch processing introduces hours of delay. Direct database writes don't scale and create tight coupling. Need a scalable, reliable way to ingest high-volume event streams while handling ordering, failures, backpressure, and schema evolution without data loss.
+
+forces:
+  - Events arrive continuously at varying rates (spiky traffic patterns).
+  - Must maintain low latency (<1 second to 1 minute) from event to availability.
+  - Ordering guarantees required within partition/shard/topic.
+  - Failures should not cause data loss or duplicates.
+  - Schema evolution must not break existing pipelines.
+  - Processing capacity must scale with event volume.
+  - Backpressure when consumers lag behind producers.
+
+solution: |
+  Use distributed streaming platforms with consumer frameworks that provide exactly-once or at-least-once semantics:
+
+  **Architecture**:
+  - Producer: Applications publish events to topics/streams with partition keys.
+  - Streaming Platform: Kafka, Kinesis, Pub/Sub provides durable, ordered log.
+  - Consumer Group: Distributed consumers process partitions in parallel.
+  - State Management: Checkpoints/offsets track processing progress.
+  - Sink: Write to data lake (Iceberg, Delta, Hudi), warehouse, or database.
+
+  **Processing Patterns**:
+  - Stateless: Transform and forward each event independently.
+  - Stateful: Windowed aggregations, sessionization, joins with state stores.
+  - Micro-batching: Group events into small batches (Spark Structured Streaming).
+  - True Streaming: Process events one-by-one (Flink, Kafka Streams).
+
+  **Delivery Guarantees**:
+  - At-most-once: Fast but may lose data on failure.
+  - At-least-once: May produce duplicates, requires idempotent consumers.
+  - Exactly-once: Transactional writes + checkpointing (Flink, Kafka Streams).
+
+structure:
+  - Event Sources: Microservices, IoT devices, web/mobile apps, CDC connectors
+  - Streaming Platform: Kafka cluster, Kinesis streams, Pub/Sub topics
+  - Stream Processor: Flink, Spark Structured Streaming, Kafka Streams, Dataflow
+  - State Store: RocksDB, Redis, in-memory for windowing/joins
+  - Sink: Delta Lake, Iceberg, BigQuery, Snowflake, Elasticsearch
+  - Monitoring: Lag metrics, throughput, error rates
+
+consequences:
+  benefits:
+    - Very low latency (sub-second to seconds).
+    - Horizontal scalability via partitioning.
+    - Decouples producers from consumers.
+    - Durable buffer handles consumer failures.
+    - Enables real-time analytics and event-driven architectures.
+    - Replay capability for reprocessing and recovery.
+  drawbacks:
+    - Higher operational complexity (cluster management, monitoring).
+    - Requires careful consumer design for correctness (ordering, deduplication).
+    - Stateful processing increases complexity and resource requirements.
+    - Harder to debug than batch jobs (distributed state, timing issues).
+    - Schema evolution requires coordination across producers and consumers.
+    - Backpressure management critical to prevent cascading failures.
+
+applicability:
+  use_when:
+    - Sub-minute latency required for analytics or operations.
+    - High event volumes (1000s to millions per second).
+    - Real-time use cases (fraud detection, personalization, monitoring).
+    - Event-driven architectures with multiple consumers.
+    - Need to decouple event producers from downstream systems.
+  avoid_when:
+    - Hourly or daily latency is acceptable (use batch or micro-batch).
+    - Low event volumes (<100/sec) don't justify streaming overhead.
+    - Team lacks streaming platform expertise.
+    - Strict ACID transactions across events required (consider CDC).
+
+tradeoffs:
+  - latency: Very low (milliseconds to seconds)
+  - throughput: Very high (millions of events/sec with partitioning)
+  - complexity: High (requires streaming expertise and operational maturity)
+  - cost: Medium to high (always-on infrastructure)
+  - reliability: High (with proper exactly-once configuration)
+
+required_traits:
+  - pat-idempotent
+  - pat-watermarking
+  - pat-late-arrival-handling
+
+must_have_checks:
+  - chk-consumer-lag
+  - chk-partition-skew
+  - chk-throughput-capacity
+  - chk-checkpoint-frequency
+  - chk-exactly-once-validation
+
+metrics_to_watch:
+  - consumer_lag_messages
+  - events_per_second_consumed
+  - processing_latency_p95_ms
+  - checkpoint_duration_ms
+  - failed_events_count
+  - partition_assignment_count
+  - backpressure_duration_seconds
+
+known_uses:
+  - context: Ride-sharing platform ingesting GPS location updates from millions of drivers for real-time ETA calculation.
+    outcome: Kafka + Flink processing 2M events/sec with <500ms latency; enabled live driver positioning and dynamic pricing.
+
+  - context: E-commerce site streaming clickstream events to personalization engine and analytics platform.
+    outcome: Kinesis + Lambda for real-time recommendations; Kinesis + Firehose to S3 for batch analytics; achieved <2s click-to-recommendation latency.
+
+  - context: Financial trading platform ingesting market data and order events for risk management.
+    outcome: Kafka Streams with exactly-once semantics; prevented duplicate order processing and ensured regulatory compliance.
+
+  - context: IoT sensor network streaming telemetry from 100K devices for anomaly detection.
+    outcome: Pub/Sub + Dataflow; implemented windowed aggregations and pattern matching; detected equipment failures 30 minutes earlier than batch system.
+
+related_patterns:
+  - uid: pat-file-drop-microbatch
+    relationship: alternative
+  - uid: pat-cdc-log-based
+    relationship: complements
+  - uid: pat-watermarking
+    relationship: requires
+  - uid: pat-late-arrival-handling
+    relationship: requires
+  - uid: pat-exactly-once
+    relationship: implements
+  - uid: pat-backpressure
+    relationship: requires
+
+references:
+  - title: "Streaming Systems"
+    author: "Tyler Akidau, Slava Chernyak, Reuven Lax"
+    year: 2018
+    url: "https://www.oreilly.com/library/view/streaming-systems/9781491983867/"
+    relevance: "Comprehensive guide to streaming concepts including watermarks, windows, and exactly-once processing."
+
+  - title: "Kafka: The Definitive Guide"
+    author: "Gwen Shapira, Todd Palino, Rajini Sivaram, Krit Petty"
+    year: 2021
+    url: "https://www.oreilly.com/library/view/kafka-the-definitive/9781492043072/"
+    relevance: "Deep dive into Kafka architecture, consumer patterns, and stream processing."
+
+  - title: "Designing Data-Intensive Applications"
+    author: "Martin Kleppmann"
+    year: 2017
+    url: "https://dataintensive.net/"
+    relevance: "Chapter 11 covers stream processing patterns, guarantees, and trade-offs."
+
+  - title: "Apache Flink Documentation - Exactly-Once Semantics"
+    url: "https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/stateful-stream-processing/"
+    relevance: "Technical details on implementing exactly-once processing in streaming applications."

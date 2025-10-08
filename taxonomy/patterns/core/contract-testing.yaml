@@ -1,0 +1,263 @@
+---
+uid: pat-contract-testing
+version: 0.1.0
+status: draft
+maturity: intermediate
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [governance, validation, schema, testing]
+---
+
+# Contract Testing
+
+## Intent
+Validate that data producers and consumers agree on schema, semantics, and quality expectations through automated testing of data contracts.
+
+## Context
+- Multiple teams produce and consume shared datasets
+- Schema changes can break downstream consumers
+- Implicit assumptions about data quality cause production failures
+- Need to catch breaking changes before deployment
+
+## Problem
+How do we ensure that changes to data producers don't break downstream consumers, while allowing teams to evolve their data products independently?
+
+## Forces
+- **Coupling vs. Agility**: Tight coupling prevents evolution; loose coupling hides breaking changes
+- **Testing Scope**: Testing all combinations of producers/consumers is impractical
+- **Contract Evolution**: Contracts must evolve while maintaining compatibility
+- **Enforcement**: Contracts are useless if not validated in CI/CD
+
+## Solution
+Define explicit data contracts between producers and consumers, and validate them automatically in CI/CD pipelines.
+
+### Contract Components
+
+**1. Schema Contract**
+```yaml
+schema_contract:
+  format: json_schema
+  validation: strict
+  fields:
+    - name: order_id
+      type: string
+      nullable: false
+      required: true
+
+    - name: amount
+      type: decimal(10,2)
+      nullable: false
+      constraints:
+        min: 0.01
+
+    - name: customer_email
+      type: string
+      nullable: true
+      constraints:
+        pattern: "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$"
+```
+
+**2. Quality Contract**
+```yaml
+quality_contract:
+  freshness_sla:
+    max_delay_minutes: 10
+    percentile: 99
+
+  completeness:
+    min_row_count_per_hour: 1000
+    max_null_rate:
+      customer_email: 0.05
+      amount: 0.0
+
+  uniqueness:
+    - columns: [order_id]
+      duplication_rate: 0.0
+```
+
+**3. Semantic Contract**
+```yaml
+semantic_contract:
+  business_rules:
+    - name: amount_positive
+      description: Order amount must be positive
+      validation: amount > 0
+
+    - name: valid_order_status
+      description: Order status must be in allowed set
+      validation: status IN ('pending', 'confirmed', 'shipped', 'delivered', 'cancelled')
+```
+
+## Structure
+
+### Producer-Side Contract Testing
+```yaml
+producer:
+  dataset: ds-orders-silver
+  contract: ctr-orders-v2
+  tests:
+    - type: schema_validation
+      on: [pre_publish, ci_cd]
+
+    - type: quality_validation
+      on: [pre_publish]
+      sample_size: 10000
+
+    - type: backward_compatibility
+      on: [ci_cd]
+      compare_with: production
+```
+
+### Consumer-Side Contract Testing
+```yaml
+consumer:
+  dataset: ds-orders-silver
+  expects_contract: ctr-orders-v2
+  tests:
+    - type: schema_compatibility
+      on: [ci_cd]
+      tolerance: backward_compatible
+
+    - type: quality_assumptions
+      on: [data_refresh]
+      fail_on_violation: true
+```
+
+## Consequences
+
+### Benefits
+- **Prevent Breaking Changes**: Catch incompatibilities before production
+- **Independent Evolution**: Teams can change producers if contracts are maintained
+- **Clear Ownership**: Explicit responsibilities between producer and consumer
+- **Living Documentation**: Contracts serve as up-to-date data documentation
+
+### Drawbacks
+- **Maintenance Overhead**: Contracts must be updated alongside schema changes
+- **Test Complexity**: Comprehensive contract tests require significant effort
+- **Version Management**: Multiple contract versions add operational complexity
+- **False Negatives**: Tests may pass but production still breaks (edge cases)
+
+## Applicability
+
+**Use when**:
+- Multiple teams depend on shared datasets
+- Schema evolution is frequent
+- Cost of production failures is high
+- Clear producer/consumer boundaries exist
+
+**Avoid when**:
+- Single team owns all producer and consumer code
+- Data is exploratory/experimental with no downstream dependencies
+- Schema is completely stable with no evolution
+
+## Required Traits
+- **Versioned Contracts**: Each contract has explicit version
+- **Automated Validation**: Tests run in CI/CD pipeline
+- **Schema Registry**: Central storage for contract definitions
+- **Compatibility Checks**: Tooling to verify compatibility levels
+
+## Related Patterns
+- **Requires**: `pat-schema-enforcement`
+- **Complements**: `pat-contract-evolution`, `pat-catalog-registration`
+- **Enables**: Safe schema evolution, `pat-blue-green-deployment` for data
+
+## Tradeoffs
+| Aspect | Strict Contracts | Loose Contracts |
+|--------|-----------------|-----------------|
+| Safety | High (catches all changes) | Low (may miss breaks) |
+| Agility | Lower (requires coordination) | Higher (independent changes) |
+| Maintenance | Higher (update contracts) | Lower (fewer contracts) |
+| Documentation | Excellent (explicit) | Poor (implicit) |
+
+## Checks
+```yaml
+checks:
+  - id: chk-contract-exists
+    type: presence
+    description: Published datasets must have defined contracts
+    severity: error
+
+  - id: chk-contract-tested
+    type: validation
+    description: Contracts must be tested in CI/CD
+    severity: error
+
+  - id: chk-compatibility-mode
+    type: configuration
+    description: Contract compatibility mode must be specified
+    severity: warning
+    allowed_values: [none, backward, forward, full]
+```
+
+## Metrics to Watch
+- `contract_validation_failures_total` (counter)
+- `contract_test_duration_seconds` (histogram)
+- `schema_compatibility_violations_total` (counter)
+- `quality_contract_violations_total` (counter)
+- `contract_version_drift` (gauge) - diff between producer and consumer versions
+
+## Known Uses
+- **Data Mesh**: Team-owned data products with explicit contracts
+- **API-Like Data Products**: Datasets consumed like APIs with SLAs
+- **Multi-Team Analytics**: Shared dimensional models with guaranteed quality
+- **Real-Time Serving**: Contract-tested feature stores for ML inference
+
+## Implementation Examples
+
+### Great Expectations Contract Test
+```python
+import great_expectations as ge
+
+def test_orders_contract(df):
+    ge_df = ge.from_pandas(df)
+
+    # Schema contract
+    ge_df.expect_column_to_exist("order_id")
+    ge_df.expect_column_values_to_not_be_null("order_id")
+
+    # Quality contract
+    ge_df.expect_column_values_to_be_between("amount", min_value=0.01)
+    ge_df.expect_column_values_to_match_regex(
+        "customer_email",
+        r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$",
+        mostly=0.95
+    )
+
+    return ge_df.validate()
+```
+
+### Protobuf Schema Contract (CI/CD)
+```bash
+#!/bin/bash
+# In CI pipeline
+
+# Check backward compatibility
+buf breaking --against 'https://github.com/org/schemas.git#branch=main'
+
+# Validate current schema
+buf lint
+
+# Publish if compatible
+buf push
+```
+
+### JSON Schema Contract Test
+```yaml
+# contract_test.yaml
+dataset: ds-orders-silver
+schema_version: 2.0.0
+tests:
+  - name: schema_compatibility
+    type: json_schema
+    schema_file: contracts/orders-v2.schema.json
+    compatibility: backward
+
+  - name: quality_check
+    type: great_expectations
+    expectation_suite: orders_quality_suite
+```
+
+## References
+- Data Contracts: The Key to Scaling Data (Chad Sanderson)
+- Data Mesh: Delivering Data-Driven Value at Scale (Zhamak Dehghani)
+- Consumer-Driven Contracts: A Service Evolution Pattern (Martin Fowler)

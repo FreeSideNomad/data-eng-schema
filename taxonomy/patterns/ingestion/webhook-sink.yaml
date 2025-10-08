@@ -1,0 +1,166 @@
+---
+uid: pat-webhook-sink
+name: Webhook Push-Based Ingestion
+category: ingestion
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Receive real-time event notifications from external systems via HTTP webhooks, ensuring reliable delivery, authentication, and idempotent processing of pushed data.
+
+context: |
+  Modern SaaS platforms and applications offer webhook capabilities to push events in real-time when changes occur (payment processed, form submitted, ticket updated). This eliminates polling overhead and provides near-instant data availability. Webhooks are HTTP POST requests to customer-provided endpoints containing event payloads.
+
+problem: |
+  Polling APIs waste resources and introduce latency. Webhooks provide real-time push, but the receiving system must handle variable load, authentication, retries from sender, duplicate deliveries, and potential downtime. Need reliable, scalable way to receive and process webhook events without data loss or processing duplicates.
+
+forces:
+  - Webhook senders retry failed deliveries (exponential backoff, may duplicate).
+  - Sender expects timely response (200 OK within seconds) or retries.
+  - Event volumes can spike unpredictably.
+  - Webhooks may arrive out of order.
+  - Must verify authenticity (prevent spoofing/replay attacks).
+  - Processing failures should not block webhook acceptance.
+  - Receiver endpoint must be highly available.
+
+solution: |
+  Implement a stateless webhook receiver that immediately acknowledges events and queues them for asynchronous processing:
+
+  **Receive & Acknowledge**:
+  - Expose HTTPS endpoint (API Gateway, Cloud Functions, FastAPI, Flask).
+  - Validate webhook signature using HMAC, JWT, or API key.
+  - Extract event payload and assign unique ID.
+  - Acknowledge immediately (200 OK) within timeout window.
+  - Queue event to durable buffer (SQS, Pub/Sub, Kafka) for processing.
+
+  **Async Processing**:
+  - Consumer reads from queue with backpressure control.
+  - Check for duplicates using event ID or content hash.
+  - Transform and validate event payload.
+  - Write to data lake, database, or downstream system.
+  - Handle failures with retry and dead-letter queue.
+
+  **Security**:
+  - Verify HMAC signatures (Stripe, GitHub, Shopify pattern).
+  - Check timestamp to prevent replay attacks.
+  - Whitelist sender IP ranges if available.
+  - Use HTTPS and validate certificates.
+  - Rotate webhook secrets periodically.
+
+structure:
+  - Webhook Endpoint: API Gateway, Lambda, Cloud Functions, Cloud Run
+  - Authentication Layer: Signature verification middleware
+  - Queue: SQS, SNS, Pub/Sub, Kafka for buffering
+  - Deduplication Store: Redis, DynamoDB for tracking processed events
+  - Processor: Asynchronous consumer (Lambda, Cloud Functions, workers)
+  - Sink: Data lake, database, analytics platform
+  - Monitoring: Endpoint health, queue depth, processing lag
+
+consequences:
+  benefits:
+    - Near-real-time data availability (seconds vs. minutes/hours of polling).
+    - No API rate limit concerns (data is pushed to you).
+    - Lower infrastructure costs (no continuous polling).
+    - Event-driven architecture enables reactive workflows.
+    - Sender handles retry logic (reduces receiver complexity).
+  drawbacks:
+    - Receiver must be highly available (downtime = missed events).
+    - Duplicate events common due to sender retries (requires idempotency).
+    - Event ordering not guaranteed without sequencing.
+    - Debugging harder than pull-based (no control over timing).
+    - Security critical (exposed endpoint, authentication required).
+    - Backpressure management needed for traffic spikes.
+
+applicability:
+  use_when:
+    - Real-time data availability required (seconds to minutes).
+    - Source system supports reliable webhook delivery.
+    - Event volumes justify infrastructure for always-on endpoint.
+    - Sender provides webhook signature/authentication.
+    - Can handle duplicate and out-of-order events.
+  avoid_when:
+    - Receiver cannot maintain high availability SLA.
+    - Source lacks webhook support (use API pull).
+    - Complex query requirements (webhooks push all events, cannot filter).
+    - Historical data backfill needed (webhooks only forward-looking).
+
+tradeoffs:
+  - latency: Very low (seconds)
+  - cost: Low (no polling infrastructure)
+  - complexity: Medium (receiver endpoint, auth, deduplication)
+  - reliability: High (with proper queueing and idempotency)
+  - availability_requirement: High (endpoint must be always available)
+
+required_traits:
+  - pat-idempotent
+  - pat-exactly-once
+  - pat-signature-verification
+
+must_have_checks:
+  - chk-webhook-signature-validation
+  - chk-webhook-endpoint-availability
+  - chk-queue-depth
+  - chk-duplicate-event-rate
+  - chk-processing-lag
+
+metrics_to_watch:
+  - webhook_requests_per_second
+  - webhook_auth_failures
+  - webhook_response_time_ms
+  - queue_depth_messages
+  - duplicate_events_detected
+  - processing_lag_seconds
+  - failed_deliveries_count
+
+known_uses:
+  - context: Payment processing platform receiving Stripe webhook events for transaction updates.
+    outcome: API Gateway + Lambda receiver writes to SQS; downstream processor updates analytics DB; achieved <5s payment-to-dashboard latency with zero missed events.
+
+  - context: Customer support system ingesting Zendesk ticket events via webhooks.
+    outcome: Implemented signature verification and deduplication in Redis; detected and discarded 15% duplicate events from Zendesk retries; maintained exactly-once processing.
+
+  - context: E-commerce platform receiving Shopify order webhooks for inventory and fulfillment.
+    outcome: Cloud Run webhook endpoint -> Pub/Sub -> Dataflow; handled Black Friday spike of 50K webhooks/min; auto-scaled seamlessly with queue buffering.
+
+  - context: Marketing automation platform ingesting form submissions from multiple web properties.
+    outcome: Centralized webhook receiver validated signatures from 10+ sources; normalized payloads and routed to Kafka topics by source; reduced polling infrastructure costs by $5K/month.
+
+related_patterns:
+  - uid: pat-api-pull
+    relationship: alternative
+  - uid: pat-streaming-ingest
+    relationship: complements
+  - uid: pat-idempotent
+    relationship: requires
+  - uid: pat-exactly-once
+    relationship: implements
+  - uid: pat-event-driven-architecture
+    relationship: implements
+  - uid: pat-queue-based-load-leveling
+    relationship: uses
+
+references:
+  - title: "Stripe Webhooks Best Practices"
+    url: "https://stripe.com/docs/webhooks/best-practices"
+    relevance: "Industry-standard patterns for webhook security, idempotency, and retry handling."
+
+  - title: "GitHub Webhooks Guide"
+    url: "https://docs.github.com/en/developers/webhooks-and-events/webhooks"
+    relevance: "Comprehensive guide to webhook delivery, signatures, and payload formats."
+
+  - title: "Webhooks.fyi"
+    url: "https://webhooks.fyi/"
+    relevance: "Community resource documenting webhook implementations across popular services."
+
+  - title: "Building Secure and Reliable Systems"
+    author: "Heather Adkins, Betsy Beyer, Paul Blankinship, Pree Sittampalam, Ana Oprea, Adam Stubblefield"
+    year: 2020
+    url: "https://sre.google/books/building-secure-reliable-systems/"
+    relevance: "Chapter on API security covers webhook authentication and validation patterns."
+
+  - title: "Enterprise Integration Patterns"
+    author: "Gregor Hohpe & Bobby Woolf"
+    year: 2003
+    url: "https://www.enterpriseintegrationpatterns.com/"
+    relevance: "Event-driven messaging patterns applicable to webhook-based integration."

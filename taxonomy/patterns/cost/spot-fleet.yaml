@@ -1,0 +1,1092 @@
+---
+uid: pat-spot-fleet
+name: Spot/Preemptible Instance Fleet
+category: cost
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [cost-optimization, spot-instances, preemptible, fault-tolerance, elastic-compute]
+---
+
+# Spot/Preemptible Instance Fleet
+
+## Intent
+Use discounted spot/preemptible cloud compute instances for fault-tolerant workloads to achieve 60-90% cost reduction compared to on-demand instances.
+
+## Context
+- Cloud providers offer heavily discounted spare capacity (spot/preemptible instances)
+- Spot instances can be interrupted with short notice (2-minute warning)
+- AWS Spot: 50-90% discount, Azure Spot: up to 90%, GCP Preemptible: up to 91%
+- Data processing workloads are often fault-tolerant and can handle interruptions
+- Batch processing, ETL, and analytics don't require guaranteed uptime
+- Modern orchestrators (Spark, Kubernetes) support node failures gracefully
+- Combining spot and on-demand creates resilient, cost-effective infrastructure
+
+## Problem
+How do we reduce compute costs for data processing workloads while maintaining reliability and meeting SLAs despite the possibility of instance interruptions?
+
+## Forces
+- **Cost vs. Reliability**: Spot instances are cheap but can be reclaimed
+- **Interruption Handling**: Workloads must checkpoint and resume gracefully
+- **Capacity Availability**: Spot instances may not always be available
+- **SLA Requirements**: Some workloads require guaranteed completion times
+- **Workload Characteristics**: Long-running vs. short-running jobs
+- **Diversification**: Multiple instance types reduce interruption risk
+- **Fallback Strategy**: Need on-demand instances as backup
+
+## Solution
+Implement a mixed fleet strategy combining spot and on-demand instances with intelligent job placement, checkpointing, and automatic failover to achieve cost savings while maintaining reliability.
+
+### Spot Instance Strategies
+
+**1. Mixed Fleet (Spot + On-Demand)**
+```yaml
+compute_fleet:
+  strategy: mixed_spot_on_demand
+
+  spot_config:
+    target_percentage: 70  # 70% spot, 30% on-demand
+    max_price_percentage: 100  # Pay up to on-demand price
+    interruption_behavior: terminate  # or hibernate/stop
+    diversification:
+      instance_types: 4  # Use 4+ instance types
+      availability_zones: 3  # Spread across AZs
+
+  fallback_strategy:
+    on_demand_buffer: 30  # Minimum 30% on-demand capacity
+    auto_scale_on_demand_on_spot_unavailability: true
+
+  # AWS EC2 Fleet
+  aws_ec2_fleet:
+    allocation_strategy: lowest-price  # or capacity-optimized
+    instance_pools_to_use_count: 4
+
+    launch_template_configs:
+      - instance_type: r5.4xlarge
+        weighted_capacity: 16
+        priority: 1
+        spot_allocation: 80%
+
+      - instance_type: r5a.4xlarge
+        weighted_capacity: 16
+        priority: 2
+        spot_allocation: 80%
+
+      - instance_type: r5n.4xlarge
+        weighted_capacity: 16
+        priority: 3
+        spot_allocation: 80%
+
+      - instance_type: m5.4xlarge
+        weighted_capacity: 16
+        priority: 4
+        spot_allocation: 60%
+
+  # Azure Spot VMs
+  azure_spot_config:
+    eviction_policy: Deallocate  # or Delete
+    max_price: -1  # Pay up to on-demand price
+    priority: Spot
+
+    vm_scale_set:
+      name: spark-workers
+      sku:
+        name: Standard_E16s_v5
+        tier: Standard
+        capacity: 10
+
+      priority_mix:
+        regular_priority_count: 3
+        spot_priority_count: 7
+
+  # GCP Preemptible VMs
+  gcp_preemptible_config:
+    preemptible: true
+    automatic_restart: false  # Preemptible VMs can't auto-restart
+    on_host_maintenance: TERMINATE
+
+    instance_group:
+      base_instance_name: dataproc-worker
+      target_size: 10
+
+      instance_template:
+        machine_type: n2-standard-16
+        scheduling:
+          preemptible: true
+
+      mix_ratio:
+        on_demand_count: 3
+        preemptible_count: 7
+```
+
+**2. Checkpointing and State Management**
+```yaml
+checkpointing:
+  strategy: periodic_and_interrupt_aware
+
+  # Spark checkpointing
+  spark_checkpointing:
+    enabled: true
+    directory: s3://data-lake/checkpoints/
+    interval: 10  # Every 10 batches
+
+    shuffle_service:
+      enabled: true
+      external: true  # Use external shuffle service
+
+    speculation:
+      enabled: true
+      multiplier: 1.5
+      quantile: 0.75
+
+  # Graceful shutdown on interruption
+  interruption_handling:
+    spot_termination_notice_listener: true
+    grace_period_seconds: 120
+
+    on_interruption:
+      - checkpoint_current_state
+      - drain_pending_tasks
+      - save_progress_metadata
+      - terminate_gracefully
+
+  # State persistence
+  state_management:
+    - type: rdd_checkpointing
+      location: s3://checkpoints/rdd/
+      use_case: iterative_algorithms
+
+    - type: shuffle_data_persistence
+      location: s3://checkpoints/shuffle/
+      use_case: wide_transformations
+
+    - type: streaming_offset_tracking
+      location: s3://checkpoints/offsets/
+      use_case: streaming_jobs
+```
+
+**3. Workload Placement Strategy**
+```yaml
+workload_placement:
+  strategy: workload_aware
+
+  placement_rules:
+    - workload_type: batch_etl
+      spot_eligible: true
+      min_on_demand: 0
+      max_spot_percentage: 100
+      reason: "Fault-tolerant, can restart"
+
+    - workload_type: streaming
+      spot_eligible: true
+      min_on_demand: 30
+      max_spot_percentage: 70
+      reason: "Needs stability but can handle some interruptions"
+
+    - workload_type: interactive_query
+      spot_eligible: false
+      min_on_demand: 100
+      max_spot_percentage: 0
+      reason: "Low latency SLA, can't tolerate interruptions"
+
+    - workload_type: ml_training
+      spot_eligible: true
+      min_on_demand: 20
+      max_spot_percentage: 80
+      checkpoint_frequency: high
+      reason: "Long-running but checkpointable"
+
+  # Job retry configuration
+  retry_config:
+    max_retries: 3
+    retry_on_spot_interruption: true
+    fallback_to_on_demand: true
+    exponential_backoff: true
+```
+
+## Structure
+
+### AWS EMR with Spot Instances
+```yaml
+aws_emr_spot:
+  cluster_config:
+    name: emr-spot-cluster
+    release_label: emr-7.0.0
+    applications: [Spark, Hadoop, Hive]
+
+    instance_fleets:
+      - name: Master
+        instance_fleet_type: MASTER
+        target_on_demand_capacity: 1
+        target_spot_capacity: 0
+
+        instance_type_configs:
+          - instance_type: m5.xlarge
+            weighted_capacity: 1
+
+      - name: Core
+        instance_fleet_type: CORE
+        target_on_demand_capacity: 2
+        target_spot_capacity: 8
+
+        launch_specifications:
+          spot_specification:
+            timeout_duration_minutes: 60
+            timeout_action: SWITCH_TO_ON_DEMAND
+            allocation_strategy: capacity-optimized
+
+        instance_type_configs:
+          - instance_type: r5.2xlarge
+            weighted_capacity: 4
+            bid_price_as_percentage_of_on_demand_price: 100
+
+          - instance_type: r5a.2xlarge
+            weighted_capacity: 4
+            bid_price_as_percentage_of_on_demand_price: 100
+
+          - instance_type: r5n.2xlarge
+            weighted_capacity: 4
+            bid_price_as_percentage_of_on_demand_price: 100
+
+      - name: Task
+        instance_fleet_type: TASK
+        target_on_demand_capacity: 0
+        target_spot_capacity: 20
+
+        launch_specifications:
+          spot_specification:
+            timeout_duration_minutes: 30
+            timeout_action: TERMINATE_CLUSTER
+            allocation_strategy: price-capacity-optimized
+
+        instance_type_configs:
+          - instance_type: r5.4xlarge
+            weighted_capacity: 8
+          - instance_type: r5a.4xlarge
+            weighted_capacity: 8
+          - instance_type: m5.4xlarge
+            weighted_capacity: 8
+
+    auto_scaling:
+      enabled: true
+      rules:
+        - name: scale-up
+          trigger:
+            cloudwatch_alarm:
+              metric: YARNMemoryAvailablePercentage
+              comparison_operator: LESS_THAN
+              threshold: 20
+              period: 300
+          action:
+            simple_scaling:
+              adjustment_type: CHANGE_IN_CAPACITY
+              scaling_adjustment: 2
+              cooldown: 300
+
+        - name: scale-down
+          trigger:
+            cloudwatch_alarm:
+              metric: YARNMemoryAvailablePercentage
+              comparison_operator: GREATER_THAN
+              threshold: 80
+              period: 300
+          action:
+            simple_scaling:
+              adjustment_type: CHANGE_IN_CAPACITY
+              scaling_adjustment: -1
+              cooldown: 300
+
+# Terraform
+terraform:
+  resource:
+    aws_emr_cluster:
+      spot_cluster:
+        name: "data-processing-spot"
+        release_label: "emr-7.0.0"
+        applications: ["Spark", "Hadoop"]
+
+        master_instance_fleet:
+          target_on_demand_capacity: 1
+          instance_type_configs:
+            - instance_type: "m5.xlarge"
+
+        core_instance_fleet:
+          target_on_demand_capacity: 2
+          target_spot_capacity: 8
+
+          launch_specifications:
+            spot_specification:
+              allocation_strategy: "capacity-optimized"
+              timeout_duration_minutes: 60
+              timeout_action: "SWITCH_TO_ON_DEMAND"
+
+          instance_type_configs:
+            - instance_type: "r5.2xlarge"
+              weighted_capacity: 4
+            - instance_type: "r5a.2xlarge"
+              weighted_capacity: 4
+```
+
+### Databricks with Spot Instances
+```yaml
+databricks_spot:
+  cluster_config:
+    cluster_name: "data-processing-spot"
+    spark_version: "13.3.x-scala2.12"
+    node_type_id: "i3.2xlarge"
+
+    autoscale:
+      min_workers: 2
+      max_workers: 20
+
+    aws_attributes:
+      availability: SPOT_WITH_FALLBACK
+      zone_id: auto
+      spot_bid_price_percent: 100
+      ebs_volume_type: GENERAL_PURPOSE_SSD
+      ebs_volume_count: 1
+      ebs_volume_size: 100
+
+      instance_profile_arn: "arn:aws:iam::123456789:instance-profile/databricks-role"
+
+      # Multiple instance types for diversification
+      instance_profile_arn: "arn:aws:iam::123456789:instance-profile/databricks-role"
+      first_on_demand: 1  # Keep first node on-demand
+
+    spark_conf:
+      "spark.speculation": "true"
+      "spark.speculation.multiplier": "1.5"
+      "spark.speculation.quantile": "0.75"
+
+      # Checkpointing
+      "spark.checkpoint.compress": "true"
+      "spark.cleaner.referenceTracking.cleanCheckpoints": "true"
+
+      # External shuffle service
+      "spark.shuffle.service.enabled": "true"
+      "spark.dynamicAllocation.enabled": "true"
+
+    # Retry policy
+    enable_elastic_disk: true
+    enable_local_disk_encryption: false
+
+# Using Databricks API
+databricks_api:
+  create_cluster:
+    cluster_name: "etl-spot-cluster"
+    spark_version: "13.3.x-scala2.12"
+
+    autoscale:
+      min_workers: 2
+      max_workers: 20
+
+    aws_attributes:
+      availability: "SPOT_WITH_FALLBACK"
+      zone_id: "auto"
+      spot_bid_price_percent: 100
+      first_on_demand: 1
+
+    policy_id: "spot-policy-id"  # Cluster policy for governance
+```
+
+### GCP Dataproc with Preemptible VMs
+```yaml
+gcp_dataproc_preemptible:
+  cluster_config:
+    cluster_name: dataproc-preemptible
+    region: us-central1
+
+    config:
+      master_config:
+        num_instances: 1
+        machine_type_uri: n2-standard-4
+        disk_config:
+          boot_disk_type: pd-standard
+          boot_disk_size_gb: 500
+
+      worker_config:
+        num_instances: 10  # Regular workers
+        machine_type_uri: n2-standard-16
+        disk_config:
+          boot_disk_type: pd-standard
+          boot_disk_size_gb: 500
+
+      secondary_worker_config:
+        num_instances: 30  # Preemptible workers
+        machine_type_uri: n2-standard-16
+        is_preemptible: true
+        preemptibility: PREEMPTIBLE
+
+        disk_config:
+          boot_disk_type: pd-standard
+          boot_disk_size_gb: 500
+
+      autoscaling_config:
+        policy_uri: "projects/project/regions/us-central1/autoscalingPolicies/dataproc-policy"
+
+      # Enhanced flexibility mode (allows all preemptible)
+      gce_cluster_config:
+        preemptible_instance_config:
+          num_instances: 30
+          preemptibility: PREEMPTIBLE
+
+      software_config:
+        properties:
+          # Enable graceful decommissioning
+          dataproc:dataproc.graceful.decommission.timeout: "30m"
+
+          # Spark speculation
+          spark:spark.speculation: "true"
+          spark:spark.speculation.multiplier: "1.5"
+
+# Terraform
+terraform:
+  resource:
+    google_dataproc_cluster:
+      preemptible_cluster:
+        name: "dataproc-spot"
+        region: "us-central1"
+
+        cluster_config:
+          master_config:
+            num_instances: 1
+            machine_type: "n2-standard-4"
+
+          worker_config:
+            num_instances: 5
+            machine_type: "n2-standard-16"
+
+          preemptible_worker_config:
+            num_instances: 20
+            preemptibility: "PREEMPTIBLE"
+            disk_config:
+              boot_disk_type: "pd-standard"
+              boot_disk_size_gb: 500
+
+          software_config:
+            properties = {
+              "dataproc:dataproc.graceful.decommission.timeout" = "30m"
+              "spark:spark.speculation" = "true"
+            }
+```
+
+### Kubernetes with Spot Nodes
+```yaml
+kubernetes_spot:
+  # Node pools with spot instances
+  node_pools:
+    - name: on-demand-pool
+      min_nodes: 2
+      max_nodes: 5
+      machine_type: n2-standard-16
+      preemptible: false
+      labels:
+        workload-type: critical
+        instance-type: on-demand
+
+    - name: spot-pool
+      min_nodes: 0
+      max_nodes: 50
+      machine_type: n2-standard-16
+      preemptible: true
+      labels:
+        workload-type: batch
+        instance-type: spot
+
+      taints:
+        - key: spot
+          value: "true"
+          effect: NoSchedule
+
+  # Spark-on-k8s configuration
+  spark_on_k8s:
+    driver:
+      node_selector:
+        instance-type: on-demand  # Driver on stable nodes
+
+    executor:
+      node_selector:
+        instance-type: spot  # Executors on spot
+
+      tolerations:
+        - key: spot
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+
+    spark_conf:
+      spark.kubernetes.executor.deleteOnTermination: "false"
+      spark.kubernetes.executor.decommission.enabled: "true"
+
+# Pod configuration for spot-tolerant workloads
+pod_spec:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: spark-executor
+    labels:
+      app: spark
+      component: executor
+
+  spec:
+    nodeSelector:
+      instance-type: spot
+
+    tolerations:
+      - key: spot
+        operator: Equal
+        value: "true"
+        effect: NoSchedule
+
+    # Termination grace period
+    terminationGracePeriodSeconds: 120
+
+    # Priority for spot workloads
+    priorityClassName: batch-priority
+
+    containers:
+      - name: executor
+        image: spark:3.5.0
+        resources:
+          requests:
+            memory: "32Gi"
+            cpu: "8"
+          limits:
+            memory: "32Gi"
+            cpu: "8"
+```
+
+## Consequences
+
+### Benefits
+- **Massive Cost Savings**: 60-90% reduction in compute costs
+- **Scalability**: Access to large pool of spare capacity
+- **Flexibility**: Can burst to high capacity when needed
+- **Environmental Impact**: Utilizing unused capacity reduces waste
+- **Cost Predictability**: Upper bound defined by on-demand pricing
+
+### Drawbacks
+- **Interruption Risk**: Jobs may be terminated with 2-minute notice
+- **Complexity**: Requires fault-tolerant architecture and retry logic
+- **Availability Uncertainty**: Spot capacity not guaranteed
+- **Increased Latency**: Job retries add to total completion time
+- **Management Overhead**: Monitoring, checkpointing, failover logic
+- **Limited Control**: Can't prevent interruptions
+
+## Applicability
+
+**Use when**:
+- Batch ETL and data processing jobs
+- Fault-tolerant workloads with checkpointing
+- Development and testing environments
+- Machine learning training (with checkpointing)
+- Data science notebooks and experimentation
+- Jobs with flexible completion times (hours, not minutes)
+- High compute costs justify additional complexity
+
+**Avoid when**:
+- Real-time or latency-sensitive applications
+- Stateful services without checkpoint capability
+- Jobs that cannot tolerate interruptions
+- Short-running jobs (< 10 minutes) where overhead exceeds savings
+- Production services requiring guaranteed uptime
+- Jobs without retry/resume capability
+
+## Tradeoffs
+
+| Aspect | 100% On-Demand | 70% Spot + 30% On-Demand | 100% Spot (risky) |
+|--------|----------------|--------------------------|-------------------|
+| Cost | Baseline (100%) | 30-40% of baseline | 10-40% of baseline |
+| Reliability | Very High | High | Medium-Low |
+| Complexity | Low | Medium | Medium |
+| Interruption Risk | None | Low-Medium | High |
+| Use Case | Production | Batch processing | Dev/Test |
+| SLA Compliance | Easy | Moderate | Difficult |
+
+## Required Traits
+- **Checkpointing**: Save progress periodically
+- **Idempotency**: Safe to retry operations
+- **Fault Tolerance**: Handle node failures gracefully
+- **Interruption Detection**: Listen for termination notices
+- **Automatic Failover**: Switch to on-demand when spot unavailable
+- **Monitoring**: Track interruption rates and costs
+
+## Must-Have Checks
+```yaml
+checks:
+  - id: chk-checkpointing-enabled
+    type: configuration
+    description: Spot workloads must enable checkpointing
+    severity: error
+    condition: |
+      if spot_percentage > 50:
+        assert checkpointing.enabled == true
+
+  - id: chk-interruption-rate
+    type: operational
+    description: Monitor spot interruption rate
+    severity: warning
+    threshold:
+      interruption_rate_percent: 20  # Alert if >20% interrupted
+
+  - id: chk-fallback-capacity
+    type: reliability
+    description: Maintain minimum on-demand capacity
+    severity: error
+    condition: on_demand_percentage >= 20  # At least 20% on-demand
+
+  - id: chk-job-retry-configured
+    type: configuration
+    description: Jobs must have retry logic
+    severity: error
+    condition: max_retries >= 2
+
+  - id: chk-cost-savings
+    type: cost
+    description: Validate actual cost savings
+    severity: info
+    threshold:
+      cost_savings_percentage: 50  # Expect at least 50% savings
+```
+
+## Metrics to Watch
+- `spot_cost_savings_usd` (counter) - Total savings vs. on-demand
+- `spot_interruption_rate` (gauge) - Percentage of instances interrupted
+- `spot_capacity_availability` (gauge) - Can we get spot instances
+- `job_retry_count` (counter) - Jobs retried due to interruptions
+- `job_completion_time_seconds` (histogram) - Including retries
+- `on_demand_fallback_count` (counter) - Fallback to on-demand usage
+- `cost_per_job_usd` (histogram) - Actual job cost distribution
+
+## Known Uses
+- **Airbnb**: 80% spot instances for Spark workloads (70% cost reduction)
+- **Lyft**: Preemptible VMs for batch ML training (65% savings)
+- **Netflix**: Spot instances for encoding pipelines (90% spot utilization)
+- **Pinterest**: EMR with spot task nodes (60% cost savings)
+- **Spotify**: GCP Preemptible for data processing (70% savings)
+
+## Implementation Examples
+
+### Spark Job with Checkpointing
+```python
+from pyspark.sql import SparkSession
+from pyspark.streaming import StreamingContext
+import signal
+import sys
+
+# Graceful shutdown handler
+def signal_handler(sig, frame):
+    print("Spot interruption detected, saving checkpoint...")
+    # Spark will automatically checkpoint
+    ssc.stop(stopSparkContext=True, stopGraceFully=True)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, signal_handler)
+
+# Create Spark session with checkpointing
+spark = SparkSession.builder \
+    .appName("spot-tolerant-job") \
+    .config("spark.sql.streaming.checkpointLocation", "s3://checkpoints/job1/") \
+    .config("spark.speculation", "true") \
+    .config("spark.speculation.multiplier", "1.5") \
+    .config("spark.shuffle.service.enabled", "true") \
+    .config("spark.dynamicAllocation.enabled", "true") \
+    .getOrCreate()
+
+# Enable RDD checkpointing
+spark.sparkContext.setCheckpointDir("s3://checkpoints/rdd/")
+
+# Batch processing with checkpointing
+df = spark.read.parquet("s3://data-lake/input/")
+
+# Checkpoint after expensive transformations
+df_transformed = df.filter(...).groupBy(...).agg(...)
+df_transformed.checkpoint()  # Materialize to avoid recomputation
+
+# Write output
+df_transformed.write.mode("overwrite").parquet("s3://data-lake/output/")
+
+# Streaming with automatic checkpointing
+streaming_df = spark.readStream \
+    .format("kafka") \
+    .option("kafka.bootstrap.servers", "broker:9092") \
+    .option("subscribe", "events") \
+    .load()
+
+query = streaming_df.writeStream \
+    .format("delta") \
+    .outputMode("append") \
+    .option("checkpointLocation", "s3://checkpoints/streaming/") \
+    .start("s3://data-lake/streaming_output/")
+
+query.awaitTermination()
+```
+
+### Spot Interruption Handler (Python)
+```python
+import boto3
+import time
+import requests
+import logging
+
+logger = logging.getLogger(__name__)
+
+class SpotInterruptionHandler:
+    """
+    Monitor for spot instance termination notices
+    """
+    def __init__(self, grace_period_seconds=120):
+        self.grace_period = grace_period_seconds
+        self.metadata_url = "http://169.254.169.254/latest/meta-data/spot/instance-action"
+        self.running = True
+
+    def check_interruption_notice(self):
+        """
+        Check EC2 metadata for spot termination notice
+        """
+        try:
+            response = requests.get(self.metadata_url, timeout=1)
+            if response.status_code == 200:
+                # Termination notice received
+                action = response.json()
+                logger.warning(f"Spot interruption notice received: {action}")
+                return True
+        except requests.exceptions.RequestException:
+            # No interruption notice (404 or timeout is normal)
+            pass
+
+        return False
+
+    def monitor_and_checkpoint(self, checkpoint_callback):
+        """
+        Continuously monitor for interruption and trigger checkpoint
+        """
+        while self.running:
+            if self.check_interruption_notice():
+                logger.info("Beginning graceful shutdown...")
+
+                # Execute checkpoint callback
+                try:
+                    checkpoint_callback()
+                    logger.info("Checkpoint completed successfully")
+                except Exception as e:
+                    logger.error(f"Checkpoint failed: {e}")
+
+                # Allow time for cleanup
+                time.sleep(self.grace_period)
+
+                self.running = False
+                break
+
+            # Check every 5 seconds
+            time.sleep(5)
+
+# Usage in Spark job
+def checkpoint_current_state():
+    """
+    Save job progress to S3
+    """
+    # Your checkpointing logic
+    spark.sparkContext.setCheckpointDir("s3://checkpoints/")
+    # Force checkpoint
+    current_rdd.checkpoint()
+
+handler = SpotInterruptionHandler(grace_period_seconds=120)
+
+# Run in background thread
+import threading
+monitor_thread = threading.Thread(
+    target=handler.monitor_and_checkpoint,
+    args=(checkpoint_current_state,)
+)
+monitor_thread.daemon = True
+monitor_thread.start()
+
+# Continue with job
+# ...
+```
+
+### Cost Analysis: Spot vs. On-Demand
+```python
+import pandas as pd
+import matplotlib.pyplot as plt
+
+def analyze_spot_savings(
+    job_duration_hours,
+    num_instances,
+    instance_type,
+    on_demand_price_per_hour,
+    spot_price_per_hour,
+    interruption_rate,
+    avg_retries_on_interruption
+):
+    """
+    Calculate expected cost with spot instances
+    """
+    # On-demand cost (baseline)
+    on_demand_cost = job_duration_hours * num_instances * on_demand_price_per_hour
+
+    # Spot cost without interruptions
+    base_spot_cost = job_duration_hours * num_instances * spot_price_per_hour
+
+    # Expected additional cost from interruptions
+    expected_interruptions = num_instances * interruption_rate
+    retry_cost = expected_interruptions * avg_retries_on_interruption * job_duration_hours * spot_price_per_hour
+
+    # Total spot cost
+    total_spot_cost = base_spot_cost + retry_cost
+
+    # Savings
+    savings = on_demand_cost - total_spot_cost
+    savings_percentage = (savings / on_demand_cost) * 100
+
+    return {
+        'instance_type': instance_type,
+        'num_instances': num_instances,
+        'job_duration_hours': job_duration_hours,
+        'on_demand_cost_usd': on_demand_cost,
+        'spot_cost_usd': total_spot_cost,
+        'savings_usd': savings,
+        'savings_percentage': savings_percentage,
+        'expected_interruptions': expected_interruptions,
+        'retry_cost_usd': retry_cost
+    }
+
+# Example scenarios
+scenarios = [
+    # Scenario 1: Large batch job
+    {
+        'job_duration_hours': 4,
+        'num_instances': 50,
+        'instance_type': 'r5.4xlarge',
+        'on_demand_price': 1.008,
+        'spot_price': 0.302,  # 70% discount
+        'interruption_rate': 0.10,  # 10% chance
+        'avg_retries': 1.5
+    },
+
+    # Scenario 2: Long ML training
+    {
+        'job_duration_hours': 24,
+        'num_instances': 10,
+        'instance_type': 'p3.2xlarge',
+        'on_demand_price': 3.06,
+        'spot_price': 0.918,  # 70% discount
+        'interruption_rate': 0.15,
+        'avg_retries': 2.0
+    },
+
+    # Scenario 3: Short ETL
+    {
+        'job_duration_hours': 0.5,
+        'num_instances': 20,
+        'instance_type': 'm5.2xlarge',
+        'on_demand_price': 0.384,
+        'spot_price': 0.115,  # 70% discount
+        'interruption_rate': 0.05,
+        'avg_retries': 1.0
+    }
+]
+
+results = []
+for scenario in scenarios:
+    result = analyze_spot_savings(
+        job_duration_hours=scenario['job_duration_hours'],
+        num_instances=scenario['num_instances'],
+        instance_type=scenario['instance_type'],
+        on_demand_price_per_hour=scenario['on_demand_price'],
+        spot_price_per_hour=scenario['spot_price'],
+        interruption_rate=scenario['interruption_rate'],
+        avg_retries_on_interruption=scenario['avg_retries']
+    )
+    results.append(result)
+
+df = pd.DataFrame(results)
+print("Spot Instance Cost Analysis\n")
+print(df.to_string(index=False))
+
+# Visualize savings
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+
+# Cost comparison
+df.plot(x='instance_type', y=['on_demand_cost_usd', 'spot_cost_usd'],
+        kind='bar', ax=ax1, title='Cost Comparison')
+ax1.set_ylabel('Cost (USD)')
+ax1.legend(['On-Demand', 'Spot'])
+
+# Savings percentage
+df.plot(x='instance_type', y='savings_percentage',
+        kind='bar', ax=ax2, title='Savings Percentage', color='green')
+ax2.set_ylabel('Savings (%)')
+
+plt.tight_layout()
+plt.savefig('spot_savings_analysis.png')
+```
+
+### Airflow DAG with Spot Instance Cluster
+```python
+from airflow import DAG
+from airflow.providers.amazon.aws.operators.emr import (
+    EmrCreateJobFlowOperator,
+    EmrAddStepsOperator,
+    EmrTerminateJobFlowOperator
+)
+from airflow.providers.amazon.aws.sensors.emr import EmrStepSensor
+from datetime import datetime, timedelta
+
+# EMR cluster configuration with spot instances
+SPOT_CLUSTER_CONFIG = {
+    'Name': 'spot-batch-processing',
+    'ReleaseLabel': 'emr-7.0.0',
+    'Applications': [{'Name': 'Spark'}, {'Name': 'Hadoop'}],
+
+    'Instances': {
+        'InstanceFleets': [
+            {
+                'Name': 'Master',
+                'InstanceFleetType': 'MASTER',
+                'TargetOnDemandCapacity': 1,
+                'InstanceTypeConfigs': [
+                    {'InstanceType': 'm5.xlarge', 'WeightedCapacity': 1}
+                ]
+            },
+            {
+                'Name': 'Core',
+                'InstanceFleetType': 'CORE',
+                'TargetOnDemandCapacity': 2,
+                'TargetSpotCapacity': 8,
+                'LaunchSpecifications': {
+                    'SpotSpecification': {
+                        'TimeoutDurationMinutes': 60,
+                        'TimeoutAction': 'SWITCH_TO_ON_DEMAND',
+                        'AllocationStrategy': 'capacity-optimized'
+                    }
+                },
+                'InstanceTypeConfigs': [
+                    {'InstanceType': 'r5.2xlarge', 'WeightedCapacity': 4,
+                     'BidPriceAsPercentageOfOnDemandPrice': 100},
+                    {'InstanceType': 'r5a.2xlarge', 'WeightedCapacity': 4,
+                     'BidPriceAsPercentageOfOnDemandPrice': 100},
+                ]
+            }
+        ],
+        'Ec2SubnetId': 'subnet-xxxxx',
+        'KeepJobFlowAliveWhenNoSteps': False,
+        'TerminationProtected': False
+    },
+
+    'JobFlowRole': 'EMR_EC2_DefaultRole',
+    'ServiceRole': 'EMR_DefaultRole',
+
+    'StepConcurrencyLevel': 3,
+
+    'BootstrapActions': [
+        {
+            'Name': 'Install spot interruption handler',
+            'ScriptBootstrapAction': {
+                'Path': 's3://my-bucket/scripts/spot-handler.sh'
+            }
+        }
+    ]
+}
+
+# Spark step with checkpointing
+SPARK_STEPS = [
+    {
+        'Name': 'ETL Job with Checkpointing',
+        'ActionOnFailure': 'CONTINUE',  # Continue on spot interruption
+        'HadoopJarStep': {
+            'Jar': 'command-runner.jar',
+            'Args': [
+                'spark-submit',
+                '--deploy-mode', 'cluster',
+                '--conf', 'spark.sql.streaming.checkpointLocation=s3://checkpoints/',
+                '--conf', 'spark.speculation=true',
+                '--conf', 'spark.speculation.multiplier=1.5',
+                's3://my-bucket/jobs/etl_job.py',
+                '--date', '{{ ds }}'
+            ]
+        }
+    }
+]
+
+with DAG(
+    'spot_batch_processing',
+    schedule_interval='0 2 * * *',
+    start_date=datetime(2025, 10, 1),
+    catchup=False,
+    max_active_runs=1
+) as dag:
+
+    create_cluster = EmrCreateJobFlowOperator(
+        task_id='create_spot_cluster',
+        job_flow_overrides=SPOT_CLUSTER_CONFIG,
+        aws_conn_id='aws_default'
+    )
+
+    add_steps = EmrAddStepsOperator(
+        task_id='add_processing_steps',
+        job_flow_id="{{ task_instance.xcom_pull(task_ids='create_spot_cluster', key='return_value') }}",
+        steps=SPARK_STEPS,
+        aws_conn_id='aws_default'
+    )
+
+    wait_for_steps = EmrStepSensor(
+        task_id='wait_for_job_completion',
+        job_flow_id="{{ task_instance.xcom_pull(task_ids='create_spot_cluster', key='return_value') }}",
+        step_id="{{ task_instance.xcom_pull(task_ids='add_processing_steps')[0] }}",
+        aws_conn_id='aws_default',
+        timeout=3600,  # 1 hour timeout
+        poke_interval=60
+    )
+
+    terminate_cluster = EmrTerminateJobFlowOperator(
+        task_id='terminate_cluster',
+        job_flow_id="{{ task_instance.xcom_pull(task_ids='create_spot_cluster', key='return_value') }}",
+        aws_conn_id='aws_default',
+        trigger_rule='all_done'  # Terminate even if job fails
+    )
+
+    create_cluster >> add_steps >> wait_for_steps >> terminate_cluster
+```
+
+## Related Patterns
+- **Requires**: `pat-checkpointing` (save progress for resumption)
+- **Requires**: `pat-idempotent` (safe to retry on failure)
+- **Requires**: `pat-retryable` (handle interruptions gracefully)
+- **Complements**: `pat-autoscaling` (dynamic capacity adjustment)
+- **Complements**: `pat-workload-isolation` (separate critical from batch)
+- **Alternative**: `pat-reserved-instances` (predictable workloads)
+
+## References
+- title: "AWS EC2 Spot Instances Best Practices"
+  author: "Amazon Web Services"
+  year: 2024
+  url: "https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-best-practices.html"
+  relevance: "Comprehensive guide to using spot instances effectively"
+
+- title: "GCP Preemptible VMs Documentation"
+  author: "Google Cloud"
+  year: 2024
+  url: "https://cloud.google.com/compute/docs/instances/preemptible"
+  relevance: "Preemptible VM behavior and best practices"
+
+- title: "Azure Spot Virtual Machines"
+  author: "Microsoft Azure"
+  year: 2024
+  url: "https://learn.microsoft.com/en-us/azure/virtual-machines/spot-vms"
+  relevance: "Azure Spot VM pricing and eviction policies"
+
+- title: "Databricks: Cost Optimization with Spot Instances"
+  author: "Databricks"
+  year: 2023
+  url: "https://www.databricks.com/blog/2023/03/01/optimize-costs-spot-instances.html"
+  relevance: "Real-world case studies and implementation patterns"
+
+- title: "Apache Spark on Spot Instances"
+  author: "Netflix Tech Blog"
+  year: 2022
+  url: "https://netflixtechblog.com/spotbench-automated-benchmarking-of-spot-instances-3cf72f68c1e5"
+  relevance: "Netflix's experience running Spark on spot instances at scale"

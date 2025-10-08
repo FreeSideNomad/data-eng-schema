@@ -1,0 +1,122 @@
+---
+uid: apn-dual-write
+name: Dual Write Without Coordination
+severity: high
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Warns against writing to multiple datastores in separate transactions, which leads to inconsistency and data corruption.
+
+context: |
+  Applications often need to persist data to multiple systems (e.g., database + cache, database + search index, database + event stream). Developers attempt to write to both systems sequentially without coordination.
+
+problem: |
+  Writing to two systems in separate transactions creates a window for partial failures. If the first write succeeds but the second fails, systems diverge. Retrying can cause duplicates or lost updates. Race conditions lead to non-deterministic state.
+
+forces:
+  - Applications need data in multiple systems for different purposes.
+  - Distributed transactions (2PC) are complex and harm performance.
+  - Network failures are inevitable.
+  - Developers want simple, synchronous writes.
+
+typical_implementation: |
+  ```python
+  # ANTI-PATTERN: Dual write
+  def create_order(order):
+      db.insert(order)           # Write to database
+      kafka.send(order)          # Write to Kafka
+  ```
+
+  **Failure Modes**:
+  - DB succeeds, Kafka fails → Event never published, downstream systems miss order.
+  - DB fails, Kafka succeeds → Event published with no backing order record.
+  - Both succeed but in different order on retry → Duplicate events.
+
+consequences:
+  symptoms:
+    - Data inconsistency between systems (DB has records Kafka doesn't, vice versa).
+    - Duplicate events in downstream consumers.
+    - Lost updates when retries partial fail.
+    - Non-deterministic state under concurrent writes.
+  impacts:
+    - Data integrity violations (orders without events, events without orders).
+    - Downstream analytics incorrect (missing or duplicate data).
+    - Debugging nightmare (cannot determine source of truth).
+    - Compliance violations (audit trails incomplete).
+
+alternatives:
+  - uid: pat-outbox-cdc
+    why: "Write to single database table in transaction, let CDC publish to Kafka atomically."
+
+  - uid: pat-cdc-log-based
+    why: "Write only to database, use transaction log CDC to replicate changes to other systems."
+
+  - uid: pat-exactly-once
+    why: "If dual writes unavoidable, use idempotency and deduplication to handle retries safely."
+
+detection:
+  indicators:
+    - Sequential writes to multiple systems in same code path.
+    - No transactional wrapper or saga pattern.
+    - Error handling retries both writes independently.
+    - Complaints from downstream teams about missing or duplicate data.
+  queries:
+    - description: "Find code with sequential database + Kafka/SQS/Redis writes"
+      example: "grep -r 'db.insert.*kafka.send' codebase/"
+
+remediation:
+  steps:
+    - step: 1
+      action: "Identify all dual-write code paths."
+      note: "Audit application code and ETL pipelines."
+
+    - step: 2
+      action: "Choose authoritative system (usually database)."
+      note: "All writes go to this system first."
+
+    - step: 3
+      action: "Implement outbox pattern or CDC."
+      note: "Write to outbox table in transaction, CDC publishes to downstream."
+
+    - step: 4
+      action: "Remove direct writes to secondary systems."
+      note: "Let CDC/outbox handle replication."
+
+    - step: 5
+      action: "Add monitoring for replication lag."
+      note: "Alert on CDC failures or lag spikes."
+
+  effort: high
+  risk: medium
+
+known_incidents:
+  - context: "Payment processing service wrote to PostgreSQL and published to Kafka separately."
+    outcome: "Network partition caused 0.5% of payments to commit in DB but never reach Kafka. Downstream accounting systems missed transactions, reconciliation failed."
+    lesson: "Switched to outbox pattern; eliminated inconsistencies entirely."
+
+  - context: "User profile service updated database and Redis cache sequentially."
+    outcome: "Cache update failures caused stale data to be served for hours. User complaints about outdated profile information."
+    lesson: "Moved to cache-aside pattern with TTL; cache populated on read from authoritative DB."
+
+related:
+  - uid: pat-outbox-cdc
+    relationship: solves
+  - uid: pat-exactly-once
+    relationship: mitigates
+  - uid: apn-global-mutable-table
+    relationship: similar
+
+references:
+  - title: "Designing Data-Intensive Applications"
+    author: "Martin Kleppmann"
+    year: 2017
+    url: "https://dataintensive.net/"
+    relevance: "Chapter 9 discusses dual-write problems and solutions (outbox, CDC, sagas)."
+
+tags:
+  - consistency
+  - distributed-systems
+  - race-condition
+  - data-integrity

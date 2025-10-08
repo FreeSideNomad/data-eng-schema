@@ -1,0 +1,276 @@
+---
+uid: pat-join-broadcast
+name: Broadcast Join
+category: transformation
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Optimize join performance by broadcasting small dimension tables to all worker nodes, eliminating shuffle overhead for joins with large fact tables.
+
+context: |
+  Data pipelines frequently join large fact tables (billions of rows) with small dimension tables (thousands to millions of rows). Standard shuffle joins move both datasets across the network, causing significant overhead when one side is small.
+
+problem: |
+  Shuffle joins require partitioning and redistributing both datasets across the cluster, causing network I/O and serialization overhead. When joining a large table with a small table, shuffling the large table wastes resources.
+
+forces:
+  - Network shuffle is expensive (serialization, I/O, deserialization).
+  - Small tables can fit in memory on each worker node.
+  - Broadcasting saves shuffle cost but uses memory on all nodes.
+  - Broadcast size must stay within memory limits (typically < 10GB).
+  - Broadcast overhead is amortized across multiple operations.
+
+solution: |
+  Broadcast the small dimension table to all worker nodes, then perform map-side join:
+
+  **Process**:
+  1. Identify small table (dimension) that fits in memory.
+  2. Load small table into driver memory.
+  3. Broadcast small table to all executors.
+  4. Each executor joins local partition of large table with broadcasted dimension.
+  5. No shuffle required for large table.
+
+  **Implementation** (Spark):
+  ```python
+  from pyspark.sql.functions import broadcast
+
+  # Automatic broadcast (if small table < spark.sql.autoBroadcastJoinThreshold)
+  df_result = df_facts.join(
+      df_dimension,
+      df_facts.customer_id == df_dimension.customer_id,
+      how="left"
+  )
+
+  # Explicit broadcast hint
+  df_result = df_facts.join(
+      broadcast(df_dimension),
+      df_facts.customer_id == df_dimension.customer_id,
+      how="left"
+  )
+  ```
+
+  **Implementation** (Spark SQL):
+  ```sql
+  SELECT /*+ BROADCAST(d) */
+    f.order_id,
+    f.order_date,
+    f.amount,
+    d.customer_name,
+    d.customer_tier
+  FROM fact_orders f
+  LEFT JOIN dim_customer d
+    ON f.customer_id = d.customer_id
+  ```
+
+  **Broadcast Size Threshold**:
+  - Spark: `spark.sql.autoBroadcastJoinThreshold` (default 10MB).
+  - Increase for larger dimensions (if memory allows).
+  - Set to -1 to disable auto-broadcast.
+
+structure:
+  - Input: Large fact table (partitioned), small dimension table.
+  - Broadcast: Load dimension into driver, send to all executors.
+  - Join: Map-side join on each partition (no shuffle).
+  - Output: Joined dataset with fact and dimension columns.
+
+consequences:
+  benefits:
+    - No shuffle for large table (massive performance gain).
+    - Reduced network I/O (broadcast once vs. shuffle repeatedly).
+    - Lower serialization overhead.
+    - Consistent performance (predictable memory usage).
+    - Enables star schema joins (fact with multiple dimensions).
+  drawbacks:
+    - Small table must fit in memory on all nodes.
+    - Memory pressure if broadcasting too many or too large tables.
+    - Broadcast overhead increases with cluster size.
+    - Driver memory must accommodate broadcast table.
+    - Update cost (re-broadcast when dimension changes).
+
+applicability:
+  use_when:
+    - One join side is small (< 10GB, ideally < 1GB).
+    - Small table fits in executor memory.
+    - Joining large fact with small dimension (star schema).
+    - Same dimension used in multiple joins (amortize broadcast cost).
+    - Network I/O is a bottleneck.
+  avoid_when:
+    - Both tables are large (use bucketed join instead).
+    - Small table doesn't fit in memory.
+    - Cluster has limited memory per node.
+    - Dimension changes frequently (broadcast overhead).
+    - Only joining once (broadcast cost not amortized).
+
+tradeoffs:
+  - performance: Very High (eliminates shuffle for large table).
+  - memory_usage: Higher (broadcast table replicated to all nodes).
+  - network_io: Lower (broadcast once vs. shuffle repeatedly).
+  - scalability: High (scales with large table size, not dimension size).
+  - complexity: Low (simple to implement with hints).
+
+required_traits:
+  - trait-deterministic
+  - trait-idempotent
+
+must_have_checks:
+  - chk-join-key-not-null
+  - chk-dimension-size-limit
+  - chk-no-duplicate-keys
+
+metrics_to_watch:
+  - broadcast_table_size_mb
+  - executor_memory_usage
+  - join_duration_seconds
+  - shuffle_bytes_read
+  - broadcast_exchange_time
+
+known_uses:
+  - context: Retail analytics joining 10B fact_sales with 100K dim_product.
+    outcome: Broadcast join reduced query time from 45 min to 3 min; eliminated 500GB shuffle.
+  - context: Clickstream analytics enriching events with 50K geo_location dimension.
+    outcome: Broadcast geo table (5MB) to all nodes; enabled real-time geospatial analysis.
+  - context: Financial trading platform joining tick data with 10K instrument metadata.
+    outcome: Broadcast instrument dimension; achieved sub-second latency for live dashboards.
+
+related_patterns:
+  - uid: pat-join-bucketed
+    relationship: alternative
+  - uid: pat-map-filter
+    relationship: preceded_by
+  - uid: pat-scd-type2
+    relationship: uses_with_dimensions
+
+implementation_notes:
+  spark:
+    - Use `broadcast()` hint for explicit control.
+    - Configure `spark.sql.autoBroadcastJoinThreshold` (default 10MB).
+    - Monitor broadcast exchange time in Spark UI.
+    - Increase driver memory if broadcast fails (`spark.driver.memory`).
+    - Use `df.cache()` or `df.persist()` if dimension reused multiple times.
+  optimization_tips:
+    - Filter dimension before broadcast (reduce size).
+    - Project only needed columns from dimension (reduce memory).
+    - Cache broadcasted dimension if used in multiple joins.
+    - Use broadcast for multiple small dimensions in star schema.
+    - Avoid broadcasting in streaming (use stream-static join pattern).
+  best_practices:
+    - Verify dimension size before broadcasting (check row count and schema).
+    - Test with different thresholds (tune autoBroadcastJoinThreshold).
+    - Monitor executor memory (ensure no OOM errors).
+    - Document broadcast strategy (comment why broadcast is used).
+    - Use explicit hints (don't rely solely on auto-detection).
+
+antipatterns:
+  - "Broadcasting large tables (> 10GB) causes OOM errors."
+  - "Broadcasting frequently changing dimensions (high refresh overhead)."
+  - "Not filtering dimension before broadcast (wastes memory)."
+  - "Broadcasting multiple large dimensions simultaneously (memory pressure)."
+  - "Relying on auto-broadcast without verification (may not trigger)."
+
+examples:
+  - name: "E-commerce Star Schema Join"
+    description: |
+      Join fact_orders with multiple small dimensions using broadcast.
+    code: |
+      from pyspark.sql.functions import broadcast
+
+      # Broadcast all small dimensions
+      df_result = (
+          df_orders
+          .join(broadcast(df_customers), "customer_id", "left")
+          .join(broadcast(df_products), "product_id", "left")
+          .join(broadcast(df_stores), "store_id", "left")
+          .select(
+              "order_id", "order_date", "customer_name",
+              "product_name", "store_location", "amount"
+          )
+      )
+
+  - name: "Enriching Events with Lookup Table"
+    description: |
+      Join clickstream events with country code lookup table.
+    code: |
+      # SQL with broadcast hint
+      SELECT /*+ BROADCAST(c) */
+        e.event_id,
+        e.user_id,
+        e.ip_address,
+        c.country_name,
+        c.region,
+        c.timezone
+      FROM events e
+      LEFT JOIN country_codes c
+        ON e.country_code = c.code
+
+  - name: "SCD Type 2 Dimension Broadcast Join"
+    description: |
+      Join facts with current snapshot of SCD Type 2 dimension.
+    code: |
+      # Filter dimension to current rows only, then broadcast
+      df_dim_current = df_dimension.filter(col("is_current") == True)
+
+      df_enriched = df_facts.join(
+          broadcast(df_dim_current),
+          df_facts.customer_id == df_dim_current.customer_id,
+          how="left"
+      ).select(
+          df_facts["*"],
+          df_dim_current["customer_name"],
+          df_dim_current["customer_tier"]
+      )
+
+  - name: "Configuration Tuning"
+    description: |
+      Configure Spark to optimize broadcast joins.
+    code: |
+      # Increase auto-broadcast threshold to 100MB
+      spark.conf.set("spark.sql.autoBroadcastJoinThreshold", 100 * 1024 * 1024)
+
+      # Increase driver memory for larger broadcasts
+      # spark.driver.memory = 4g (set in spark-submit or config)
+
+      # Disable auto-broadcast (force explicit hints)
+      spark.conf.set("spark.sql.autoBroadcastJoinThreshold", -1)
+
+validation_rules:
+  - rule: "Verify broadcast table size < autoBroadcastJoinThreshold."
+  - rule: "Check no shuffle stages for large table in Spark UI."
+  - rule: "Monitor executor memory usage (no OOM errors)."
+  - rule: "Validate join keys exist in both tables (check for nulls)."
+  - rule: "Ensure dimension has no duplicate keys (if expecting 1:1 join)."
+
+performance_comparison:
+  shuffle_join:
+    - "Partitions both tables across cluster."
+    - "High network I/O (GBs to TBs shuffled)."
+    - "Duration scales with both table sizes."
+  broadcast_join:
+    - "No shuffle for large table."
+    - "Low network I/O (broadcast once)."
+    - "Duration scales with large table size only."
+
+tuning_guidelines:
+  - dimension_size: "< 10GB (< 1GB recommended)"
+  - executor_memory: "Ensure 2-3x dimension size available per executor"
+  - driver_memory: "Ensure driver can hold broadcast table (1.5x dimension size)"
+  - cluster_size: "Broadcast overhead scales linearly with node count"
+  - reuse: "Cache dimension if used in multiple joins (amortize broadcast cost)"
+
+references:
+  - title: "Spark: The Definitive Guide"
+    author: "Bill Chambers & Matei Zaharia"
+    year: 2018
+    url: "https://www.oreilly.com/library/view/spark-the-definitive/9781491912201/"
+    relevance: "Comprehensive coverage of Spark join strategies and broadcast optimization."
+  - title: "Optimizing Apache Spark SQL Joins"
+    author: "Databricks"
+    year: 2023
+    url: "https://www.databricks.com/blog/2022/05/20/five-simple-steps-for-optimizing-spark-joins.html"
+    relevance: "Best practices for choosing join strategies in Spark."
+  - title: "The Data Warehouse Toolkit"
+    author: "Ralph Kimball & Margy Ross"
+    year: 2013
+    url: "https://www.kimballgroup.com/"
+    relevance: "Star schema design patterns that benefit from broadcast joins."

@@ -1,0 +1,245 @@
+---
+uid: pat-map-filter
+name: Map and Filter (Projection and Selection)
+category: transformation
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Apply projection (column selection/transformation) and filtering (row selection) operations to reduce data volume and shape data for downstream consumption.
+
+context: |
+  Raw data often contains more columns and rows than needed for specific analytics or downstream processes. Engineers need to reduce data volume, remove sensitive fields, derive calculated columns, and filter irrelevant records early in the pipeline.
+
+problem: |
+  Processing all columns and rows through the entire pipeline wastes compute, storage, and network resources. Delaying filtering to query time forces consumers to repeatedly filter the same predicates.
+
+forces:
+  - Early filtering reduces data volume and downstream processing costs.
+  - Column projection minimizes storage and improves query performance.
+  - Derived columns (calculations) should be computed once, not repeatedly.
+  - Filter predicates must balance selectivity with computational cost.
+  - Schema evolution may require updating projection logic.
+
+solution: |
+  Apply map and filter operations early in the pipeline:
+
+  **Map (Projection)**:
+  1. Select only required columns.
+  2. Rename columns for consistency.
+  3. Derive calculated columns (formulas, concatenations).
+  4. Cast data types.
+  5. Remove sensitive/PII fields.
+
+  **Filter (Selection)**:
+  1. Apply row-level predicates (WHERE clauses).
+  2. Remove nulls, duplicates, or invalid records.
+  3. Apply date range filters.
+  4. Filter based on business rules.
+
+  **Implementation** (Spark):
+  ```python
+  # Map: Project and derive columns
+  df_transformed = df.select(
+      col("customer_id"),
+      col("order_id"),
+      col("order_date").cast("date"),
+      col("amount").cast("decimal(10,2)").alias("order_amount"),
+      (col("amount") * 0.10).alias("tax_amount"),
+      concat(col("first_name"), lit(" "), col("last_name")).alias("full_name"),
+      current_timestamp().alias("processed_at")
+  )
+
+  # Filter: Apply predicates
+  df_filtered = df_transformed.filter(
+      (col("order_date") >= "2024-01-01") &
+      (col("order_amount") > 0) &
+      (col("customer_id").isNotNull())
+  )
+  ```
+
+  **Implementation** (SQL):
+  ```sql
+  SELECT
+    customer_id,
+    order_id,
+    CAST(order_date AS DATE) AS order_date,
+    CAST(amount AS DECIMAL(10,2)) AS order_amount,
+    amount * 0.10 AS tax_amount,
+    CONCAT(first_name, ' ', last_name) AS full_name,
+    CURRENT_TIMESTAMP() AS processed_at
+  FROM raw_orders
+  WHERE order_date >= '2024-01-01'
+    AND amount > 0
+    AND customer_id IS NOT NULL
+  ```
+
+structure:
+  - Input: Raw dataset with all columns and rows.
+  - Projection: Select, rename, derive, and cast columns.
+  - Filtering: Apply row-level predicates.
+  - Output: Reduced dataset with relevant columns and rows.
+
+consequences:
+  benefits:
+    - Reduced data volume (storage and network costs).
+    - Improved downstream performance (fewer columns/rows to process).
+    - Centralized business logic (calculated fields defined once).
+    - Security (remove PII/sensitive fields early).
+    - Consistent naming conventions (aliases).
+  drawbacks:
+    - Premature filtering may exclude data needed later.
+    - Derived columns consume storage (vs. computing at query time).
+    - Schema changes require updating projection logic.
+    - Over-aggressive filtering reduces data flexibility.
+
+applicability:
+  use_when:
+    - Data volume reduction is critical for cost/performance.
+    - Downstream consumers need specific column subsets.
+    - Calculated fields are used by multiple consumers.
+    - Sensitive fields must be removed early in pipeline.
+    - Row-level predicates apply to all downstream use cases.
+  avoid_when:
+    - Multiple consumers need different column sets (use views instead).
+    - Filter predicates vary significantly by use case.
+    - Schema is highly dynamic (frequent column additions).
+    - Raw data must be preserved for compliance.
+
+tradeoffs:
+  - data_volume: Reduced significantly (benefits outweigh costs).
+  - flexibility: Lower (fixed schema and predicates).
+  - performance: Higher (less data to process).
+  - storage: Lower (fewer columns and rows).
+  - maintainability: Medium (must update when business rules change).
+
+required_traits:
+  - trait-idempotent
+  - trait-deterministic
+
+must_have_checks:
+  - chk-no-null-keys
+  - chk-data-type-consistency
+  - chk-row-count-threshold
+
+metrics_to_watch:
+  - input_row_count
+  - output_row_count
+  - filter_selectivity_ratio
+  - null_value_percentage
+  - projection_column_count
+
+known_uses:
+  - context: E-commerce platform processing raw clickstream events.
+    outcome: Map-filter reduced data volume by 80% (removed bot traffic, selected 12 of 50 columns); downstream aggregation performance improved 5x.
+  - context: Financial services removing PII from transaction logs.
+    outcome: Filtered sensitive columns early; ensured compliance while preserving analytics capability.
+  - context: IoT sensor data pipeline filtering outliers and invalid readings.
+    outcome: Removed 15% of records with sensor errors; improved data quality for ML model training.
+
+related_patterns:
+  - uid: pat-join-broadcast
+    relationship: precedes
+  - uid: pat-windowed-aggregation
+    relationship: precedes
+  - uid: pat-gdpr-erase
+    relationship: uses_for_privacy
+
+implementation_notes:
+  spark:
+    - Use `select()` for projection and `filter()` or `where()` for filtering.
+    - Push predicates down to data source (use Parquet predicate pushdown).
+    - Avoid UDFs in filters (use built-in functions for predicate pushdown).
+    - Use `withColumn()` for derived columns or `select()` with expressions.
+  sql:
+    - Use `SELECT` with column list (avoid `SELECT *`).
+    - Apply `WHERE` clauses for filtering.
+    - Use `CAST()` for type conversions.
+    - Leverage query optimizer (predicate pushdown, column pruning).
+  best_practices:
+    - Filter before projecting (reduce rows first, then columns).
+    - Use explicit column lists (avoid wildcards).
+    - Document derived column logic (comments or metadata).
+    - Test filter selectivity (monitor data volume reduction).
+    - Validate data types after casting (check for conversion errors).
+
+antipatterns:
+  - "SELECT * followed by projection later in pipeline (wastes I/O)."
+  - "Filtering at query time instead of during ingestion (repeated computation)."
+  - "Using UDFs for simple filters (prevents predicate pushdown)."
+  - "Over-filtering (excludes data needed for edge cases)."
+
+examples:
+  - name: "E-commerce Order Processing"
+    description: |
+      Filter orders from last 90 days and project key columns for analytics.
+    code: |
+      SELECT
+        order_id,
+        customer_id,
+        order_date,
+        total_amount,
+        total_amount * 0.08 AS sales_tax,
+        CASE
+          WHEN total_amount > 1000 THEN 'high_value'
+          WHEN total_amount > 100 THEN 'medium_value'
+          ELSE 'low_value'
+        END AS order_tier
+      FROM raw_orders
+      WHERE order_date >= CURRENT_DATE - INTERVAL 90 DAYS
+        AND order_status != 'cancelled'
+        AND total_amount > 0
+
+  - name: "IoT Sensor Data Cleaning"
+    description: |
+      Remove invalid sensor readings and select relevant telemetry fields.
+    code: |
+      df_cleaned = df.select(
+          col("device_id"),
+          col("timestamp").cast("timestamp"),
+          col("temperature").cast("double"),
+          col("humidity").cast("double"),
+          col("battery_level").cast("int")
+      ).filter(
+          (col("temperature").between(-50, 150)) &  # Valid range
+          (col("humidity").between(0, 100)) &
+          (col("battery_level") > 0) &
+          (col("device_id").isNotNull())
+      )
+
+  - name: "PII Removal from Logs"
+    description: |
+      Project non-sensitive columns and filter out test data.
+    code: |
+      SELECT
+        event_id,
+        event_type,
+        event_timestamp,
+        user_id_hashed,  -- Use hashed version
+        session_id,
+        page_url,
+        -- Exclude: email, ip_address, full_name
+        duration_ms
+      FROM raw_event_logs
+      WHERE user_id NOT LIKE 'test_%'
+        AND event_timestamp >= '2024-01-01'
+
+validation_rules:
+  - rule: "Verify row count reduction matches expected filter selectivity."
+  - rule: "Check for null values in key columns after projection."
+  - rule: "Validate data types after casting (ensure no conversion errors)."
+  - rule: "Confirm derived columns produce expected values (sample testing)."
+  - rule: "Ensure sensitive columns are excluded from output."
+
+references:
+  - title: "Designing Data-Intensive Applications"
+    author: "Martin Kleppmann"
+    year: 2017
+    url: "https://dataintensive.net/"
+    relevance: "Discusses data processing patterns and filtering strategies."
+  - title: "Spark SQL Optimization Techniques"
+    author: "Databricks"
+    year: 2023
+    url: "https://docs.databricks.com/optimizations/index.html"
+    relevance: "Predicate pushdown and column pruning optimizations."

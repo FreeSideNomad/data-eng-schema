@@ -1,0 +1,89 @@
+---
+# BAD: Published Dataset Without Contract
+# This model should FAIL validation because datasets consumed by multiple teams need contracts
+# Contract rule: Datasets with external consumers must have contracts with SLAs
+version: 0.1.0
+status: draft
+last_updated: 2025-10-08
+---
+
+system:
+  id: sys-bad-contract
+  name: Bad Contract Test System
+  description: System with published dataset but no contract
+  owners:
+    - team: data-platform
+      contact: data@example.com
+  domains:
+    - dom-bad-contract
+
+domains:
+  - id: dom-bad-contract
+    name: Bad Contract Domain
+    pipelines:
+      - pip-bad-contract
+
+pipelines:
+  - id: pip-bad-contract
+    name: Bad Contract Pipeline
+    mode: batch
+    schedule:
+      id: sch-batch
+      type: cron
+      cron_expression: "0 * * * *"
+    stages:
+      - id: stg-produce
+        name: Produce Dataset
+        description: Produces a dataset consumed by other teams
+        inputs: []
+        outputs:
+          - ds-shared-data
+        transforms:
+          - id: trf-aggregate
+            type: aggregate
+            config:
+              group_by: [customer_id]
+
+datasets:
+  - id: ds-shared-data
+    name: Shared Customer Analytics
+    description: Shared dataset consumed by multiple teams - SHOULD have contract
+    type: table
+    format: delta
+    location: s3://shared/customer-analytics/
+    schema:
+      fields:
+        - name: customer_id
+          type: string
+          nullable: false
+        - name: total_purchases
+          type: decimal
+          nullable: false
+        - name: last_purchase_date
+          type: date
+          nullable: false
+    classification: internal
+    contains_pii: false
+    tags: [shared, published, cross-team]
+    # This dataset is clearly shared based on tags but has no contract!
+
+# PROBLEM: No contracts section defining a contract for ds-shared-data!
+# Expected: contracts section with contract for ds-shared-data including:
+# - version
+# - schema reference
+# - SLA (freshness, completeness, availability)
+# - evolution_policy
+# - consumers list
+
+checks:
+  - id: chk-shared-completeness
+    name: Shared Data Completeness
+    type: completeness
+    dataset: ds-shared-data
+    assertions:
+      - field: customer_id
+        not_null: true
+    severity: high
+    alert:
+      channel: slack
+      escalation: data-platform

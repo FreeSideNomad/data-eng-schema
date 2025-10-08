@@ -1,0 +1,535 @@
+---
+# Observability Conformance Rules
+# Ensures data quality monitoring, freshness checks, and operational visibility
+
+meta:
+  id: observability-rules
+  name: Observability Rules
+  description: Rules for data quality checks, freshness monitoring, SLOs, and alerting
+  version: 1.0.0
+  authors:
+    - name: Data Platform Team
+      email: data-platform@example.com
+  created: 2025-10-08
+  last_updated: 2025-10-08
+  tags: [observability, monitoring, data-quality]
+
+rules:
+  # ===== FRESHNESS CHECK FOR SLA =====
+  - id: obs-freshness-check-required
+    name: Datasets With Freshness SLA Must Have Freshness Check
+    description: |
+      If a contract specifies a freshness SLA, there must be a corresponding
+      freshness check to monitor and enforce that SLA.
+
+    severity: error
+    tags: [freshness, sla, monitoring]
+
+    selector:
+      type: contract
+      conditions:
+        - field: sla.freshness_minutes
+          exists: true
+
+    assertions:
+      - type: related_exists
+        entity_type: check
+        where:
+          dataset: $current.dataset
+          type: freshness
+
+    message: |
+      Contract {entity.id} specifies freshness SLA of {entity.sla.freshness_minutes} minutes
+      but no freshness check exists for dataset {entity.dataset}.
+
+      Problem: Without freshness checks:
+      - Cannot detect stale data
+      - Cannot enforce SLA commitments
+      - Consumers receive outdated data without warning
+
+      Solution: Add a freshness check for the dataset:
+
+      checks:
+        - id: chk-freshness-{entity.dataset}
+          name: Freshness Check - {entity.dataset}
+          type: freshness
+          dataset: {entity.dataset}
+          threshold:
+            max_age_minutes: {entity.sla.freshness_minutes}
+          severity: critical
+          alert:
+            channel: pagerduty  # or slack, email
+            escalation: data-platform-oncall
+
+  # ===== COMPLETENESS CHECK FOR SLA =====
+  - id: obs-completeness-check-required
+    name: Datasets With Completeness SLA Must Have Completeness Check
+    description: |
+      If a contract specifies a completeness SLA, there must be corresponding
+      completeness checks to validate data integrity.
+
+    severity: error
+    tags: [completeness, sla, data-quality]
+
+    selector:
+      type: contract
+      conditions:
+        - field: sla.completeness_percent
+          exists: true
+
+    assertions:
+      - type: related_exists
+        entity_type: check
+        where:
+          dataset: $current.dataset
+          type: completeness
+
+    message: |
+      Contract {entity.id} specifies completeness SLA of {entity.sla.completeness_percent}%
+      but no completeness check exists for dataset {entity.dataset}.
+
+      Problem: Without completeness checks:
+      - Cannot detect missing or null data
+      - Cannot enforce data quality SLAs
+      - Consumers may get incomplete datasets
+
+      Solution: Add completeness checks for critical fields:
+
+      checks:
+        - id: chk-completeness-{entity.dataset}
+          name: Completeness Check - {entity.dataset}
+          type: completeness
+          dataset: {entity.dataset}
+          assertions:
+            - field: primary_key
+              not_null: true
+            - field: required_field_1
+              not_null: true
+            - field: required_field_2
+              not_null: true
+          severity: high
+          alert:
+            channel: slack
+            escalation: data-engineering
+
+  # ===== CRITICAL DATASET FRESHNESS =====
+  - id: obs-critical-freshness
+    name: Critical Datasets Must Have Freshness Monitoring
+    description: |
+      Datasets tagged as critical must have freshness checks to detect
+      data staleness issues quickly.
+
+    severity: error
+    tags: [critical, freshness]
+
+    selector:
+      type: dataset
+      conditions:
+        - field: tags
+          contains: critical
+
+    assertions:
+      - type: related_exists
+        entity_type: check
+        where:
+          dataset: $current.id
+          type: freshness
+
+    message: |
+      Dataset {entity.id} is tagged as critical but has no freshness check.
+
+      Problem: Critical datasets without freshness monitoring can:
+      - Cause downstream pipeline failures
+      - Lead to incorrect business decisions
+      - Violate SLAs with consumers
+
+      Solution: Add a freshness check:
+
+      checks:
+        - id: chk-freshness-{entity.id}
+          name: Freshness Check - {entity.name}
+          type: freshness
+          dataset: {entity.id}
+          threshold:
+            max_age_minutes: 60  # Adjust based on requirements
+          severity: critical
+          alert:
+            channel: pagerduty
+            escalation: oncall
+
+  # ===== STREAMING FRESHNESS =====
+  - id: obs-streaming-freshness
+    name: Streaming Datasets Should Have Freshness Checks
+    description: |
+      Streaming datasets should have freshness checks to detect processing
+      delays or pipeline stalls.
+
+    severity: warning
+    tags: [streaming, freshness]
+
+    selector:
+      type: dataset
+      conditions:
+        - field: type
+          equals: stream
+
+    assertions:
+      - type: related_exists
+        entity_type: check
+        where:
+          dataset: $current.id
+          type: freshness
+
+    message: |
+      Dataset {entity.id} is a stream but has no freshness monitoring.
+
+      Impact: Without freshness checks on streams:
+      - Cannot detect pipeline stalls
+      - Cannot measure end-to-end latency
+      - Difficult to debug processing delays
+
+      Recommendation: Add freshness check with tight threshold:
+
+      checks:
+        - id: chk-freshness-{entity.id}
+          name: Freshness Check - {entity.name}
+          type: freshness
+          dataset: {entity.id}
+          threshold:
+            max_age_minutes: 5  # Tight threshold for streaming
+          severity: high
+          alert:
+            channel: slack
+            escalation: streaming-team
+
+  # ===== UNIQUENESS CHECK FOR PRIMARY KEYS =====
+  - id: obs-primary-key-uniqueness
+    name: Datasets With Primary Keys Should Have Uniqueness Checks
+    description: |
+      Datasets with primary key fields should have uniqueness checks to
+      detect duplicates and maintain data integrity.
+
+    severity: warning
+    tags: [uniqueness, data-quality]
+
+    selector:
+      type: dataset
+      conditions:
+        - field: schema.fields[?name == 'id' || name contains 'primary' || name contains '_id']
+          exists: true
+
+    assertions:
+      - type: related_exists
+        entity_type: check
+        where:
+          dataset: $current.id
+          type: uniqueness
+
+    message: |
+      Dataset {entity.id} appears to have a primary key but no uniqueness check.
+
+      Impact: Without uniqueness checks:
+      - Duplicate records can corrupt analytics
+      - Joins may produce incorrect results
+      - Data integrity issues go undetected
+
+      Recommendation: Add uniqueness check for primary key:
+
+      checks:
+        - id: chk-uniqueness-{entity.id}
+          name: Uniqueness Check - {entity.name}
+          type: uniqueness
+          dataset: {entity.id}
+          assertions:
+            - field: id  # or your primary key field
+              unique: true
+          severity: high
+          alert:
+            channel: slack
+            escalation: data-engineering
+
+  # ===== SCHEMA DRIFT MONITORING =====
+  - id: obs-schema-drift-check
+    name: Published Datasets Should Monitor Schema Drift
+    description: |
+      Datasets with contracts should monitor for unexpected schema changes
+      that could break consumers.
+
+    severity: warning
+    tags: [schema, drift, breaking-changes]
+
+    selector:
+      type: dataset
+      conditions:
+        - field: id
+          referenced_by: contract
+
+    assertions:
+      - type: related_exists
+        entity_type: check
+        where:
+          dataset: $current.id
+          type: drift
+
+    message: |
+      Dataset {entity.id} has a contract but no schema drift monitoring.
+
+      Impact: Without drift detection:
+      - Schema changes can break downstream consumers
+      - Contract violations go undetected
+      - Difficult to enforce evolution policies
+
+      Recommendation: Add drift monitoring:
+
+      checks:
+        - id: chk-drift-{entity.id}
+          name: Schema Drift - {entity.name}
+          type: drift
+          dataset: {entity.id}
+          threshold:
+            max_schema_changes: 0  # Strict: no unexpected changes
+            max_distribution_change_percent: 20
+          severity: high
+          alert:
+            channel: slack
+            escalation: data-platform
+
+  # ===== SLO LINKED TO CHECKS =====
+  - id: obs-slo-check-link
+    name: SLOs Should Link to Corresponding Checks
+    description: |
+      SLOs should reference the checks that measure them for traceability
+      and automated validation.
+
+    severity: warning
+    tags: [slo, checks]
+
+    selector:
+      type: observability.slos
+      conditions:
+        - field: linked_check
+          exists: false
+
+    assertions:
+      - type: field_exists
+        path: linked_check
+
+    message: |
+      SLO {entity.name} doesn't link to a corresponding check.
+
+      Impact: Without linking SLOs to checks:
+      - Cannot automatically validate SLO compliance
+      - Difficult to correlate alerts with SLOs
+      - Manual tracking of SLO adherence
+
+      Recommendation: Link SLO to check:
+
+      slos:
+        - name: {entity.name}
+          target: {entity.target}
+          unit: {entity.unit}
+          window: {entity.window}
+          linked_check: chk-{related-check-id}  # Add this
+
+  # ===== CRITICAL SEVERITY ALERTING =====
+  - id: obs-critical-check-alerting
+    name: Critical Checks Must Have Alerting
+    description: |
+      Checks with critical severity must have alerting configured to
+      ensure timely response to issues.
+
+    severity: error
+    tags: [alerting, critical]
+
+    selector:
+      type: check
+      conditions:
+        - field: severity
+          equals: critical
+
+    assertions:
+      - type: field_exists
+        path: alert
+      - type: field_exists
+        path: alert.channel
+      - type: field_in
+        path: alert.channel
+        values: [pagerduty, slack, email, webhook]
+
+    message: |
+      Check {entity.id} has critical severity but no alerting configured.
+
+      Problem: Critical checks without alerts:
+      - Issues go unnoticed
+      - No incident response
+      - SLA violations
+
+      Solution: Add alerting configuration:
+
+      checks:
+        - id: {entity.id}
+          severity: critical
+          alert:
+            channel: pagerduty  # For critical issues
+            escalation: data-platform-oncall
+
+      Alert channels by severity:
+      - critical: pagerduty (immediate response)
+      - high: slack + email
+      - medium: slack
+      - low: email
+
+  # ===== WATERMARK LAG MONITORING =====
+  - id: obs-watermark-lag-monitoring
+    name: Watermarked Pipelines Should Monitor Lag
+    description: |
+      Streaming pipelines using watermarks should monitor watermark lag
+      to detect processing delays.
+
+    severity: warning
+    tags: [watermarking, streaming, lag]
+
+    selector:
+      type: pipeline
+      conditions:
+        - field: traits
+          contains: watermarked
+
+    assertions:
+      - type: any_of
+        checks:
+          - type: related_exists
+            entity_type: check
+            where:
+              type: custom
+              check_name_contains: watermark
+          - type: related_exists
+            entity_type: observability.metrics
+            where:
+              name_contains: watermark_lag
+
+    message: |
+      Pipeline {entity.id} uses watermarks but doesn't monitor watermark lag.
+
+      Impact: Without watermark lag monitoring:
+      - Cannot detect processing slowdowns
+      - Cannot optimize late arrival handling
+      - Difficult to debug window closure issues
+
+      Recommendation: Add watermark lag monitoring:
+
+      Option 1 - Custom Check:
+      checks:
+        - id: chk-watermark-lag-{entity.id}
+          name: Watermark Lag Check
+          type: custom
+          dataset: {related-dataset}
+          threshold:
+            max_watermark_lag_minutes: 60
+          severity: high
+          alert:
+            channel: slack
+
+      Option 2 - Metric:
+      observability:
+        metrics:
+          - name: watermark_lag_seconds
+            dataset: {related-dataset}
+            type: gauge
+            description: Current watermark lag
+
+  # ===== ANOMALY DETECTION DRIFT =====
+  - id: obs-anomaly-model-drift
+    name: Anomaly Detection Must Monitor Model Drift
+    description: |
+      Pipelines performing anomaly detection with ML should monitor for
+      model drift to ensure continued accuracy.
+
+    severity: warning
+    tags: [anomaly-detection, ml, drift]
+
+    selector:
+      type: pipeline
+      conditions:
+        - field: tags
+          contains_any: [anomaly-detection, ml-inference]
+
+    assertions:
+      - type: related_exists
+        entity_type: check
+        where:
+          type: drift
+
+    message: |
+      Pipeline {entity.id} performs anomaly detection but doesn't monitor model drift.
+
+      Impact: Without drift monitoring:
+      - Model accuracy degrades over time
+      - Anomalies may be missed
+      - False positive rates increase
+
+      Recommendation: Add drift monitoring for model outputs:
+
+      checks:
+        - id: chk-model-drift-{entity.id}
+          name: Model Drift Detection
+          type: drift
+          dataset: {anomaly-scores-dataset}
+          threshold:
+            max_distribution_change_percent: 15
+            monitoring_window_hours: 24
+          severity: high
+          alert:
+            channel: slack
+            escalation: ml-engineering
+
+  # ===== METRIC COVERAGE =====
+  - id: obs-pipeline-metrics
+    name: Pipelines Should Expose Metrics
+    description: |
+      Production pipelines should expose operational metrics for monitoring
+      throughput, latency, and errors.
+
+    severity: info
+    tags: [metrics, monitoring]
+
+    selector:
+      type: pipeline
+      conditions:
+        - field: tags
+          not_contains: test
+
+    assertions:
+      - type: related_exists
+        entity_type: observability.metrics
+
+    message: |
+      Pipeline {entity.id} doesn't expose any metrics.
+
+      Impact: Without metrics:
+      - Limited operational visibility
+      - Difficult to debug performance issues
+      - Cannot establish baselines
+
+      Recommendation: Add metrics for your pipeline:
+
+      observability:
+        metrics:
+          - name: records_processed_total
+            dataset: {output-dataset}
+            type: counter
+            description: Total records processed
+
+          - name: processing_latency_seconds
+            dataset: {output-dataset}
+            type: histogram
+            description: End-to-end processing latency
+
+          - name: pipeline_errors_total
+            type: counter
+            description: Total processing errors
+
+config:
+  fail_fast: false
+  max_violations_per_rule: 50
+  suggest_autofixes: true

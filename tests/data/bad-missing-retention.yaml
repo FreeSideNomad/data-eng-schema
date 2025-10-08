@@ -1,0 +1,81 @@
+---
+# BAD: Missing Retention Policy
+# This model should FAIL validation because datasets with PII lack retention policies
+# Governance rule: All datasets with PII must have retention policies
+version: 0.1.0
+status: draft
+last_updated: 2025-10-08
+---
+
+system:
+  id: sys-bad-retention
+  name: Bad Retention Test System
+  description: System with PII datasets but missing retention policies
+  owners:
+    - team: test-team
+      contact: test@example.com
+  domains:
+    - dom-bad-retention
+
+domains:
+  - id: dom-bad-retention
+    name: Bad Retention Domain
+    pipelines:
+      - pip-bad-retention
+
+pipelines:
+  - id: pip-bad-retention
+    name: Bad Retention Pipeline
+    mode: batch
+    schedule:
+      id: sch-bad
+      type: manual
+    stages:
+      - id: stg-bad
+        name: Bad Stage
+        inputs: []
+        outputs:
+          - ds-customer-data
+
+datasets:
+  - id: ds-customer-data
+    name: Customer Data
+    description: Customer data with PII but NO retention policy
+    type: table
+    format: delta
+    location: s3://test/customers/
+    schema:
+      fields:
+        - name: customer_id
+          type: string
+          nullable: false
+        - name: email
+          type: string
+          nullable: false
+          pii: true
+        - name: phone
+          type: string
+          nullable: true
+          pii: true
+        - name: name
+          type: string
+          nullable: false
+          pii: true
+    classification: confidential
+    contains_pii: true
+    pii_fields: [email, phone, name]
+    tags: [pii, customer]
+
+# PROBLEM: No governance section with retention policy for ds-customer-data!
+# Expected: governance.retention must include ds-customer-data with a retention policy
+
+governance:
+  access:
+    - dataset: ds-customer-data
+      tier: confidential
+      roles: [admin]
+  pii_handling:
+    - dataset: ds-customer-data
+      masking: [email, phone, name]
+      masking_method: hash
+  # Missing retention section or retention entry for ds-customer-data

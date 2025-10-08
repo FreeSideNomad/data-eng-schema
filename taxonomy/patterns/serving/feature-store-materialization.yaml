@@ -1,0 +1,664 @@
+---
+uid: pat-feature-store-materialization
+name: Feature Store Materialization
+category: serving
+version: 0.1.0
+status: draft
+maturity: emerging
+owners: [ml-platform-team, data-platform-team]
+last_updated: 2025-10-08
+tags: [ml, feature-engineering, serving, real-time, batch]
+---
+
+# Feature Store Materialization
+
+## Intent
+Pre-compute and serve machine learning features at scale with low latency, ensuring consistency between training and inference while supporting both batch and real-time access patterns.
+
+## Context
+- ML models require consistent features for training and inference
+- Feature computation can be expensive (complex aggregations, joins, transformations)
+- Inference latency requirements range from milliseconds to hours
+- Features may be reused across multiple models
+- Training requires historical point-in-time correct features
+- Real-time serving requires sub-second feature retrieval
+- Feature drift and staleness impact model performance
+- Need to prevent training-serving skew
+
+## Problem
+How do we compute features once, store them efficiently, and serve them with appropriate latency for both model training (batch) and online inference (real-time) while maintaining consistency and avoiding duplication of feature engineering logic?
+
+## Forces
+- **Latency vs. Freshness**: Real-time features are expensive; stale features degrade model performance
+- **Consistency vs. Flexibility**: Strict schemas prevent skew but limit experimentation
+- **Storage vs. Compute**: Materializing all feature combinations is prohibitive
+- **Point-in-Time Correctness**: Training data must not leak future information
+- **Feature Reusability**: Same features needed across models but computed differently
+- **Online vs. Offline**: Different storage optimizations for batch vs. real-time
+
+## Solution
+Implement a feature store that separates feature definition from materialization, supporting multiple serving patterns through a unified interface. Pre-compute features in batch, materialize to both offline (training) and online (serving) stores, and ensure consistency through shared transformation logic.
+
+### Architecture
+
+```yaml
+feature_store_architecture:
+  components:
+    feature_registry:
+      purpose: Central catalog of feature definitions
+      stores: metadata, schemas, lineage, versions
+
+    transformation_engine:
+      purpose: Execute feature computations
+      supports: [spark, pandas, sql, custom_udf]
+
+    offline_store:
+      purpose: Historical features for training
+      technology: [delta_lake, parquet, iceberg]
+      access_pattern: batch, point-in-time joins
+
+    online_store:
+      purpose: Low-latency feature serving
+      technology: [redis, dynamodb, cassandra, bigtable]
+      access_pattern: key-value lookup, <10ms latency
+
+    feature_server:
+      purpose: REST/gRPC API for feature retrieval
+      capabilities: [batch_get, streaming_get, caching]
+
+  data_flow:
+    - raw_data -> transformation_engine -> offline_store (batch)
+    - raw_data -> transformation_engine -> online_store (streaming)
+    - offline_store -> model_training
+    - online_store -> model_inference
+```
+
+### Feature Definition
+
+```python
+from datetime import timedelta
+from feast import Entity, Feature, FeatureView, Field
+from feast.types import Float32, Int64, String
+from feast.data_source import FileSource, PushSource
+
+# Define entity (primary key)
+customer = Entity(
+    name="customer",
+    join_keys=["customer_id"],
+    description="Customer entity"
+)
+
+# Define offline source (batch features)
+customer_stats_source = FileSource(
+    path="s3://features/customer_stats/",
+    timestamp_field="event_timestamp",
+    created_timestamp_column="created_timestamp",
+)
+
+# Define feature view (group of related features)
+customer_stats_fv = FeatureView(
+    name="customer_stats",
+    entities=[customer],
+    ttl=timedelta(days=365),  # Feature freshness requirement
+    schema=[
+        Field(name="total_purchases", dtype=Int64),
+        Field(name="total_spent", dtype=Float32),
+        Field(name="avg_order_value", dtype=Float32),
+        Field(name="days_since_last_purchase", dtype=Int64),
+        Field(name="purchase_frequency", dtype=Float32),
+        Field(name="customer_lifetime_value", dtype=Float32),
+        Field(name="preferred_category", dtype=String),
+    ],
+    source=customer_stats_source,
+    online=True,  # Materialize to online store
+    tags={"team": "growth", "domain": "customer"},
+)
+
+# Define streaming features
+customer_realtime_source = PushSource(
+    name="customer_realtime_push",
+    batch_source=customer_stats_source,
+)
+
+customer_realtime_fv = FeatureView(
+    name="customer_realtime",
+    entities=[customer],
+    ttl=timedelta(hours=1),
+    schema=[
+        Field(name="current_session_duration_sec", dtype=Int64),
+        Field(name="items_in_cart", dtype=Int64),
+        Field(name="pages_viewed", dtype=Int64),
+    ],
+    source=customer_realtime_source,
+    online=True,
+)
+```
+
+### Feature Computation (Batch Materialization)
+
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, sum, avg, count, datediff, current_date, lit
+from pyspark.sql.window import Window
+
+spark = SparkSession.builder.appName("feature-materialization").getOrCreate()
+
+def compute_customer_features(start_date, end_date):
+    """
+    Compute customer behavioral features for training and serving
+    """
+    # Read transaction history
+    transactions = spark.read.table("data_lake.transactions") \
+        .filter(col("transaction_date").between(start_date, end_date))
+
+    # Aggregate features per customer
+    customer_features = transactions.groupBy("customer_id").agg(
+        # Transaction counts
+        count("*").alias("total_purchases"),
+        count("transaction_id").alias("transaction_count"),
+
+        # Revenue features
+        sum("amount").alias("total_spent"),
+        avg("amount").alias("avg_order_value"),
+        max("amount").alias("max_order_value"),
+
+        # Recency
+        max("transaction_date").alias("last_purchase_date"),
+
+        # Category preferences
+        mode("product_category").alias("preferred_category"),
+    )
+
+    # Calculate derived features
+    customer_features = customer_features.withColumn(
+        "days_since_last_purchase",
+        datediff(current_date(), col("last_purchase_date"))
+    ).withColumn(
+        "purchase_frequency",
+        col("total_purchases") / (col("days_since_last_purchase") + 1)
+    )
+
+    # Calculate customer lifetime value (simple model)
+    customer_features = customer_features.withColumn(
+        "customer_lifetime_value",
+        col("avg_order_value") * col("purchase_frequency") * lit(365)
+    )
+
+    # Add metadata
+    customer_features = customer_features.withColumn(
+        "event_timestamp", current_date()
+    ).withColumn(
+        "created_timestamp", current_timestamp()
+    )
+
+    return customer_features
+
+# Execute feature computation
+features = compute_customer_features("2024-01-01", "2025-10-08")
+
+# Write to offline store (Delta Lake)
+features.write \
+    .format("delta") \
+    .mode("overwrite") \
+    .option("mergeSchema", "true") \
+    .partitionBy("event_timestamp") \
+    .save("s3://features/customer_stats/")
+```
+
+### Online Store Materialization
+
+```python
+import redis
+import json
+from datetime import datetime
+
+class FeatureOnlineStore:
+    """
+    Materialize features to online store for low-latency serving
+    """
+    def __init__(self, redis_host, redis_port):
+        self.redis_client = redis.Redis(
+            host=redis_host,
+            port=redis_port,
+            decode_responses=True
+        )
+
+    def materialize_features(self, feature_df, entity_key, ttl_seconds=86400):
+        """
+        Write features from batch to online store
+        """
+        pipe = self.redis_client.pipeline()
+
+        for row in feature_df.collect():
+            entity_id = row[entity_key]
+            feature_key = f"customer_stats:{entity_id}"
+
+            # Serialize features as JSON
+            features = {
+                "total_purchases": row["total_purchases"],
+                "total_spent": float(row["total_spent"]),
+                "avg_order_value": float(row["avg_order_value"]),
+                "days_since_last_purchase": row["days_since_last_purchase"],
+                "purchase_frequency": float(row["purchase_frequency"]),
+                "customer_lifetime_value": float(row["customer_lifetime_value"]),
+                "preferred_category": row["preferred_category"],
+                "_timestamp": datetime.now().isoformat()
+            }
+
+            # Write to Redis with TTL
+            pipe.setex(
+                feature_key,
+                ttl_seconds,
+                json.dumps(features)
+            )
+
+        # Execute batch write
+        pipe.execute()
+        print(f"Materialized {feature_df.count()} entities to online store")
+
+    def get_features(self, entity_ids, feature_names=None):
+        """
+        Retrieve features for online inference
+        """
+        pipe = self.redis_client.pipeline()
+
+        for entity_id in entity_ids:
+            feature_key = f"customer_stats:{entity_id}"
+            pipe.get(feature_key)
+
+        results = pipe.execute()
+
+        features = []
+        for entity_id, result in zip(entity_ids, results):
+            if result:
+                feature_dict = json.loads(result)
+                if feature_names:
+                    feature_dict = {k: v for k, v in feature_dict.items() if k in feature_names}
+                features.append(feature_dict)
+            else:
+                features.append(None)  # Feature not found
+
+        return features
+
+# Usage
+online_store = FeatureOnlineStore("redis.example.com", 6379)
+online_store.materialize_features(features, entity_key="customer_id", ttl_seconds=86400)
+
+# Get features for inference
+customer_features = online_store.get_features(
+    entity_ids=["CUST-123", "CUST-456"],
+    feature_names=["total_purchases", "avg_order_value", "customer_lifetime_value"]
+)
+```
+
+### Point-in-Time Join for Training
+
+```python
+from feast import FeatureStore
+import pandas as pd
+from datetime import datetime
+
+# Initialize feature store
+store = FeatureStore(repo_path="feature_repo/")
+
+def get_training_features(entity_df):
+    """
+    Retrieve point-in-time correct features for training
+    Ensures no data leakage from future events
+    """
+    # entity_df must have: entity_id (customer_id) and event_timestamp
+    training_df = pd.DataFrame({
+        "customer_id": ["CUST-001", "CUST-002", "CUST-003"],
+        "event_timestamp": [
+            datetime(2025, 1, 15),
+            datetime(2025, 2, 20),
+            datetime(2025, 3, 10),
+        ],
+        "label": [1, 0, 1]  # Target variable (e.g., will_purchase)
+    })
+
+    # Point-in-time join: retrieves features as they existed at event_timestamp
+    training_features = store.get_historical_features(
+        entity_df=training_df,
+        features=[
+            "customer_stats:total_purchases",
+            "customer_stats:total_spent",
+            "customer_stats:avg_order_value",
+            "customer_stats:days_since_last_purchase",
+            "customer_stats:customer_lifetime_value",
+            "customer_realtime:items_in_cart",
+        ],
+    ).to_df()
+
+    return training_features
+
+# Get training dataset
+training_data = get_training_features(entity_df=training_df)
+print(training_data.head())
+```
+
+### Real-Time Feature Serving
+
+```python
+from feast import FeatureStore
+from flask import Flask, request, jsonify
+
+app = Flask(__name__)
+store = FeatureStore(repo_path="feature_repo/")
+
+@app.route('/predict', methods=['POST'])
+def predict():
+    """
+    Serve features for real-time model inference
+    """
+    data = request.json
+    customer_id = data.get("customer_id")
+
+    # Get online features
+    features = store.get_online_features(
+        features=[
+            "customer_stats:total_purchases",
+            "customer_stats:avg_order_value",
+            "customer_stats:customer_lifetime_value",
+            "customer_realtime:items_in_cart",
+            "customer_realtime:current_session_duration_sec",
+        ],
+        entity_rows=[{"customer_id": customer_id}],
+    ).to_dict()
+
+    # Convert to format expected by model
+    feature_vector = [
+        features["total_purchases"][0],
+        features["avg_order_value"][0],
+        features["customer_lifetime_value"][0],
+        features["items_in_cart"][0],
+        features["current_session_duration_sec"][0],
+    ]
+
+    # Mock model prediction
+    prediction = model.predict([feature_vector])[0]
+
+    return jsonify({
+        "customer_id": customer_id,
+        "prediction": float(prediction),
+        "features_used": features
+    })
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000)
+```
+
+### Streaming Feature Updates
+
+```python
+from kafka import KafkaConsumer
+import json
+
+def stream_feature_updates():
+    """
+    Update online features in real-time from streaming events
+    """
+    consumer = KafkaConsumer(
+        'customer_events',
+        bootstrap_servers=['localhost:9092'],
+        value_deserializer=lambda m: json.loads(m.decode('utf-8'))
+    )
+
+    online_store = FeatureOnlineStore("redis.example.com", 6379)
+
+    for message in consumer:
+        event = message.value
+
+        # Calculate real-time features from event
+        customer_id = event["customer_id"]
+        event_type = event["event_type"]
+
+        if event_type == "page_view":
+            # Increment page view counter
+            feature_key = f"customer_realtime:{customer_id}"
+            online_store.redis_client.hincrby(feature_key, "pages_viewed", 1)
+
+        elif event_type == "add_to_cart":
+            # Update cart items
+            feature_key = f"customer_realtime:{customer_id}"
+            online_store.redis_client.hset(
+                feature_key,
+                "items_in_cart",
+                event["cart_item_count"]
+            )
+
+        elif event_type == "session_start":
+            # Initialize session features
+            feature_key = f"customer_realtime:{customer_id}"
+            online_store.redis_client.hset(
+                feature_key,
+                mapping={
+                    "current_session_duration_sec": 0,
+                    "pages_viewed": 0,
+                    "items_in_cart": 0,
+                    "_session_start": event["timestamp"]
+                }
+            )
+            online_store.redis_client.expire(feature_key, 3600)  # 1 hour TTL
+
+# Run streaming feature updater
+stream_feature_updates()
+```
+
+### Feature Monitoring
+
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, stddev, mean, min, max, count, countDistinct
+
+def monitor_feature_quality(feature_table):
+    """
+    Calculate feature statistics for monitoring drift and quality
+    """
+    spark = SparkSession.builder.getOrCreate()
+    features = spark.read.table(feature_table)
+
+    stats = features.select(
+        count("*").alias("total_records"),
+        countDistinct("customer_id").alias("unique_customers"),
+
+        # Stats for total_spent
+        mean("total_spent").alias("total_spent_mean"),
+        stddev("total_spent").alias("total_spent_stddev"),
+        min("total_spent").alias("total_spent_min"),
+        max("total_spent").alias("total_spent_max"),
+
+        # Stats for avg_order_value
+        mean("avg_order_value").alias("avg_order_value_mean"),
+        stddev("avg_order_value").alias("avg_order_value_stddev"),
+
+        # Null counts
+        count(when(col("total_spent").isNull(), 1)).alias("total_spent_nulls"),
+        count(when(col("customer_lifetime_value").isNull(), 1)).alias("clv_nulls"),
+    )
+
+    return stats.collect()[0]
+
+def detect_feature_drift(current_stats, baseline_stats, threshold=0.1):
+    """
+    Detect if features have drifted from baseline
+    """
+    drift_detected = []
+
+    # Check mean drift
+    if abs(current_stats.total_spent_mean - baseline_stats.total_spent_mean) / baseline_stats.total_spent_mean > threshold:
+        drift_detected.append("total_spent_mean")
+
+    if abs(current_stats.avg_order_value_mean - baseline_stats.avg_order_value_mean) / baseline_stats.avg_order_value_mean > threshold:
+        drift_detected.append("avg_order_value_mean")
+
+    return drift_detected
+
+# Monitor features
+current_stats = monitor_feature_quality("features.customer_stats")
+drift = detect_feature_drift(current_stats, baseline_stats, threshold=0.15)
+
+if drift:
+    print(f"Feature drift detected: {drift}")
+    # Trigger alerts, retraining, etc.
+```
+
+## Structure
+
+### Component Layers
+
+1. **Feature Definition Layer**
+   - Schema registry
+   - Feature metadata (owner, description, SLA)
+   - Transformation logic (SQL, Python, custom UDFs)
+   - Version control
+
+2. **Computation Layer**
+   - Batch feature pipelines (Spark, dbt)
+   - Stream processing (Kafka, Flink)
+   - Feature validation and quality checks
+
+3. **Storage Layer**
+   - Offline store: Delta Lake, Iceberg (historical features)
+   - Online store: Redis, DynamoDB (low-latency serving)
+   - Feature registry: PostgreSQL (metadata)
+
+4. **Serving Layer**
+   - Feature server (REST/gRPC API)
+   - Batch retrieval (training)
+   - Online retrieval (inference)
+   - Caching layer
+
+5. **Governance Layer**
+   - Access control (RBAC)
+   - Lineage tracking
+   - Feature monitoring
+   - Drift detection
+
+## Consequences
+
+### Benefits
+- **Consistency**: Same features for training and inference (eliminates skew)
+- **Reusability**: Features shared across models, teams
+- **Performance**: Pre-computed features enable low-latency inference (<10ms)
+- **Developer Productivity**: Define once, use everywhere
+- **Point-in-Time Correctness**: Prevents data leakage in training
+- **Monitoring**: Centralized feature quality and drift detection
+- **Governance**: Centralized access control, lineage, versioning
+
+### Drawbacks
+- **Infrastructure Complexity**: Requires both offline and online stores
+- **Storage Costs**: Duplicated features across offline/online stores
+- **Operational Overhead**: Pipeline orchestration, monitoring, alerting
+- **Latency Trade-offs**: Batch materialization introduces staleness
+- **Learning Curve**: Teams must adopt new feature development workflow
+
+## Applicability
+
+### Use When
+- Multiple ML models share features
+- Real-time model serving required (<100ms latency)
+- Point-in-time correctness critical for training
+- Training-serving skew is a problem
+- Need feature versioning and governance
+- Teams want to avoid duplicate feature engineering
+
+### Avoid When
+- Single model with unique features (overhead not justified)
+- All models are batch-only (no online serving)
+- Features change too rapidly for materialization
+- Small-scale ML workloads (simpler solutions sufficient)
+- Extremely high cardinality entities (online storage prohibitive)
+
+## Tradeoffs
+
+| Dimension | Feature Store | On-Demand Computation | Embedded Features |
+|-----------|---------------|----------------------|-------------------|
+| Inference Latency | Low (<10ms) | High (100ms-10s) | Low |
+| Storage Cost | High | Low | Medium |
+| Consistency | High | Medium | Low |
+| Flexibility | Medium | High | Low |
+| Operational Complexity | High | Low | Medium |
+| Feature Reuse | High | Low | None |
+
+## Required Traits
+- Versioned feature definitions
+- Point-in-time correct joins for training
+- Monitoring and alerting for feature quality
+- Separate offline (training) and online (serving) paths
+- Feature schema validation
+
+## Must Have Checks
+
+```yaml
+checks:
+  - id: chk-feature-schema-valid
+    type: validation
+    description: Feature schema must be valid and versioned
+    severity: error
+
+  - id: chk-feature-freshness
+    type: freshness
+    description: Online features must be refreshed within SLA
+    severity: error
+    threshold: 1h
+
+  - id: chk-feature-null-rate
+    type: quality
+    description: Null rate in features should not exceed threshold
+    severity: warning
+    threshold: 5%
+
+  - id: chk-feature-drift
+    type: monitoring
+    description: Feature distribution drift from baseline
+    severity: warning
+    threshold: 15%
+
+  - id: chk-online-offline-parity
+    type: validation
+    description: Online and offline features should match for same entity/timestamp
+    severity: error
+```
+
+## Metrics to Watch
+- `feature_serving_latency_p99` (histogram) - Online feature retrieval latency
+- `feature_materialization_lag_seconds` (gauge) - Lag between source and materialized features
+- `feature_null_rate` (gauge) - Percentage of null values per feature
+- `feature_drift_score` (gauge) - Statistical measure of distribution drift
+- `online_store_hit_rate` (gauge) - Cache hit rate for online features
+- `feature_pipeline_success_rate` (gauge) - Success rate of feature computation jobs
+- `training_serving_skew` (gauge) - Difference in feature values between training and serving
+
+## Known Uses
+
+- **E-commerce Recommendation**: User and product features for real-time recommendations
+  - Outcome: Reduced inference latency from 500ms to 15ms, improved recommendation relevance
+
+- **Fraud Detection**: Transaction and user behavioral features
+  - Outcome: Point-in-time correctness eliminated label leakage, improved model AUC from 0.82 to 0.91
+
+- **Personalization Engine**: Customer 360 features across web, mobile, email
+  - Outcome: Feature reuse across 15 models, reduced engineering time by 60%
+
+## Related Patterns
+- **Complements**: `pat-dimensional-modeling`, `pat-cqrs-read-model`
+- **Requires**: `pat-idempotent`, `pat-schema-enforcement`
+- **Alternative**: `pat-on-demand-feature-computation`
+- **Feeds**: ML training pipelines, real-time inference services
+
+## References
+- title: "Feature Store for Machine Learning"
+  author: "Mike Del Balso (Tecton)"
+  year: 2020
+  url: "https://www.tecton.ai/blog/what-is-a-feature-store/"
+  relevance: "Introduction to feature store architecture and benefits."
+
+- title: "Feast: Open-Source Feature Store"
+  url: "https://feast.dev/"
+  relevance: "Popular open-source feature store implementation."
+
+- title: "Machine Learning Design Patterns"
+  author: "Valliappa Lakshmanan, Sara Robinson, Michael Munn"
+  year: 2020
+  relevance: "Chapter on feature engineering and serving patterns."

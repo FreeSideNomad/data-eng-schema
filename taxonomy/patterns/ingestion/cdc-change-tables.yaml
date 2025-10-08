@@ -1,0 +1,200 @@
+---
+uid: pat-cdc-change-tables
+name: Trigger-Based CDC with Change Tables
+category: ingestion
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Capture database changes using database triggers that write to dedicated change tables, enabling CDC without transaction log access or specialized connectors.
+
+context: |
+  Applications need to replicate database changes to downstream systems (data warehouses, analytics, search indexes), but transaction log access is unavailable (cloud RDS restrictions, legacy databases, DBA policies). Trigger-based CDC provides a pure SQL solution that works across most relational databases without special permissions or external tools.
+
+problem: |
+  Log-based CDC requires privileged access to transaction logs which may be restricted in managed database services or locked down by DBAs. Querying production tables directly for changes adds load and misses deletes. Need a CDC approach that works with standard database permissions and doesn't require specialized connectors.
+
+forces:
+  - Transaction log access unavailable or prohibited.
+  - Must capture inserts, updates, and deletes.
+  - Cannot add significant latency to source transactions.
+  - Source database schema may change over time.
+  - Change tables must be efficiently queryable for incremental extraction.
+  - Storage overhead for change tables must be manageable.
+
+solution: |
+  Use database triggers to automatically capture changes to shadow tables:
+
+  **Implementation**:
+  - Create change/audit table mirroring source table structure + metadata columns.
+  - Add triggers (INSERT, UPDATE, DELETE) on source table.
+  - Triggers write full row snapshot to change table with operation type and timestamp.
+  - External polling job queries change table incrementally using sequence/timestamp.
+  - Processed changes are archived or deleted from change table.
+
+  **Change Table Schema**:
+  ```sql
+  CREATE TABLE customers_changes (
+    change_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    operation_type VARCHAR(10),  -- 'INSERT', 'UPDATE', 'DELETE'
+    change_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    -- Original table columns (all of them)
+    customer_id INT,
+    name VARCHAR(100),
+    email VARCHAR(100),
+    -- Optional: before-image for updates
+    old_name VARCHAR(100),
+    old_email VARCHAR(100)
+  );
+
+  CREATE INDEX idx_change_id ON customers_changes(change_id);
+  CREATE INDEX idx_change_timestamp ON customers_changes(change_timestamp);
+  ```
+
+  **Trigger Example**:
+  ```sql
+  CREATE TRIGGER customers_audit_trigger
+  AFTER INSERT OR UPDATE OR DELETE ON customers
+  FOR EACH ROW
+  EXECUTE FUNCTION audit_customers();
+
+  CREATE FUNCTION audit_customers() RETURNS TRIGGER AS $$
+  BEGIN
+    IF (TG_OP = 'DELETE') THEN
+      INSERT INTO customers_changes (operation_type, customer_id, name, email)
+      VALUES ('DELETE', OLD.customer_id, OLD.name, OLD.email);
+      RETURN OLD;
+    ELSIF (TG_OP = 'UPDATE') THEN
+      INSERT INTO customers_changes (operation_type, customer_id, name, email, old_name, old_email)
+      VALUES ('UPDATE', NEW.customer_id, NEW.name, NEW.email, OLD.name, OLD.email);
+      RETURN NEW;
+    ELSIF (TG_OP = 'INSERT') THEN
+      INSERT INTO customers_changes (operation_type, customer_id, name, email)
+      VALUES ('INSERT', NEW.customer_id, NEW.name, NEW.email);
+      RETURN NEW;
+    END IF;
+  END;
+  $$ LANGUAGE plpgsql;
+  ```
+
+  **Extraction Pattern**:
+  - Query: `SELECT * FROM customers_changes WHERE change_id > last_processed_id ORDER BY change_id LIMIT 1000`
+  - Process batch and update watermark.
+  - Archive/delete processed changes periodically.
+
+structure:
+  - Source Table: Production table with business data
+  - Triggers: INSERT/UPDATE/DELETE triggers
+  - Change Table: Audit/shadow table capturing all changes
+  - Polling Job: Scheduled or continuous extraction process
+  - Watermark Store: Tracks last processed change_id or timestamp
+  - Archive Job: Periodically prunes old changes
+  - Target: Data lake, warehouse, or downstream system
+
+consequences:
+  benefits:
+    - Works without transaction log access (pure SQL solution).
+    - Available on all major databases (PostgreSQL, MySQL, SQL Server, Oracle).
+    - Full control over change table schema and retention.
+    - Can capture before/after values for updates.
+    - Simpler setup than log-based CDC connectors.
+    - Standard database permissions sufficient.
+  drawbacks:
+    - Adds latency to source transactions (trigger execution overhead).
+    - Increases storage requirements (change tables grow continuously).
+    - Schema changes require trigger updates.
+    - Higher write load on source database.
+    - Change table pruning required to manage growth.
+    - May impact transaction throughput at high volumes.
+    - Trigger failures can break source transactions.
+
+applicability:
+  use_when:
+    - Transaction log access unavailable (managed databases, DBA restrictions).
+    - Moderate transaction volumes (< 10K writes/sec per table).
+    - Need to capture before/after values for audit.
+    - Team familiar with SQL but not CDC connectors.
+    - Full control over change tracking logic required.
+  avoid_when:
+    - Very high transaction volumes (triggers add unacceptable latency).
+    - Log-based CDC available and permitted (it's more efficient).
+    - Source database cannot afford write overhead.
+    - Multiple tables need CDC (trigger management complexity scales poorly).
+
+tradeoffs:
+  - latency: Medium (trigger overhead + poll interval)
+  - source_impact: Medium to high (trigger execution + change table writes)
+  - complexity: Medium (trigger setup, change table management)
+  - operational_overhead: Medium (schema sync, pruning, monitoring)
+  - storage_cost: Medium (change tables require space)
+
+required_traits:
+  - pat-idempotent
+  - pat-watermarking
+
+must_have_checks:
+  - chk-trigger-health
+  - chk-change-table-growth
+  - chk-extraction-lag
+  - chk-trigger-failure-rate
+  - chk-schema-drift-detection
+
+metrics_to_watch:
+  - change_table_row_count
+  - change_table_size_gb
+  - trigger_execution_time_ms
+  - extraction_lag_seconds
+  - changes_per_second
+  - trigger_error_count
+  - pruning_job_duration
+
+known_uses:
+  - context: Healthcare application replicating patient records from AWS RDS PostgreSQL to Snowflake for analytics.
+    outcome: Used triggers on 20 core tables; achieved 5-minute extraction frequency; managed change table growth with daily archival to S3; acceptable 10ms trigger overhead.
+
+  - context: E-commerce platform capturing order changes from legacy Oracle database without log access.
+    outcome: Implemented before/after triggers for audit compliance; extracted changes hourly; change tables provided detailed audit trail for regulatory requirements.
+
+  - context: Financial services firm syncing customer data from on-premise SQL Server to cloud data lake.
+    outcome: Triggers on 50 tables; micro-batch extraction every 15 minutes; automated change table pruning after successful extraction; supported schema evolution with trigger versioning.
+
+  - context: SaaS application replicating subscription changes from MySQL to Elasticsearch for search.
+    outcome: Created change tables with 7-day retention; polling job extracted changes every 2 minutes; indexed by change_id for efficient incremental queries; trigger overhead <5ms acceptable.
+
+related_patterns:
+  - uid: pat-cdc-log-based
+    relationship: alternative
+  - uid: pat-outbox-cdc
+    relationship: alternative
+  - uid: pat-watermarking
+    relationship: requires
+  - uid: pat-idempotent
+    relationship: requires
+  - uid: pat-schema-enforcement
+    relationship: complements
+  - uid: pat-temporal-table
+    relationship: similar_to
+
+references:
+  - title: "SQL Server Change Tracking"
+    url: "https://learn.microsoft.com/en-us/sql/relational-databases/track-changes/about-change-tracking-sql-server"
+    relevance: "Microsoft's built-in trigger-based change tracking implementation."
+
+  - title: "PostgreSQL Triggers Documentation"
+    url: "https://www.postgresql.org/docs/current/trigger-definition.html"
+    relevance: "Comprehensive guide to trigger creation and management in PostgreSQL."
+
+  - title: "Oracle Flashback Data Archive"
+    url: "https://docs.oracle.com/en/database/oracle/oracle-database/19/adfns/flashback.html"
+    relevance: "Oracle's built-in change tracking using triggers and history tables."
+
+  - title: "Temporal Tables in SQL:2011"
+    url: "https://www.marklogic.com/blog/bitemporal/"
+    relevance: "Standard approach to capturing change history using system-versioned tables."
+
+  - title: "Database Reliability Engineering"
+    author: "Laine Campbell & Charity Majors"
+    year: 2017
+    url: "https://www.oreilly.com/library/view/database-reliability-engineering/9781491925935/"
+    relevance: "Chapter on change data capture discusses trade-offs between trigger-based and log-based approaches."

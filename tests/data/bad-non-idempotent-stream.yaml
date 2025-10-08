@@ -1,0 +1,70 @@
+---
+# BAD: Streaming Pipeline Without Idempotency
+# This model should FAIL validation because streaming pipelines must be idempotent
+# Reliability rule: All streaming pipelines must use idempotent patterns
+version: 0.1.0
+status: draft
+last_updated: 2025-10-08
+---
+
+system:
+  id: sys-bad-stream
+  name: Bad Streaming Test System
+  description: Streaming system without idempotency guarantees
+  owners:
+    - team: test-team
+      contact: test@example.com
+  domains:
+    - dom-bad-stream
+
+domains:
+  - id: dom-bad-stream
+    name: Bad Streaming Domain
+    pipelines:
+      - pip-bad-stream
+
+pipelines:
+  - id: pip-bad-stream
+    name: Bad Streaming Pipeline
+    description: Streaming pipeline WITHOUT idempotent pattern
+    mode: streaming
+    schedule:
+      id: sch-stream
+      type: continuous
+      triggers:
+        - type: message
+          source: kafka
+    # PROBLEM: No 'idempotent' in traits and stages don't use pat-idempotent
+    traits: [real-time]
+    stages:
+      - id: stg-stream-ingest
+        name: Stream Ingest
+        description: Ingest from Kafka without idempotency guarantees
+        # PROBLEM: Missing pat-idempotent in uses_patterns
+        uses_patterns:
+          - pat-event-streaming
+        inputs: []
+        outputs:
+          - ds-events-stream
+        transforms:
+          - id: trf-consume
+            type: custom
+            description: Consume events without deduplication
+            config:
+              source: kafka
+
+datasets:
+  - id: ds-events-stream
+    name: Events Stream
+    description: Event stream without deduplication
+    type: stream
+    format: json
+    location: kafka://events
+    classification: internal
+    contains_pii: false
+    tags: [streaming]
+
+# Expected: Pipeline should either:
+# 1. Have 'idempotent' in traits, OR
+# 2. Have stages using pat-idempotent, OR
+# 3. Have deduplication transforms

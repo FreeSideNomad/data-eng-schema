@@ -1,0 +1,857 @@
+---
+uid: pat-storage-tiering
+name: Storage Tiering (Hot/Warm/Cold)
+category: cost
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [cost-optimization, storage, lifecycle, archival, object-storage]
+---
+
+# Storage Tiering (Hot/Warm/Cold)
+
+## Intent
+Automatically move data between storage tiers based on access patterns to optimize storage costs while maintaining appropriate performance for each data lifecycle stage.
+
+## Context
+- Cloud storage offers multiple tiers with different cost/performance characteristics
+- Data access patterns typically follow power law: recent data accessed frequently, older data rarely
+- Storage costs compound over time as data volumes grow
+- Different use cases have different latency requirements
+- Regulatory requirements may mandate long-term retention
+- AWS S3: Standard → IA → Glacier → Deep Archive (90% cost reduction)
+- Azure: Hot → Cool → Archive (up to 95% cost reduction)
+- GCP: Standard → Nearline → Coldline → Archive (up to 90% cost reduction)
+
+## Problem
+How do we minimize storage costs for large volumes of data with varying access patterns while ensuring data remains available within acceptable latency constraints?
+
+## Forces
+- **Cost vs. Performance**: Cheaper storage tiers have higher access latency and retrieval costs
+- **Access Patterns**: Predictable (time-based) vs. unpredictable access patterns
+- **Retrieval Latency**: Hot (ms) → Warm (ms-seconds) → Cold (minutes-hours)
+- **Minimum Storage Duration**: Some tiers require minimum retention (e.g., 30/90/180 days)
+- **Retrieval Costs**: Cold tiers charge per-GB retrieval fees
+- **Compliance**: Legal hold and retention policies may prevent tiering
+- **Data Discovery**: Older data may be needed for backfill or analysis
+
+## Solution
+Implement automated storage lifecycle policies that transition data through progressively cheaper storage tiers based on age, access frequency, or business rules.
+
+### Tiering Strategy
+
+**1. Time-Based Tiering**
+```yaml
+storage_tiering:
+  strategy: time_based
+  tiers:
+    - name: hot
+      storage_class: STANDARD
+      duration_days: 30
+      use_case: recent transactions, active analytics
+      cost_per_gb_month: 0.023
+      retrieval_latency: milliseconds
+
+    - name: warm
+      storage_class: STANDARD_IA  # Infrequent Access
+      duration_days: 90
+      use_case: monthly reports, compliance queries
+      cost_per_gb_month: 0.0125
+      retrieval_latency: milliseconds
+      min_storage_days: 30
+
+    - name: cold
+      storage_class: GLACIER_FLEXIBLE_RETRIEVAL
+      duration_days: 365
+      use_case: annual audits, historical analysis
+      cost_per_gb_month: 0.004
+      retrieval_latency: minutes-to-hours
+      min_storage_days: 90
+
+    - name: archive
+      storage_class: GLACIER_DEEP_ARCHIVE
+      duration_days: 2555  # 7 years
+      use_case: regulatory archive, disaster recovery
+      cost_per_gb_month: 0.00099
+      retrieval_latency: 12-48-hours
+      min_storage_days: 180
+
+  lifecycle_rules:
+    - id: tier-transaction-data
+      prefix: silver/transactions/
+      enabled: true
+      transitions:
+        - days: 30
+          storage_class: STANDARD_IA
+        - days: 120
+          storage_class: GLACIER_FLEXIBLE_RETRIEVAL
+        - days: 730
+          storage_class: GLACIER_DEEP_ARCHIVE
+      expiration_days: 2555  # Delete after 7 years
+
+    - id: tier-log-data
+      prefix: bronze/logs/
+      enabled: true
+      transitions:
+        - days: 7
+          storage_class: STANDARD_IA
+        - days: 30
+          storage_class: GLACIER_FLEXIBLE_RETRIEVAL
+      expiration_days: 90
+```
+
+**2. Access-Pattern-Based Tiering**
+```yaml
+storage_tiering:
+  strategy: intelligent_tiering
+
+  # AWS S3 Intelligent-Tiering
+  intelligent_tiering:
+    enabled: true
+    auto_transition: true
+    archive_configuration:
+      archive_access_tier_days: 90  # Move to Archive Access tier
+      deep_archive_access_tier_days: 180  # Move to Deep Archive Access tier
+
+  # Custom access tracking
+  access_tracking:
+    enabled: true
+    tracking_window_days: 30
+    metrics:
+      - last_accessed_date
+      - access_frequency
+      - retrieval_count
+
+  tiering_rules:
+    - name: intelligent-analytics
+      dataset: analytics/*
+      decision_criteria:
+        - if: access_count == 0 AND days_since_creation > 90
+          then: transition_to(GLACIER_FLEXIBLE_RETRIEVAL)
+        - if: access_count > 10 AND current_tier == GLACIER
+          then: restore_to(STANDARD)
+        - if: access_count == 0 AND days_since_creation > 365
+          then: transition_to(GLACIER_DEEP_ARCHIVE)
+```
+
+**3. Partition-Level Tiering**
+```yaml
+storage_tiering:
+  strategy: partition_based
+
+  tables:
+    - name: fact_orders
+      location: s3://data-lake/gold/fact_orders/
+      partitioning: [year, month, day]
+
+      partition_lifecycle:
+        - partition_pattern: "year=*/month=*/day=*"
+          age_calculation: from_partition_key  # Use partition values
+
+          tiers:
+            - age_days: 0-30
+              storage_class: STANDARD
+              metadata_tier: hot
+
+            - age_days: 31-90
+              storage_class: STANDARD_IA
+              metadata_tier: warm
+              file_format: parquet  # Keep format
+
+            - age_days: 91-365
+              storage_class: GLACIER_FLEXIBLE_RETRIEVAL
+              metadata_tier: cold
+              file_format: parquet_compressed  # Re-compress
+
+            - age_days: 366+
+              storage_class: GLACIER_DEEP_ARCHIVE
+              metadata_tier: archive
+              file_format: parquet_compressed
+              catalog_retention: metadata_only  # Keep metadata, archive files
+
+  # Glue/Hive Metastore updates
+  metadata_sync:
+    enabled: true
+    tag_tier_in_catalog: true
+    partition_properties:
+      - storage_tier
+      - storage_class
+      - last_access_timestamp
+```
+
+## Structure
+
+### AWS S3 Lifecycle Configuration
+```yaml
+aws_s3_lifecycle:
+  bucket: data-lake-production
+
+  lifecycle_policies:
+    - id: bronze-layer-tiering
+      filter:
+        prefix: bronze/
+        tags:
+          - key: DataLayer
+            value: bronze
+
+      transitions:
+        - days: 7
+          storage_class: STANDARD_IA
+        - days: 30
+          storage_class: GLACIER_IR  # Instant Retrieval
+        - days: 90
+          storage_class: GLACIER_FLEXIBLE_RETRIEVAL
+
+      expiration:
+        days: 365
+
+      noncurrent_version_transitions:
+        - noncurrent_days: 30
+          storage_class: GLACIER_FLEXIBLE_RETRIEVAL
+
+      noncurrent_version_expiration:
+        noncurrent_days: 90
+
+    - id: silver-layer-tiering
+      filter:
+        prefix: silver/
+
+      transitions:
+        - days: 30
+          storage_class: INTELLIGENT_TIERING
+
+      abort_incomplete_multipart_upload:
+        days_after_initiation: 7
+
+    - id: gold-layer-long-term
+      filter:
+        prefix: gold/
+        tags:
+          - key: RetentionPolicy
+            value: long-term
+
+      transitions:
+        - days: 90
+          storage_class: STANDARD_IA
+        - days: 730
+          storage_class: GLACIER_DEEP_ARCHIVE
+
+      expiration:
+        days: 2555  # 7 years
+
+# Terraform implementation
+terraform:
+  resource:
+    aws_s3_bucket_lifecycle_configuration:
+      data_lake_lifecycle:
+        bucket: aws_s3_bucket.data_lake.id
+
+        rule:
+          - id: "archive-old-data"
+            status: "Enabled"
+
+            filter:
+              prefix: "gold/"
+
+            transition:
+              - days: 30
+                storage_class: "STANDARD_IA"
+              - days: 90
+                storage_class: "GLACIER_FLEXIBLE_RETRIEVAL"
+              - days: 365
+                storage_class: "GLACIER_DEEP_ARCHIVE"
+
+            expiration:
+              days: 2555
+```
+
+### Azure Blob Storage Lifecycle Management
+```yaml
+azure_blob_lifecycle:
+  storage_account: datalakeprod
+
+  lifecycle_rules:
+    - name: tier-bronze-data
+      enabled: true
+      type: Lifecycle
+
+      definition:
+        filters:
+          blob_types: [blockBlob]
+          prefix_match: [bronze/]
+
+        actions:
+          base_blob:
+            tier_to_cool:
+              days_after_modification_greater_than: 7
+            tier_to_archive:
+              days_after_modification_greater_than: 30
+            delete:
+              days_after_modification_greater_than: 90
+
+          snapshot:
+            tier_to_archive:
+              days_after_creation_greater_than: 30
+            delete:
+              days_after_creation_greater_than: 90
+
+    - name: tier-gold-data
+      enabled: true
+
+      definition:
+        filters:
+          blob_types: [blockBlob]
+          prefix_match: [gold/]
+
+        actions:
+          base_blob:
+            tier_to_cool:
+              days_after_modification_greater_than: 30
+            tier_to_archive:
+              days_after_modification_greater_than: 365
+            tier_to_cool:
+              days_after_last_access_time_greater_than: 60
+              enable_auto_tier_to_hot_from_cool: true
+
+# ARM Template
+arm_template:
+  type: Microsoft.Storage/storageAccounts/managementPolicies
+  api_version: "2023-01-01"
+  name: "[concat(parameters('storageAccountName'), '/default')]"
+
+  properties:
+    policy:
+      rules:
+        - name: archive-policy
+          enabled: true
+          type: Lifecycle
+          definition:
+            filters:
+              blobTypes: [blockBlob]
+              prefixMatch: [gold/fact_orders/]
+            actions:
+              baseBlob:
+                tierToCool:
+                  daysAfterModificationGreaterThan: 30
+                tierToArchive:
+                  daysAfterModificationGreaterThan: 90
+```
+
+### GCP Cloud Storage Lifecycle
+```yaml
+gcp_storage_lifecycle:
+  bucket: data-lake-production
+
+  lifecycle_rules:
+    - action:
+        type: SetStorageClass
+        storage_class: NEARLINE
+      condition:
+        age_days: 30
+        matches_prefix: [bronze/, silver/]
+
+    - action:
+        type: SetStorageClass
+        storage_class: COLDLINE
+      condition:
+        age_days: 90
+        matches_prefix: [bronze/, silver/]
+
+    - action:
+        type: SetStorageClass
+        storage_class: ARCHIVE
+      condition:
+        age_days: 365
+
+    - action:
+        type: Delete
+      condition:
+        age_days: 2555
+        matches_prefix: [bronze/logs/]
+
+    - action:
+        type: Delete
+      condition:
+        is_live: false
+        num_newer_versions: 3
+
+# Terraform
+terraform:
+  resource:
+    google_storage_bucket:
+      data_lake:
+        name: "data-lake-production"
+        location: "US"
+
+        lifecycle_rule:
+          - action:
+              type: "SetStorageClass"
+              storage_class: "NEARLINE"
+            condition:
+              age: 30
+              matches_prefix: ["silver/"]
+
+          - action:
+              type: "SetStorageClass"
+              storage_class: "COLDLINE"
+            condition:
+              age: 90
+
+          - action:
+              type: "Delete"
+            condition:
+              age: 365
+              matches_prefix: ["bronze/logs/"]
+```
+
+## Consequences
+
+### Benefits
+- **Cost Reduction**: 70-95% storage cost reduction for aged data
+- **Automatic Transition**: No manual intervention required
+- **Compliance**: Automated retention and deletion policies
+- **Scalability**: Handles petabyte-scale data efficiently
+- **Flexibility**: Different policies per dataset/partition
+- **Audit Trail**: Lifecycle events logged and traceable
+
+### Drawbacks
+- **Retrieval Costs**: Cold tier retrievals can be expensive (per-GB fees)
+- **Retrieval Latency**: Hours of delay for archived data access
+- **Minimum Storage**: Early transition incurs full minimum storage charges
+- **Complexity**: Requires understanding access patterns and policies
+- **Transition Costs**: Data egress and API call charges during transitions
+- **Metadata Management**: Catalog must track tier locations
+
+## Applicability
+
+**Use when**:
+- Data volumes exceed 10TB with predictable aging patterns
+- Storage costs are significant operational expense
+- Access patterns follow recency bias (recent = frequent)
+- Compliance requires long-term retention (7+ years)
+- Read workloads tolerate variable latency
+- Data lifecycle is well-defined (bronze → silver → gold → archive)
+
+**Avoid when**:
+- Data volumes are small (< 1TB)
+- Frequent access to historical data required
+- Strict low-latency SLAs for all data
+- Unpredictable access patterns (random access to old data)
+- High churn (frequent updates to old data)
+- Minimum storage duration conflicts with access patterns
+
+## Tradeoffs
+
+| Aspect | Hot Storage | Warm Storage | Cold Storage | Archive |
+|--------|-------------|--------------|--------------|---------|
+| Storage Cost | High ($0.023/GB) | Medium ($0.0125/GB) | Low ($0.004/GB) | Very Low ($0.001/GB) |
+| Retrieval Cost | Free | Low | Medium | High |
+| Latency | Milliseconds | Milliseconds | Minutes | Hours |
+| Use Case | Active data | Recent data | Historical | Compliance |
+| Min Duration | None | 30 days | 90 days | 180 days |
+
+## Required Traits
+- **Lifecycle Policy Engine**: Automated transition rules
+- **Access Pattern Tracking**: Monitor data usage
+- **Metadata Catalog**: Track tier locations
+- **Retrieval Orchestration**: Handle cold data restoration
+- **Cost Monitoring**: Track storage and retrieval costs
+
+## Must-Have Checks
+```yaml
+checks:
+  - id: chk-lifecycle-policy-exists
+    type: configuration
+    description: All production buckets must have lifecycle policies
+    severity: error
+    condition: lifecycle_rules.length > 0
+
+  - id: chk-minimum-storage-compliance
+    type: validation
+    description: Prevent early transition within minimum storage period
+    severity: warning
+    logic: |
+      if tier.min_storage_days > 0:
+        assert transition_days >= tier.min_storage_days
+
+  - id: chk-retrieval-budget
+    type: cost
+    description: Monitor cold tier retrieval costs
+    severity: warning
+    threshold:
+      monthly_retrieval_cost_usd: 1000
+
+  - id: chk-tier-metadata-sync
+    type: data_quality
+    description: Catalog metadata reflects actual storage tier
+    severity: error
+
+  - id: chk-compliance-retention
+    type: governance
+    description: Data retained per compliance requirements
+    severity: critical
+    condition: expiration_days >= compliance_minimum_days
+```
+
+## Metrics to Watch
+- `storage_cost_by_tier_usd` (gauge) - Cost breakdown per tier
+- `data_volume_by_tier_gb` (gauge) - Volume in each tier
+- `tier_transition_count` (counter) - Number of objects transitioned
+- `retrieval_cost_usd` (counter) - Cold tier retrieval costs
+- `retrieval_latency_seconds` (histogram) - Time to retrieve cold data
+- `lifecycle_policy_violations` (counter) - Failed transitions
+- `cost_savings_percentage` (gauge) - Savings vs. all-hot storage
+- `average_data_age_days` (gauge) - Per tier
+
+## Known Uses
+- **Financial Services**: Transaction history (hot: 30d, warm: 1y, archive: 7y)
+- **E-commerce**: Order data (hot: 90d, warm: 2y, archive: forever)
+- **Healthcare**: Patient records (warm: 5y, archive: 30y HIPAA requirement)
+- **Log Analytics**: Application logs (hot: 7d, warm: 30d, cold: 90d, delete)
+- **IoT/Telemetry**: Sensor data (hot: 1d, warm: 7d, cold: 30d, delete)
+
+## Implementation Examples
+
+### Automated Tiering with Delta Lake
+```python
+from pyspark.sql import SparkSession
+from delta.tables import DeltaTable
+import boto3
+from datetime import datetime, timedelta
+
+spark = SparkSession.builder.appName("storage-tiering").getOrCreate()
+
+def tier_partitions(table_path, tier_config):
+    """
+    Apply storage tiering to Delta table partitions
+    """
+    delta_table = DeltaTable.forPath(spark, table_path)
+
+    # Get partition information
+    partitions = spark.sql(f"SHOW PARTITIONS delta.`{table_path}`").collect()
+
+    s3_client = boto3.client('s3')
+    bucket = table_path.split('/')[2]
+
+    for partition in partitions:
+        partition_key = partition['partition']
+        # Parse partition date (e.g., dt=2025-10-08)
+        partition_date = datetime.strptime(partition_key.split('=')[1], '%Y-%m-%d')
+        age_days = (datetime.now() - partition_date).days
+
+        # Determine target tier
+        target_tier = None
+        for tier in tier_config['tiers']:
+            if age_days >= tier['min_age_days'] and age_days < tier.get('max_age_days', float('inf')):
+                target_tier = tier
+                break
+
+        if not target_tier:
+            continue
+
+        # List objects in partition
+        partition_prefix = f"gold/fact_orders/{partition_key}/"
+        response = s3_client.list_objects_v2(Bucket=bucket, Prefix=partition_prefix)
+
+        for obj in response.get('Contents', []):
+            current_class = obj.get('StorageClass', 'STANDARD')
+
+            if current_class != target_tier['storage_class']:
+                print(f"Transitioning {obj['Key']} to {target_tier['storage_class']}")
+
+                # Copy object to new storage class
+                s3_client.copy_object(
+                    Bucket=bucket,
+                    CopySource={'Bucket': bucket, 'Key': obj['Key']},
+                    Key=obj['Key'],
+                    StorageClass=target_tier['storage_class'],
+                    MetadataDirective='COPY'
+                )
+
+        # Update partition metadata
+        partition_properties = {
+            'storage_tier': target_tier['name'],
+            'storage_class': target_tier['storage_class'],
+            'tiered_at': datetime.now().isoformat()
+        }
+
+        # Update Glue catalog with tier information
+        update_catalog_metadata(table_path, partition_key, partition_properties)
+
+def update_catalog_metadata(table_path, partition_key, properties):
+    """
+    Update AWS Glue catalog with tier metadata
+    """
+    glue = boto3.client('glue')
+    database, table = parse_table_path(table_path)
+
+    response = glue.get_partition(
+        DatabaseName=database,
+        TableName=table,
+        PartitionValues=partition_key.split('/')
+    )
+
+    partition = response['Partition']
+    partition['Parameters'].update(properties)
+
+    glue.update_partition(
+        DatabaseName=database,
+        TableName=table,
+        PartitionInput={
+            'Values': partition['Values'],
+            'StorageDescriptor': partition['StorageDescriptor'],
+            'Parameters': partition['Parameters']
+        }
+    )
+
+# Configuration
+tier_config = {
+    'tiers': [
+        {'name': 'hot', 'storage_class': 'STANDARD', 'min_age_days': 0, 'max_age_days': 30},
+        {'name': 'warm', 'storage_class': 'STANDARD_IA', 'min_age_days': 30, 'max_age_days': 90},
+        {'name': 'cold', 'storage_class': 'GLACIER_IR', 'min_age_days': 90, 'max_age_days': 365},
+        {'name': 'archive', 'storage_class': 'GLACIER_DEEP_ARCHIVE', 'min_age_days': 365}
+    ]
+}
+
+# Execute tiering
+tier_partitions("s3://data-lake/gold/fact_orders/", tier_config)
+```
+
+### Cold Data Retrieval Orchestration
+```python
+import boto3
+from time import sleep
+from pyspark.sql import SparkSession
+
+class ColdStorageRetriever:
+    """
+    Orchestrate retrieval of data from cold storage tiers
+    """
+    def __init__(self, bucket, tier='GLACIER_FLEXIBLE_RETRIEVAL'):
+        self.s3 = boto3.client('s3')
+        self.bucket = bucket
+        self.tier = tier
+
+    def restore_partition(self, prefix, retrieval_tier='Bulk', days=7):
+        """
+        Initiate restore from Glacier
+
+        retrieval_tier options:
+        - Expedited: 1-5 minutes (most expensive)
+        - Standard: 3-5 hours (moderate cost)
+        - Bulk: 5-12 hours (cheapest)
+        """
+        objects = self.list_glacier_objects(prefix)
+
+        restore_requests = []
+        for obj in objects:
+            if self._needs_restore(obj):
+                request_id = self.s3.restore_object(
+                    Bucket=self.bucket,
+                    Key=obj['Key'],
+                    RestoreRequest={
+                        'Days': days,
+                        'GlacierJobParameters': {
+                            'Tier': retrieval_tier
+                        }
+                    }
+                )
+                restore_requests.append({
+                    'key': obj['Key'],
+                    'request_id': request_id,
+                    'status': 'INITIATED'
+                })
+
+        return restore_requests
+
+    def list_glacier_objects(self, prefix):
+        """List objects in Glacier storage"""
+        response = self.s3.list_objects_v2(Bucket=self.bucket, Prefix=prefix)
+        glacier_objects = [
+            obj for obj in response.get('Contents', [])
+            if obj.get('StorageClass') in ['GLACIER', 'DEEP_ARCHIVE']
+        ]
+        return glacier_objects
+
+    def _needs_restore(self, obj):
+        """Check if object needs restoration"""
+        head = self.s3.head_object(Bucket=self.bucket, Key=obj['Key'])
+        restore_status = head.get('Restore')
+
+        if not restore_status:
+            return True  # Not restored
+
+        if 'ongoing-request="false"' in restore_status:
+            return False  # Already restored
+
+        return False  # Restore in progress
+
+    def wait_for_restore(self, keys, poll_interval=300):
+        """Poll for restore completion"""
+        pending = set(keys)
+
+        while pending:
+            completed = set()
+            for key in pending:
+                head = self.s3.head_object(Bucket=self.bucket, Key=key)
+                restore_status = head.get('Restore', '')
+
+                if 'ongoing-request="false"' in restore_status:
+                    print(f"Restored: {key}")
+                    completed.add(key)
+
+            pending -= completed
+
+            if pending:
+                print(f"Waiting for {len(pending)} objects...")
+                sleep(poll_interval)
+
+        print("All objects restored!")
+
+# Example: Restore historical data for analysis
+retriever = ColdStorageRetriever('data-lake-prod')
+
+# Initiate bulk restore (cheapest, 5-12 hours)
+partition = "gold/fact_orders/year=2023/month=01/"
+requests = retriever.restore_partition(partition, retrieval_tier='Bulk', days=7)
+
+# Wait for restore
+keys = [req['key'] for req in requests]
+retriever.wait_for_restore(keys)
+
+# Query restored data
+spark = SparkSession.builder.appName("query-restored").getOrCreate()
+df = spark.read.parquet(f"s3://data-lake-prod/{partition}")
+df.show()
+```
+
+### Cost Analysis and Optimization
+```python
+import boto3
+from datetime import datetime, timedelta
+import pandas as pd
+
+def analyze_storage_costs(bucket, prefix=''):
+    """
+    Analyze storage costs and identify optimization opportunities
+    """
+    s3 = boto3.client('s3')
+    cloudwatch = boto3.client('cloudwatch')
+
+    # Get storage metrics from CloudWatch
+    end_time = datetime.now()
+    start_time = end_time - timedelta(days=30)
+
+    metrics = cloudwatch.get_metric_statistics(
+        Namespace='AWS/S3',
+        MetricName='BucketSizeBytes',
+        Dimensions=[
+            {'Name': 'BucketName', 'Value': bucket},
+            {'Name': 'StorageType', 'Value': 'StandardStorage'}
+        ],
+        StartTime=start_time,
+        EndTime=end_time,
+        Period=86400,  # 1 day
+        Statistics=['Average']
+    )
+
+    # Calculate costs by tier
+    pricing = {
+        'STANDARD': 0.023,
+        'STANDARD_IA': 0.0125,
+        'GLACIER_IR': 0.004,
+        'GLACIER_FLEXIBLE_RETRIEVAL': 0.0036,
+        'GLACIER_DEEP_ARCHIVE': 0.00099
+    }
+
+    # List objects and categorize
+    objects_by_tier = {}
+    total_size_by_tier = {}
+
+    paginator = s3.get_paginator('list_objects_v2')
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        for obj in page.get('Contents', []):
+            tier = obj.get('StorageClass', 'STANDARD')
+            size_gb = obj['Size'] / (1024**3)
+
+            objects_by_tier[tier] = objects_by_tier.get(tier, 0) + 1
+            total_size_by_tier[tier] = total_size_by_tier.get(tier, 0) + size_gb
+
+    # Calculate costs
+    cost_analysis = []
+    total_current_cost = 0
+    total_optimized_cost = 0
+
+    for tier, size_gb in total_size_by_tier.items():
+        monthly_cost = size_gb * pricing.get(tier, 0.023)
+        total_current_cost += monthly_cost
+
+        cost_analysis.append({
+            'tier': tier,
+            'size_gb': size_gb,
+            'object_count': objects_by_tier[tier],
+            'monthly_cost_usd': monthly_cost,
+            'cost_per_gb': pricing.get(tier, 0.023)
+        })
+
+    # Simulate optimal tiering
+    # Assume 30% hot, 40% warm, 20% cold, 10% archive
+    if total_size_by_tier:
+        total_size = sum(total_size_by_tier.values())
+        optimal_cost = (
+            total_size * 0.30 * pricing['STANDARD'] +
+            total_size * 0.40 * pricing['STANDARD_IA'] +
+            total_size * 0.20 * pricing['GLACIER_FLEXIBLE_RETRIEVAL'] +
+            total_size * 0.10 * pricing['GLACIER_DEEP_ARCHIVE']
+        )
+        total_optimized_cost = optimal_cost
+
+    df = pd.DataFrame(cost_analysis)
+
+    print("Current Storage Analysis:")
+    print(df.to_string(index=False))
+    print(f"\nTotal Current Cost: ${total_current_cost:,.2f}/month")
+    print(f"Estimated Optimized Cost: ${total_optimized_cost:,.2f}/month")
+    print(f"Potential Savings: ${total_current_cost - total_optimized_cost:,.2f}/month "
+          f"({(total_current_cost - total_optimized_cost) / total_current_cost * 100:.1f}%)")
+
+    return df
+
+# Analyze costs
+analyze_storage_costs('data-lake-production', 'gold/')
+```
+
+## Related Patterns
+- **Complements**: `pat-compaction` (optimize before tiering)
+- **Complements**: `pat-partitioning-strategies` (enable partition-level tiering)
+- **Complements**: `pat-data-retention` (align with retention policies)
+- **Alternative**: `pat-separate-hot-cold-storage` (physical separation)
+- **Requires**: `pat-metadata-catalog` (track tier locations)
+
+## References
+- title: "AWS S3 Storage Classes"
+  author: "Amazon Web Services"
+  year: 2024
+  url: "https://aws.amazon.com/s3/storage-classes/"
+  relevance: "Comprehensive guide to S3 storage tiers and lifecycle policies"
+
+- title: "Azure Blob Storage Access Tiers"
+  author: "Microsoft"
+  year: 2024
+  url: "https://learn.microsoft.com/en-us/azure/storage/blobs/access-tiers-overview"
+  relevance: "Hot, cool, and archive tier comparison and best practices"
+
+- title: "GCP Cloud Storage Classes"
+  author: "Google Cloud"
+  year: 2024
+  url: "https://cloud.google.com/storage/docs/storage-classes"
+  relevance: "Standard, nearline, coldline, and archive storage options"
+
+- title: "The Cost of Data: A Study of Storage Optimization"
+  author: "Databricks"
+  year: 2023
+  url: "https://databricks.com/blog/storage-optimization"
+  relevance: "Real-world case studies of storage cost reduction strategies"

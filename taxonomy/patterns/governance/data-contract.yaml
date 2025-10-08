@@ -1,0 +1,581 @@
+---
+uid: pat-data-contract
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-governance-team]
+last_updated: 2025-10-08
+tags: [governance, sla, schema, contract, data-quality]
+---
+
+# Data Contract
+
+## Intent
+Establish formal, versioned agreements between data producers and consumers that define schema, SLAs, ownership, and quality guarantees.
+
+## Context
+- Multiple teams consume data from shared sources
+- No clear ownership or accountability for data quality
+- Breaking changes cause cascading failures across teams
+- SLA violations go undetected until consumers complain
+- Documentation drifts from actual implementation
+
+## Problem
+How do we create clear, enforceable agreements between data producers and consumers that define schemas, SLAs, quality guarantees, and ownership while enabling safe evolution?
+
+## Forces
+- **Flexibility vs. Stability**: Producers need to evolve data; consumers need stability
+- **Centralized vs. Decentralized**: Who owns and enforces the contract?
+- **Documentation vs. Code**: Contracts must be both human-readable and machine-enforceable
+- **Trust vs. Verification**: Balance implicit trust with automated validation
+- **Agility vs. Governance**: Enable fast iteration while maintaining quality standards
+
+## Solution
+Implement versioned data contracts as code that define the complete interface between producers and consumers, including schema, SLAs, quality rules, and ownership.
+
+### Contract Structure
+
+**1. Complete Data Contract**
+```yaml
+data_contract:
+  id: dc-orders-v2
+  version: 2.1.0
+  status: active
+  effective_date: 2025-01-15
+
+  metadata:
+    domain: commerce
+    owner_team: orders-platform
+    contact: orders-team@company.com
+    slack_channel: "#data-orders"
+    pagerduty: orders-oncall
+
+  dataset:
+    name: orders
+    type: table
+    location: s3://prod-lake/gold/orders/
+    format: delta
+    partitioning: [order_date]
+
+  schema:
+    version: 2.1.0
+    compatibility: backward
+    registry: confluent_schema_registry
+
+    fields:
+      - name: order_id
+        type: string
+        nullable: false
+        description: Unique order identifier (UUID v4)
+        constraints:
+          - type: unique
+          - type: regex
+            pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        pii: false
+
+      - name: customer_id
+        type: string
+        nullable: false
+        description: Customer identifier
+        pii: true
+        classification: confidential
+
+      - name: total_amount
+        type: decimal(18,2)
+        nullable: false
+        description: Order total in USD
+        constraints:
+          - type: range
+            min: 0
+            max: 1000000
+        business_critical: true
+
+      - name: status
+        type: string
+        nullable: false
+        description: Order status
+        constraints:
+          - type: enum
+            values: [pending, confirmed, shipped, delivered, cancelled, refunded]
+
+      - name: order_timestamp
+        type: timestamp
+        nullable: false
+        description: UTC timestamp when order was placed
+
+      - name: customer_email
+        type: string
+        nullable: true
+        description: Customer email address
+        pii: true
+        classification: restricted
+        constraints:
+          - type: regex
+            pattern: "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$"
+
+      - name: shipping_address
+        type: struct
+        nullable: true
+        pii: true
+        classification: confidential
+        fields:
+          - name: street
+            type: string
+          - name: city
+            type: string
+          - name: postal_code
+            type: string
+          - name: country
+            type: string
+
+      - name: _updated_at
+        type: timestamp
+        nullable: false
+        description: Record last modified timestamp
+        system_managed: true
+
+  sla:
+    freshness:
+      max_delay: 15 minutes
+      measurement: event_time_to_table_update
+      guarantee: 99.9
+      violation_threshold: 30 minutes
+
+    availability:
+      uptime: 99.95
+      measurement_period: monthly
+      maintenance_windows:
+        - day: sunday
+          time: "02:00-04:00 UTC"
+          frequency: monthly
+
+    completeness:
+      minimum: 99.5
+      measurement: records_expected_vs_received
+      check_frequency: hourly
+
+    latency:
+      p50: 5 minutes
+      p95: 10 minutes
+      p99: 15 minutes
+      measurement: end_to_end
+
+    quality:
+      - metric: null_rate
+        threshold: 0.1
+        columns: [customer_id, total_amount, status]
+
+      - metric: schema_compliance
+        threshold: 100
+        action: reject_batch
+
+      - metric: duplicate_rate
+        threshold: 0.01
+        key_columns: [order_id]
+
+  quality_guarantees:
+    - name: no_nulls_in_critical_fields
+      type: constraint
+      severity: error
+      fields: [order_id, customer_id, total_amount, status]
+      action: reject_batch
+
+    - name: valid_timestamps
+      type: constraint
+      severity: error
+      rule: order_timestamp <= _updated_at
+
+    - name: positive_amounts
+      type: constraint
+      severity: error
+      rule: total_amount >= 0
+
+    - name: email_format
+      type: constraint
+      severity: warning
+      field: customer_email
+
+    - name: referential_integrity
+      type: relationship
+      severity: error
+      rule: customer_id exists in dim_customers
+
+  access_control:
+    default_access: deny
+
+    roles:
+      - name: analytics_read
+        permissions: [select]
+        granted_to: [group:analytics-team, group:bi-users]
+        column_masking:
+          customer_email: hash_sha256
+          shipping_address: redact
+
+      - name: orders_admin
+        permissions: [select, update, delete]
+        granted_to: [group:orders-platform]
+
+      - name: ml_training
+        permissions: [select]
+        granted_to: [service:ml-pipeline]
+        column_masking:
+          customer_email: hash_sha256
+          customer_id: tokenize
+
+    row_level_security:
+      - policy: region_filter
+        rule: region IN (user.authorized_regions)
+        applies_to: [analytics_read]
+
+  retention:
+    policy: time_based
+    period: 7 years
+    rationale: "Regulatory compliance (SOX, GDPR)"
+
+    stages:
+      - period: 90 days
+        storage_tier: hot
+        format: delta
+
+      - period: 2 years
+        storage_tier: warm
+        format: delta
+
+      - period: 7 years
+        storage_tier: cold
+        format: parquet
+        compression: zstd
+
+    deletion:
+      method: soft_delete
+      marker_column: _deleted_at
+      physical_deletion_after: 30 days
+
+  evolution:
+    compatibility_mode: backward
+
+    allowed_changes:
+      - add_optional_column
+      - widen_type
+      - relax_constraint
+
+    blocked_changes:
+      - remove_column
+      - change_column_type_incompatible
+      - add_required_column
+
+    change_process:
+      - step: propose
+        action: submit_pr_with_contract_update
+
+      - step: review
+        approvers: [data-governance, consumer-teams]
+        slo: 3 business days
+
+      - step: deploy
+        strategy: blue_green
+        rollback_window: 7 days
+
+  monitoring:
+    dashboards:
+      - name: orders_contract_health
+        url: https://grafana.company.com/d/orders-contract
+
+    alerts:
+      - name: sla_freshness_violation
+        condition: freshness > 30 minutes
+        severity: high
+        channels: [pagerduty, slack]
+
+      - name: quality_degradation
+        condition: null_rate > 1%
+        severity: medium
+        channels: [slack]
+
+      - name: schema_validation_failure
+        condition: schema_errors > 0
+        severity: critical
+        channels: [pagerduty]
+
+  support:
+    documentation: https://wiki.company.com/data/orders-contract
+    runbook: https://runbooks.company.com/orders-data
+    oncall: orders-platform-oncall
+
+  consumers:
+    - team: bi-analytics
+      use_case: revenue_reporting
+      criticality: high
+      contact: analytics@company.com
+
+    - team: ml-platform
+      use_case: churn_prediction
+      criticality: medium
+      contact: ml-team@company.com
+
+    - team: finance
+      use_case: reconciliation
+      criticality: critical
+      contact: finance-eng@company.com
+```
+
+**2. Schema-Only Contract (Minimal)**
+```yaml
+data_contract:
+  id: dc-events-clickstream
+  version: 1.0.0
+
+  metadata:
+    owner_team: web-platform
+    contact: web-team@company.com
+
+  schema:
+    fields:
+      - name: event_id
+        type: string
+        nullable: false
+
+      - name: user_id
+        type: string
+        nullable: true
+        pii: true
+
+      - name: event_type
+        type: string
+        nullable: false
+
+      - name: timestamp
+        type: timestamp
+        nullable: false
+
+      - name: properties
+        type: map<string,string>
+        nullable: true
+
+  sla:
+    freshness:
+      max_delay: 5 minutes
+
+  quality_guarantees:
+    - name: no_null_event_ids
+      fields: [event_id]
+      severity: error
+```
+
+## Structure
+
+### Contract Components
+1. **Identity**: Unique identifier, version, status
+2. **Ownership**: Team, contacts, escalation
+3. **Schema**: Field definitions, types, constraints, PII classification
+4. **SLAs**: Freshness, availability, latency, quality thresholds
+5. **Quality Guarantees**: Validation rules, acceptance criteria
+6. **Access Control**: RBAC, masking, row-level security
+7. **Evolution Policy**: Compatibility rules, change process
+8. **Monitoring**: Dashboards, alerts, SLO tracking
+
+## Consequences
+
+### Benefits
+- **Clear Accountability**: Explicit ownership and SLAs
+- **Reduced Breakage**: Schema evolution is controlled and validated
+- **Self-Service**: Consumers can discover and trust data independently
+- **Automated Validation**: Machine-enforceable contracts reduce manual checks
+- **Documentation**: Contract serves as authoritative documentation
+- **Change Management**: Formal process for breaking changes
+
+### Drawbacks
+- **Overhead**: Initial setup and maintenance effort
+- **Coordination Cost**: Changes require multi-team alignment
+- **Rigidity**: Can slow down rapid iteration
+- **Tooling Dependency**: Requires contract management infrastructure
+- **Cultural Shift**: Requires buy-in from producers and consumers
+
+## Applicability
+
+**Use when**:
+- Data is shared across multiple teams or domains
+- Breaking changes have caused production incidents
+- SLA disputes occur between producers and consumers
+- Data quality is inconsistent or unclear
+- Regulatory compliance requires data governance
+
+**Avoid when**:
+- Single team owns both producer and consumer
+- Exploratory or experimental datasets
+- Ad-hoc analytics with no SLA requirements
+- Rapid prototyping phase
+
+## Required Traits
+- **Schema Registry**: Centralized schema storage and versioning
+- **Validation Framework**: Automated contract testing
+- **Monitoring System**: SLA and quality metric tracking
+- **Access Control**: RBAC and column/row-level security
+- **Version Control**: Contracts stored as code (Git)
+
+## Related Patterns
+- **Complements**: `pat-schema-enforcement`, `pat-schema-evolution-policy`, `pat-catalog-registration`
+- **Enables**: `pat-contract-testing`, `pat-quality-checks-defaults`
+- **Conflicts with**: `apn-implicit-contracts`, `apn-cowboy-schema-changes`
+
+## Tradeoffs
+
+| Aspect | With Contracts | Without Contracts |
+|--------|----------------|-------------------|
+| **Setup Effort** | High | Low |
+| **Change Velocity** | Slower (controlled) | Faster (risky) |
+| **Reliability** | High | Variable |
+| **Coordination** | Required | Optional |
+| **Documentation** | Authoritative | Stale/Missing |
+| **Breakage Risk** | Low | High |
+
+## Checks
+```yaml
+checks:
+  - id: chk-contract-exists
+    type: presence
+    description: Shared datasets must have a data contract
+    severity: error
+    scope: production
+
+  - id: chk-contract-version
+    type: validation
+    description: Contract version must match schema version
+    severity: error
+
+  - id: chk-sla-defined
+    type: presence
+    description: Contracts must define freshness and quality SLAs
+    severity: warning
+
+  - id: chk-owner-valid
+    type: validation
+    description: Owner team must be a valid team in organization
+    severity: error
+
+  - id: chk-pii-classified
+    type: validation
+    description: PII fields must have classification level
+    severity: error
+    condition: pii == true
+```
+
+## Metrics to Watch
+- `contract_violations_total` (counter) - By contract ID and violation type
+- `sla_freshness_seconds` (histogram) - Actual vs. promised freshness
+- `sla_breaches_total` (counter) - By contract ID and SLA type
+- `schema_validation_failures` (counter) - By contract ID
+- `contract_version_age_days` (gauge) - Time since last update
+- `consumer_count` (gauge) - Number of registered consumers per contract
+
+## Known Uses
+- **Stripe**: API versioning and backward compatibility guarantees
+- **Netflix**: Data mesh with domain-specific contracts
+- **LinkedIn**: DataHub contracts for data quality
+- **Uber**: SchemaHub for cross-team data sharing
+- **PayPal**: Data contract registry for regulatory compliance
+
+## Implementation Examples
+
+### Contract Validation in CI/CD
+```python
+import yaml
+import jsonschema
+from data_contract_validator import ContractValidator
+
+def validate_contract(contract_path: str):
+    """Validate data contract in CI pipeline"""
+    with open(contract_path) as f:
+        contract = yaml.safe_load(f)
+
+    validator = ContractValidator()
+
+    # Schema validation
+    validator.validate_schema_format(contract['schema'])
+
+    # SLA validation
+    validator.validate_sla_feasibility(contract['sla'])
+
+    # Owner validation
+    validator.validate_owner_exists(contract['metadata']['owner_team'])
+
+    # PII classification
+    validator.validate_pii_classification(contract['schema']['fields'])
+
+    # Breaking change detection
+    if validator.is_breaking_change(contract, previous_version):
+        raise Exception("Breaking change detected without major version bump")
+
+    return validator.report()
+```
+
+### Runtime Contract Enforcement
+```python
+from pyspark.sql import DataFrame
+from data_contract import ContractEnforcer
+
+def enforce_contract(df: DataFrame, contract_id: str) -> DataFrame:
+    """Enforce data contract at write time"""
+    enforcer = ContractEnforcer.load(contract_id)
+
+    # Schema validation
+    enforcer.validate_schema(df)
+
+    # Quality guarantees
+    violations = enforcer.check_quality_guarantees(df)
+
+    if violations:
+        # Write violations to DLQ
+        enforcer.write_violations(violations, f"dlq_{contract_id}")
+
+        # Alert on critical violations
+        if enforcer.has_critical_violations(violations):
+            enforcer.alert(f"Contract {contract_id} critical violation")
+            raise ContractViolationError(violations)
+
+    # Apply access controls (column masking)
+    df_masked = enforcer.apply_column_masking(df)
+
+    # Update metrics
+    enforcer.record_metrics({
+        'total_records': df.count(),
+        'violations': len(violations),
+        'freshness_seconds': enforcer.calculate_freshness(df)
+    })
+
+    return df_masked
+```
+
+### Contract-Driven Code Generation
+```python
+def generate_pyspark_schema(contract_path: str) -> str:
+    """Generate PySpark schema from contract"""
+    contract = load_contract(contract_path)
+
+    code = "from pyspark.sql.types import *\n\n"
+    code += f"# Generated from {contract['id']} v{contract['version']}\n"
+    code += f"{contract['dataset']['name']}_schema = StructType([\n"
+
+    for field in contract['schema']['fields']:
+        spark_type = map_to_spark_type(field['type'])
+        nullable = field.get('nullable', True)
+        code += f"    StructField('{field['name']}', {spark_type}, {nullable}),\n"
+
+    code += "])\n"
+    return code
+```
+
+## References
+- Andrew Jones. "Data Contracts: The Key to Scaling Data Governance." 2023.
+  https://datacontract.com
+  Relevance: Foundational concepts and implementation patterns
+
+- Chad Sanderson. "Data Contracts 101." 2022.
+  https://dataproducts.substack.com
+  Relevance: Practical guidance from Convoy's implementation
+
+- Martin Kleppmann. "Designing Data-Intensive Applications." O'Reilly, 2017.
+  Relevance: Schema evolution and compatibility modes
+
+- Zhamak Dehghani. "Data Mesh: Delivering Data-Driven Value at Scale." O'Reilly, 2022.
+  Relevance: Domain-oriented data ownership and contracts

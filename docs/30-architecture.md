@@ -1,0 +1,366 @@
+---
+version: 0.1.0
+status: draft
+owners: [data-platform-team]
+last_updated: 2025-10-08
+source_of_truth: /docs/30-architecture.md
+---
+
+# Architecture Overview
+
+This document describes the high-level architecture of the Data Engineering Taxonomy & Logical Model project, including the relationships between taxonomy, model schema, conformance rules, and validation tooling.
+
+---
+
+## System Components
+
+The project consists of four primary components:
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                         Repository                              │
+│                                                                 │
+│  ┌─────────────────┐  ┌──────────────────┐  ┌───────────────┐ │
+│  │   Taxonomy      │  │  Logical Model   │  │  Conformance  │ │
+│  │   (Patterns)    │◄─┤     Schema       │─►│     Rules     │ │
+│  │                 │  │   (JSON-Schema)  │  │               │ │
+│  └────────┬────────┘  └────────┬─────────┘  └───────┬───────┘ │
+│           │                    │                     │         │
+│           │                    │                     │         │
+│           └────────────────────┼─────────────────────┘         │
+│                                │                               │
+│                                ▼                               │
+│                    ┌───────────────────────┐                   │
+│                    │      Validator        │                   │
+│                    │  (validate.py + CI)   │                   │
+│                    └───────────────────────┘                   │
+│                                                                 │
+│                                ▼                               │
+│                    ┌───────────────────────┐                   │
+│                    │   Model Instances     │                   │
+│                    │  (Examples, Systems)  │                   │
+│                    └───────────────────────┘                   │
+│                                                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 1. Taxonomy (Patterns & Anti-Patterns)
+
+**Location**: `/taxonomy/`
+
+**Purpose**: A catalog of reusable data engineering patterns and anti-patterns.
+
+**Contents**:
+- **Patterns** (`/patterns/{category}/*.yaml`): 45+ proven solutions across 9 categories.
+- **Anti-Patterns** (`/anti-patterns/*.yaml`): 8+ documented pitfalls to avoid.
+- **Index** (`02-taxonomy-index.yaml`): Master registry with UIDs, tags, maturity levels.
+- **Glossary** (`01-glossary.md`): 50+ precise term definitions.
+- **References** (`references.md`): Citations and external sources.
+
+**Key Features**:
+- **UID-Based**: Every pattern has a unique ID (e.g., `pat-cdc-outbox`).
+- **Composable**: Patterns reference each other via `related_patterns` and `required_traits`.
+- **Metadata-Rich**: Tags, maturity levels, applicability criteria, known uses.
+- **Machine-Readable**: YAML format enables programmatic querying.
+
+**Use Cases**:
+- Engineers browse patterns to solve design problems.
+- LLM agents query patterns by tag/category to suggest solutions.
+- Conformance rules reference patterns to enforce best practices.
+
+---
+
+## 2. Logical Model Schema
+
+**Location**: `/model/model.schema.yaml`
+
+**Purpose**: A JSON-Schema (2020-12) specification for describing data systems holistically.
+
+**Entities**:
+- **System**: Top-level container with domains, ownership, metadata.
+- **Domain**: Logical grouping of pipelines (e.g., `dom-payments`, `dom-inventory`).
+- **Pipeline**: Series of stages processing data from sources to sinks.
+- **Stage**: Discrete step with inputs, outputs, transforms, and `uses_patterns` links.
+- **Transform**: Specific operation (e.g., `filter`, `join`, `upsert`, `scd-type2`).
+- **Dataset**: Source or sink with schema, format, location, classification.
+- **Contract**: SLA, schema evolution policy, ownership, consumer agreements.
+- **Check**: Validation rule (freshness, completeness, drift, anomaly detection).
+- **Lineage**: Data flow graph (upstream → downstream relationships).
+- **Schedule**: Orchestration triggers (cron, event-driven, continuous).
+- **Governance**: Retention policies, access tiers, PII handling.
+- **Observability**: Metrics, SLOs, alerts.
+
+**Extensibility**:
+- **Traits**: Reusable properties (e.g., `idempotent`, `exactly-once`).
+- **Tags**: Free-form labels for categorization.
+- **`x-*` Extensions**: Vendor-specific fields (e.g., `x-databricks`, `x-dbt`).
+
+**Validation**:
+- All instances must validate against `/model/model.schema.yaml`.
+- UID format enforced: `{type_code}-{kebab-name}`.
+- Cross-references (datasets, patterns, checks) must resolve.
+
+---
+
+## 3. Conformance Rules
+
+**Location**: `/model/checks/rules/*.yaml`
+
+**Purpose**: Machine-executable rules that enforce best practices and flag violations.
+
+**Rule Packs**:
+- **reliability.yaml**: Idempotency, exactly-once, DLQ presence.
+- **governance.yaml**: Retention policies, PII classification, contract presence.
+- **observability.yaml**: Freshness checks, volume monitoring, drift detection.
+- **contracts.yaml**: Schema evolution policies, SLA definitions.
+- **patterns.yaml**: Pattern-specific requirements (e.g., if `pat-exactly-once` is used, require `pat-idempotent` and `chk-freshness`).
+
+**Rule Structure**:
+```yaml
+- rule_id: rul-freshness-required
+  description: All datasets must have a freshness check.
+  selector:
+    entity_type: dataset
+    classification: [internal, public]
+  assertions:
+    - has_check:
+        type: freshness
+  severity: high
+  message: "Dataset {dataset.id} is missing a freshness check. Add a check with type: freshness."
+```
+
+**Evaluation**:
+- Validator (`validate.py`) loads all rule packs.
+- Rules are evaluated over model instances.
+- Violations emit diagnostics with severity, message, and remediation hints.
+
+---
+
+## 4. Validator
+
+**Location**: `/model/validators/validate.py`
+
+**Purpose**: Command-line tool to validate model instances against schema and conformance rules.
+
+**Features**:
+- **Schema Validation**: Checks JSON-Schema compliance.
+- **UID Validation**: Ensures format and uniqueness.
+- **Cross-Reference Validation**: Verifies all UIDs resolve.
+- **Conformance Rules**: Evaluates rule packs and emits diagnostics.
+- **CI Integration**: Returns exit codes (0 = pass, non-zero = fail).
+- **Extensible**: Plugins for custom rules and checks.
+
+**Usage**:
+```bash
+# Validate a single model instance
+python /model/validators/validate.py /model/examples/retail/model.example.yaml
+
+# Validate all examples
+python /model/validators/validate.py /model/examples/**/*.yaml
+
+# Run in CI
+make validate  # Exit code 0 if all pass
+```
+
+**Output**:
+```
+✅ Schema validation: PASS
+✅ UID validation: PASS
+✅ Cross-reference validation: PASS
+⚠️  Conformance rule rul-freshness-required: WARNING
+    Dataset ds-orders-silver is missing a freshness check.
+    Add a check with type: freshness.
+❌ Conformance rule rul-retention-required: FAIL
+    Dataset ds-customer-pii has no retention policy.
+    Severity: critical
+
+Summary: 1 error, 1 warning, 12 passes
+Exit code: 1
+```
+
+---
+
+## Data Flow
+
+### Authoring Workflow
+
+```
+1. Engineer defines requirements
+   ↓
+2. Consults taxonomy for applicable patterns
+   ↓
+3. Authors model instance (YAML)
+   ↓
+4. Runs validator
+   ↓
+5. Fixes violations and warnings
+   ↓
+6. Submits for review
+   ↓
+7. Model moves to production (status: final)
+```
+
+### LLM Agent Workflow
+
+```
+1. User provides natural language requirements
+   ↓
+2. LLM queries taxonomy index by tags/keywords
+   ↓
+3. LLM selects applicable patterns
+   ↓
+4. LLM generates model YAML incrementally
+   ↓
+5. LLM validates via validator API
+   ↓
+6. LLM presents model + diagnostics to user
+   ↓
+7. User reviews and refines
+   ↓
+8. LLM iterates based on feedback
+```
+
+---
+
+## Cross-Linking Between Components
+
+### Taxonomy → Model
+
+Patterns are referenced in model instances via `uses_patterns`:
+
+```yaml
+# /model/examples/retail/model.example.yaml
+stages:
+  - id: stg-ingest-orders
+    uses_patterns:
+      - pat-cdc-outbox
+      - pat-idempotent
+      - pat-dlq
+```
+
+### Model → Conformance Rules
+
+Models are evaluated by rules. Rules reference pattern UIDs to enforce constraints:
+
+```yaml
+# /model/checks/rules/patterns.yaml
+- rule_id: rul-cdc-requires-idempotent
+  selector:
+    uses_patterns: [pat-cdc-outbox]
+  assertions:
+    - uses_patterns_includes: pat-idempotent
+  message: "CDC patterns require idempotency. Add pat-idempotent to uses_patterns."
+```
+
+### Taxonomy → Conformance Rules
+
+Patterns specify `must_have_checks`:
+
+```yaml
+# /taxonomy/patterns/observability/freshness-check.yaml
+uid: pat-freshness-check
+must_have_checks:
+  - chk-freshness
+```
+
+Conformance rules enforce this:
+
+```yaml
+# /model/checks/rules/observability.yaml
+- rule_id: rul-freshness-pattern-requires-check
+  selector:
+    uses_patterns: [pat-freshness-check]
+  assertions:
+    - has_check:
+        type: freshness
+```
+
+---
+
+## Versioning & Evolution
+
+### Schema Versioning
+
+- Follows SemVer (MAJOR.MINOR.PATCH).
+- Breaking changes (removing required fields, changing UID format) → MAJOR bump.
+- Backward-compatible additions (new entities, optional fields) → MINOR bump.
+- Documentation fixes → PATCH bump.
+
+### Deprecation
+
+- Patterns/schema elements marked `deprecated: true` remain valid for 1 MAJOR version.
+- Validator emits warnings for deprecated usage.
+- Migration guides provided in `/docs/41-deprecation-policy.md`.
+
+### Extensibility
+
+- `x-*` fields allow vendor-specific extensions without breaking core schema.
+- Example:
+  ```yaml
+  dataset:
+    id: ds-orders
+    format: delta
+    x-databricks:
+      optimize_write: true
+      auto_compaction: true
+  ```
+
+---
+
+## Deployment & CI Integration
+
+### CI Pipeline
+
+```yaml
+# .github/workflows/validate.yml
+name: Validate Models
+on: [push, pull_request]
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Install dependencies
+        run: pip install -r model/validators/requirements.txt
+      - name: Run validator
+        run: python model/validators/validate.py model/examples/**/*.yaml
+      - name: Check links
+        run: python tools/scripts/check_links.py
+```
+
+### Makefile Targets
+
+```makefile
+# /tools/makefile.md (pseudo-code)
+validate:
+  python model/validators/validate.py model/examples/**/*.yaml
+
+test:
+  pytest tests/
+
+build-docs:
+  mkdocs build
+
+lint:
+  yamllint taxonomy/ model/
+
+check-links:
+  python tools/scripts/check_links.py
+```
+
+---
+
+## Future Enhancements
+
+1. **Code Generation**: Generate Spark/dbt/Airflow code from model instances.
+2. **Lineage Visualization**: Render lineage graphs via PlantUML/Graphviz.
+3. **Diff Tool**: Compare model versions and highlight changes.
+4. **Migration Assistant**: Auto-generate migration code when schemas evolve.
+5. **Pattern Recommendation Engine**: Suggest patterns based on model context (ML-powered).
+6. **Web UI**: Browse taxonomy and models via interactive dashboard.
+
+---
+
+**Next**: See `/docs/80-diagrams.md` for how to generate visual diagrams from models, and `/docs/40-governance-and-rfc.md` for contribution and evolution processes.

@@ -1,0 +1,205 @@
+---
+uid: pat-watermarking
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [streaming, windowing, late-data, event-time]
+---
+
+# Watermarking
+
+## Intent
+Track event-time progress in streaming systems to determine when to emit results for time-based windows, handling late-arriving data gracefully.
+
+## Context
+- Events arrive out-of-order in streaming systems
+- Processing time differs from event time
+- Need to balance completeness vs. latency when emitting window results
+- Late data requires special handling
+
+## Problem
+How do we know when we've received "enough" events for a time window to safely emit results, while accounting for network delays, source slowness, and out-of-order delivery?
+
+## Forces
+- **Completeness vs. Latency**: Waiting longer improves completeness but increases latency
+- **Late Data Handling**: Some events will always arrive after watermark passes
+- **Clock Skew**: Different sources may have unsynchronized clocks
+- **Backfill Scenarios**: Historical data reprocessing requires watermark handling
+- **Stateful Operations**: Window state must be retained until watermark advances
+
+## Solution
+Use watermarks to estimate event-time progress and trigger window computations.
+
+### Watermark Definition
+A watermark is a threshold timestamp indicating:
+> "No events with timestamp < watermark will arrive"
+
+### Watermark Strategies
+
+**1. Fixed Delay Watermark**
+```yaml
+watermark:
+  type: fixed_delay
+  delay_seconds: 300  # 5 minutes behind latest event
+```
+
+**2. Percentile-Based Watermark**
+```yaml
+watermark:
+  type: percentile
+  percentile: 99  # Advance to 99th percentile of observed event times
+  window_size: 1000  # events
+```
+
+**3. Source-Specific Watermark**
+```yaml
+watermark:
+  type: per_source
+  sources:
+    - source_id: kafka-topic-orders
+      delay_seconds: 60
+    - source_id: api-events
+      delay_seconds: 300
+```
+
+## Structure
+
+### Stream Processing with Watermark
+```yaml
+pipelines:
+  - id: pip-windowed-analytics
+    stages:
+      - id: stg-ingest-stream
+        watermark:
+          column: event_timestamp
+          strategy: fixed_delay
+          delay_seconds: 300
+          allow_late_data: true
+          late_data_window_seconds: 3600
+
+      - id: stg-window-aggregate
+        transform: windowed_aggregation
+        window:
+          type: tumbling
+          duration_seconds: 300
+        watermark_trigger: on_watermark_advance
+```
+
+### Late Data Handling
+```yaml
+late_data_policy:
+  action: update  # or: discard, dlq, side_output
+  retention_seconds: 86400  # Keep window state for 24h
+  side_output_table: late_events_table
+```
+
+## Consequences
+
+### Benefits
+- **Deterministic Results**: Windows close at predictable times
+- **Reduced State**: Old window state can be discarded after watermark passes
+- **Backpressure Control**: Watermark lag indicates processing delays
+- **Late Data Visibility**: Separate handling makes data quality issues visible
+
+### Drawbacks
+- **Tuning Complexity**: Delay parameter balances completeness vs. latency
+- **State Overhead**: Must retain window state until watermark passes
+- **Correctness Trade-off**: Events after watermark may be dropped or require reprocessing
+- **Backfill Challenges**: Historical data requires careful watermark configuration
+
+## Applicability
+
+**Use when**:
+- Processing event streams with out-of-order arrival
+- Computing time-windowed aggregations (hourly metrics, session windows)
+- Need predictable window closure for downstream consumption
+- Late data handling strategy is defined
+
+**Avoid when**:
+- Processing time is sufficient (no event-time requirements)
+- Events always arrive in order (rare in distributed systems)
+- Cannot tolerate any late data loss (requires different strategy)
+
+## Required Traits
+- Event schema must include event-time timestamp column
+- Events must have bounded out-of-order arrival (delay is bounded)
+- Downstream consumers can handle late updates (if late data is reprocessed)
+
+## Related Patterns
+- **Requires**: Event-time timestamps in data
+- **Complements**: `pat-late-arrival-handling`, `pat-windowed-aggregation`
+- **Enables**: `pat-session-windows`, `pat-exactly-once-windowing`
+
+## Tradeoffs
+| Aspect | Short Delay | Long Delay |
+|--------|------------|-----------|
+| Latency | Lower (faster results) | Higher (slower results) |
+| Completeness | Lower (more late data) | Higher (fewer late events) |
+| State Size | Smaller (fewer windows) | Larger (more retained state) |
+| Late Data Rate | Higher | Lower |
+
+## Checks
+```yaml
+checks:
+  - id: chk-watermark-configured
+    type: presence
+    description: Streaming windows must define watermark strategy
+    severity: error
+
+  - id: chk-late-data-policy
+    type: validation
+    description: Late data handling policy must be specified
+    severity: warning
+
+  - id: chk-event-timestamp-exists
+    type: schema
+    description: Event schema must include timestamp column
+    severity: error
+```
+
+## Metrics to Watch
+- `watermark_lag_seconds` (gauge) - Difference between watermark and current time
+- `late_events_total` (counter) - Events arriving after watermark
+- `late_events_dropped_total` (counter) - Late events discarded
+- `watermark_advancement_delay_seconds` (histogram)
+- `window_close_delay_seconds` (histogram)
+
+## Known Uses
+- **Real-Time Analytics**: Hourly/daily metrics with 5-min watermark delay
+- **Session Analytics**: User session aggregation with 1-hour inactivity window
+- **IoT Telemetry**: Device metrics with per-device watermark tracking
+- **Financial Transactions**: Trading analytics with strict event-time ordering
+
+## Implementation Examples
+
+### Apache Flink
+```python
+stream.assign_timestamps_and_watermarks(
+    WatermarkStrategy
+        .for_bounded_out_of_orderness(Duration.of_minutes(5))
+        .with_timestamp_assigner(lambda event, ts: event.event_time)
+)
+```
+
+### Apache Spark Structured Streaming
+```python
+df.withWatermark("event_timestamp", "5 minutes") \
+  .groupBy(window("event_timestamp", "1 hour")) \
+  .count()
+```
+
+### Apache Beam
+```python
+pcollection | beam.WindowInto(
+    beam.window.FixedWindows(60),
+    trigger=AfterWatermark(),
+    allowed_lateness=Duration(seconds=300)
+)
+```
+
+## References
+- Streaming 101: The world beyond batch (Tyler Akidau)
+- The Dataflow Model: A Practical Approach to Balancing Correctness, Latency, and Cost
+- Apache Flink: Event Time and Watermarks

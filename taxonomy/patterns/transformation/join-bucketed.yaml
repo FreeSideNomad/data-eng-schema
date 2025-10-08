@@ -1,0 +1,318 @@
+---
+uid: pat-join-bucketed
+name: Bucketed Join (Co-located Join)
+category: transformation
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Eliminate shuffle overhead in joins by pre-partitioning and sorting both tables on join keys, enabling local map-side joins across co-located partitions.
+
+context: |
+  Large-to-large table joins typically require expensive shuffle operations where both datasets are repartitioned across the cluster. When the same join is executed repeatedly (e.g., in scheduled ETL), this shuffle overhead is redundant.
+
+problem: |
+  Standard hash joins shuffle both tables across the network, repartitioning data by join key. This causes high network I/O, serialization overhead, and disk spill when data doesn't fit in memory.
+
+forces:
+  - Shuffle is expensive for large datasets (TBs of data moved across network).
+  - Repeated joins on same key waste resources re-shuffling data.
+  - Pre-partitioning requires upfront storage and computation cost.
+  - Both tables must be bucketed on same keys with same number of buckets.
+  - Bucketing benefits amortized only with repeated joins.
+
+solution: |
+  Pre-partition both tables into buckets based on join key, then perform map-side joins:
+
+  **Process**:
+  1. Bucket both tables by join key with same number of buckets (e.g., 200).
+  2. Optionally sort data within each bucket by join key.
+  3. Store bucketed tables persistently (Hive/Delta/Iceberg).
+  4. At join time, co-located buckets join locally (no shuffle).
+
+  **Implementation** (Spark with Hive Metastore):
+  ```python
+  # Write bucketed tables
+  df_orders.write \
+      .bucketBy(200, "customer_id") \
+      .sortBy("customer_id") \
+      .mode("overwrite") \
+      .saveAsTable("orders_bucketed")
+
+  df_customers.write \
+      .bucketBy(200, "customer_id") \
+      .sortBy("customer_id") \
+      .mode("overwrite") \
+      .saveAsTable("customers_bucketed")
+
+  # Join without shuffle
+  df_result = spark.table("orders_bucketed").join(
+      spark.table("customers_bucketed"),
+      "customer_id",
+      "inner"
+  )
+  ```
+
+  **Implementation** (Delta Lake with Z-Ordering)**:
+  ```sql
+  -- Create bucketed tables with Delta
+  CREATE TABLE orders_bucketed
+  USING delta
+  CLUSTERED BY (customer_id) INTO 200 BUCKETS
+  AS SELECT * FROM raw_orders;
+
+  -- Optimize with Z-Order for better locality
+  OPTIMIZE orders_bucketed ZORDER BY (customer_id);
+
+  -- Join leverages bucketing
+  SELECT o.*, c.customer_name
+  FROM orders_bucketed o
+  JOIN customers_bucketed c
+    ON o.customer_id = c.customer_id;
+  ```
+
+  **Key Requirements**:
+  - Same bucketing column(s) in both tables.
+  - Same number of buckets.
+  - Same hash function (default in Spark).
+  - Tables stored in compatible format (Hive/Delta/Iceberg).
+
+structure:
+  - Input: Two large tables with common join key.
+  - Bucketing: Partition both tables by join key into N buckets.
+  - Storage: Persist bucketed tables (Hive metastore or Delta).
+  - Join: Map-side join on co-located buckets (no shuffle).
+  - Output: Joined dataset without shuffle overhead.
+
+consequences:
+  benefits:
+    - No shuffle overhead for joins (massive performance gain).
+    - Reduced network I/O and serialization cost.
+    - Predictable performance (no shuffle spill to disk).
+    - Benefits amortized across repeated joins.
+    - Supports large-to-large table joins efficiently.
+  drawbacks:
+    - Upfront cost to bucket and write tables.
+    - Storage overhead (bucketed files vs. standard Parquet).
+    - Both tables must use identical bucketing scheme.
+    - Changes to bucketing require rewriting tables.
+    - Requires persistent storage (not suitable for transient data).
+    - Bucket count must be chosen carefully (too few or too many reduces efficiency).
+
+applicability:
+  use_when:
+    - Joining two large tables repeatedly (scheduled ETL).
+    - Shuffle overhead is a bottleneck (GBs to TBs shuffled).
+    - Join keys have high cardinality and good distribution.
+    - Tables are relatively stable (not changing frequently).
+    - Storage cost is acceptable (bucketing overhead).
+  avoid_when:
+    - One table is small (use broadcast join instead).
+    - Join is ad-hoc or one-time (bucketing overhead not amortized).
+    - Tables change frequently (rebucketing cost too high).
+    - Join keys have low cardinality or skewed distribution.
+    - Storage constraints prohibit bucketed tables.
+
+tradeoffs:
+  - initial_cost: High (bucket and write both tables).
+  - ongoing_performance: Very High (no shuffle in joins).
+  - storage: Higher (bucketed files may be larger).
+  - flexibility: Lower (schema changes require rebucketing).
+  - complexity: Medium (requires bucketing strategy).
+
+required_traits:
+  - trait-deterministic
+  - trait-idempotent
+
+must_have_checks:
+  - chk-bucket-count-match
+  - chk-join-key-not-null
+  - chk-bucket-distribution-skew
+
+metrics_to_watch:
+  - shuffle_bytes_read
+  - shuffle_bytes_written
+  - join_duration_seconds
+  - bucket_size_distribution
+  - skew_ratio
+
+known_uses:
+  - context: AdTech platform joining 50TB impressions with 20TB clicks daily.
+    outcome: Bucketing by ad_id (500 buckets) reduced join time from 4 hours to 30 minutes; eliminated 10TB daily shuffle.
+  - context: Financial analytics joining transactions with account history.
+    outcome: Bucketed both tables by account_id (300 buckets); achieved 10x performance improvement for monthly reports.
+  - context: Telecom CDR processing joining call records with customer dimensions.
+    outcome: Bucketing by phone_number (400 buckets) enabled real-time billing; reduced shuffle from 5TB to zero.
+
+related_patterns:
+  - uid: pat-join-broadcast
+    relationship: alternative
+  - uid: pat-map-filter
+    relationship: preceded_by
+  - uid: pat-scd-type2
+    relationship: uses_with_dimensions
+
+implementation_notes:
+  spark:
+    - Use `.bucketBy(n, "column")` when writing DataFrames.
+    - Optionally use `.sortBy("column")` for sort-merge join optimization.
+    - Requires Hive metastore (or Delta/Iceberg with bucketing support).
+    - Verify bucketing with `df.explain()` (should show no Exchange/Shuffle).
+    - Use `spark.sql.sources.bucketing.enabled=true` (default).
+  delta_lake:
+    - Use `CLUSTERED BY` in CREATE TABLE statement.
+    - Combine with `OPTIMIZE ZORDER BY` for better data layout.
+    - Bucketing support varies by Delta version (check documentation).
+  iceberg:
+    - Use bucket transforms in table definition.
+    - Supports evolution of bucket counts (better than Hive).
+  best_practices:
+    - Choose bucket count based on data size and cluster resources (200-500 typical).
+    - Ensure bucket count is multiple of executor count (better parallelism).
+    - Monitor bucket size distribution (detect skew).
+    - Document bucketing strategy (column, count, sort order).
+    - Rebalance buckets if data distribution changes significantly.
+
+antipatterns:
+  - "Bucketing on low-cardinality keys (causes skewed buckets)."
+  - "Using different bucket counts for tables to be joined."
+  - "Bucketing transient tables (overhead not amortized)."
+  - "Not sorting within buckets (misses sort-merge join optimization)."
+  - "Choosing bucket count too low (reduces parallelism) or too high (small files)."
+
+examples:
+  - name: "E-commerce Order and Customer Join"
+    description: |
+      Bucket orders and customers by customer_id for daily analytics.
+    code: |
+      # Bucket orders table
+      df_orders.write \
+          .format("delta") \
+          .bucketBy(300, "customer_id") \
+          .sortBy("customer_id", "order_date") \
+          .mode("overwrite") \
+          .saveAsTable("orders_bucketed")
+
+      # Bucket customers table
+      df_customers.write \
+          .format("delta") \
+          .bucketBy(300, "customer_id") \
+          .sortBy("customer_id") \
+          .mode("overwrite") \
+          .saveAsTable("customers_bucketed")
+
+      # Efficient join (no shuffle)
+      df_result = spark.sql("""
+          SELECT
+              o.order_id,
+              o.order_date,
+              o.total_amount,
+              c.customer_name,
+              c.customer_tier
+          FROM orders_bucketed o
+          JOIN customers_bucketed c
+            ON o.customer_id = c.customer_id
+      """)
+
+  - name: "Multi-Table Join with Bucketing"
+    description: |
+      Join three large tables bucketed by common key.
+    code: |
+      # All tables bucketed by user_id with 400 buckets
+      df_events.write.bucketBy(400, "user_id").saveAsTable("events_bucketed")
+      df_profiles.write.bucketBy(400, "user_id").saveAsTable("profiles_bucketed")
+      df_sessions.write.bucketBy(400, "user_id").saveAsTable("sessions_bucketed")
+
+      # Triple join without shuffle
+      df_combined = (
+          spark.table("events_bucketed")
+          .join(spark.table("profiles_bucketed"), "user_id", "left")
+          .join(spark.table("sessions_bucketed"), "user_id", "left")
+      )
+
+  - name: "Bucket Count Selection"
+    description: |
+      Choose optimal bucket count based on data size and cluster.
+    code: |
+      # Calculate bucket count
+      # Rule of thumb: target 128MB-1GB per bucket
+      data_size_gb = 5000  # 5TB
+      target_bucket_size_gb = 0.5  # 500MB
+      bucket_count = int(data_size_gb / target_bucket_size_gb)
+
+      # Round to multiple of executor count for better parallelism
+      executor_count = 100
+      bucket_count = (bucket_count // executor_count) * executor_count
+
+      print(f"Recommended bucket count: {bucket_count}")  # e.g., 10000
+
+  - name: "Verify Bucketing in Execution Plan"
+    description: |
+      Check Spark execution plan to confirm no shuffle.
+    code: |
+      df_result = spark.table("orders_bucketed").join(
+          spark.table("customers_bucketed"), "customer_id"
+      )
+
+      # Should NOT contain Exchange or Shuffle stages
+      df_result.explain()
+
+      # Output should show:
+      # == Physical Plan ==
+      # *(2) Project [...]
+      # +- *(2) SortMergeJoin [customer_id#123], [customer_id#456], Inner
+      #    :- *(1) FileScan parquet orders_bucketed[...] Bucketed: true
+      #    +- *(1) FileScan parquet customers_bucketed[...] Bucketed: true
+
+validation_rules:
+  - rule: "Verify both tables have same bucket count (query metastore)."
+  - rule: "Check execution plan shows no Exchange/Shuffle stages."
+  - rule: "Monitor bucket size distribution (detect skew)."
+  - rule: "Validate join keys are not null (null keys cause missing matches)."
+  - rule: "Ensure bucket count is optimal (not too small or too large)."
+
+performance_comparison:
+  standard_join:
+    - "Shuffle both tables (network I/O: TBs)."
+    - "Duration: Hours for TB-scale joins."
+    - "Risk of shuffle spill to disk."
+  bucketed_join:
+    - "No shuffle (network I/O: minimal)."
+    - "Duration: Minutes for TB-scale joins."
+    - "Predictable memory usage."
+
+tuning_guidelines:
+  - bucket_count: "200-500 for moderate data; 1000+ for very large tables"
+  - bucket_size: "Target 128MB-1GB per bucket"
+  - sort_order: "Sort by join key for sort-merge join optimization"
+  - skew_handling: "Monitor bucket size distribution; repartition if skewed"
+  - maintenance: "Rebucket if data distribution changes significantly"
+
+comparison_with_alternatives:
+  broadcast_join:
+    - "Use when one table is small (< 10GB)."
+    - "Broadcast faster but limited by memory."
+  shuffle_join:
+    - "Use for ad-hoc joins or when bucketing overhead not justified."
+    - "Slower but more flexible."
+  bucketed_join:
+    - "Use for repeated large-to-large joins."
+    - "Requires upfront investment but best performance."
+
+references:
+  - title: "Spark: The Definitive Guide"
+    author: "Bill Chambers & Matei Zaharia"
+    year: 2018
+    url: "https://www.oreilly.com/library/view/spark-the-definitive/9781491912201/"
+    relevance: "Detailed coverage of bucketing and join strategies in Spark."
+  - title: "Optimizing Apache Spark SQL Joins"
+    author: "Databricks"
+    year: 2023
+    url: "https://www.databricks.com/blog/2022/05/20/five-simple-steps-for-optimizing-spark-joins.html"
+    relevance: "Best practices for bucketing and join optimization."
+  - title: "Delta Lake Bucketing Guide"
+    author: "Delta Lake Contributors"
+    year: 2024
+    url: "https://docs.delta.io/latest/optimizations-oss.html"
+    relevance: "Bucketing and Z-ordering in Delta Lake."

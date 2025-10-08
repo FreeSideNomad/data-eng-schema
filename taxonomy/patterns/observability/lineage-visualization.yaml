@@ -1,0 +1,997 @@
+---
+uid: pat-lineage-visualization
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [observability, lineage, metadata, governance, impact-analysis]
+---
+
+# Lineage Visualization
+
+## Intent
+Capture, store, and visualize data lineage relationships to enable impact analysis, root cause investigation, compliance reporting, and understanding of data flow across complex systems.
+
+## Context
+- Data flows through multiple transformations across systems
+- Impact of schema changes is difficult to predict
+- Debugging data quality issues requires tracing upstream sources
+- Compliance requires documentation of data provenance
+- Teams need visibility into who produces and consumes their data
+- Cross-system dependencies are undocumented
+
+## Problem
+How do we systematically track and visualize where data comes from, how it's transformed, and where it's used, enabling both technical analysis and business understanding of data flows?
+
+## Forces
+- **Granularity**: Column-level vs. table-level vs. system-level lineage
+- **Capture Methods**: Manual documentation vs. automated extraction
+- **Performance**: Lineage queries can be expensive on large graphs
+- **Accuracy**: Lineage metadata can drift from reality
+- **Visualization**: Complex graphs are difficult to render and understand
+- **Multi-System**: Lineage spans heterogeneous tools and platforms
+
+## Solution
+Implement a comprehensive lineage system that captures lineage metadata from multiple sources (SQL parsing, orchestration DAGs, runtime instrumentation), stores it in a queryable graph database, and provides interactive visualization tools for exploration, impact analysis, and compliance reporting.
+
+### Core Components
+
+**1. Lineage Metadata Schema**
+```sql
+-- Nodes: datasets, tables, columns, jobs
+CREATE TABLE lineage_nodes (
+  id BIGSERIAL PRIMARY KEY,
+  node_type VARCHAR(50) NOT NULL, -- 'dataset', 'table', 'column', 'job', 'report'
+  node_id VARCHAR(255) NOT NULL UNIQUE,
+  name VARCHAR(255) NOT NULL,
+  qualified_name TEXT NOT NULL, -- Full path: db.schema.table.column
+
+  -- Classification
+  system_type VARCHAR(50), -- 'snowflake', 'databricks', 'postgres', 'dbt', etc.
+  environment VARCHAR(50), -- 'production', 'staging', 'dev'
+
+  -- Metadata
+  schema_info JSONB,
+  tags TEXT[],
+  owners TEXT[],
+  description TEXT,
+
+  -- Status
+  is_active BOOLEAN DEFAULT TRUE,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_node_type ON lineage_nodes(node_type, is_active);
+CREATE INDEX idx_qualified_name ON lineage_nodes(qualified_name);
+
+-- Edges: relationships between nodes
+CREATE TABLE lineage_edges (
+  id BIGSERIAL PRIMARY KEY,
+  source_node_id BIGINT NOT NULL REFERENCES lineage_nodes(id),
+  target_node_id BIGINT NOT NULL REFERENCES lineage_nodes(id),
+  edge_type VARCHAR(50) NOT NULL, -- 'reads', 'writes', 'transforms', 'derives'
+
+  -- Transformation details
+  transformation_type VARCHAR(50), -- 'join', 'filter', 'aggregate', 'union', etc.
+  transformation_logic TEXT, -- SQL snippet or description
+  column_mappings JSONB, -- {source_col: target_col} for column-level lineage
+
+  -- Job/Process that created this relationship
+  created_by_job VARCHAR(255),
+  job_run_id VARCHAR(255),
+
+  -- Metadata
+  confidence DECIMAL(3, 2), -- 0-1, for inferred lineage
+  metadata JSONB,
+
+  -- Timestamps
+  first_observed TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  last_observed TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  is_active BOOLEAN DEFAULT TRUE,
+
+  UNIQUE(source_node_id, target_node_id, edge_type)
+);
+
+CREATE INDEX idx_lineage_source ON lineage_edges(source_node_id, is_active);
+CREATE INDEX idx_lineage_target ON lineage_edges(target_node_id, is_active);
+CREATE INDEX idx_edge_type ON lineage_edges(edge_type);
+
+-- Lineage extraction jobs tracking
+CREATE TABLE lineage_extraction_jobs (
+  id BIGSERIAL PRIMARY KEY,
+  job_name VARCHAR(255) NOT NULL,
+  extraction_method VARCHAR(50), -- 'sql_parser', 'dbt_manifest', 'airflow_dag', etc.
+  status VARCHAR(50),
+  nodes_extracted INTEGER,
+  edges_extracted INTEGER,
+  errors JSONB,
+  started_at TIMESTAMP WITH TIME ZONE,
+  completed_at TIMESTAMP WITH TIME ZONE
+);
+```
+
+**2. Lineage Capture Configuration**
+```yaml
+lineage_capture:
+  # SQL-based lineage extraction
+  sql_parsing:
+    enabled: true
+    sources:
+      - type: snowflake
+        connection: snowflake_prod
+        extract_from:
+          - query_history
+          - information_schema
+
+      - type: databricks
+        connection: databricks_prod
+        extract_from:
+          - system.access.table_lineage
+          - query_history
+
+    parsing:
+      library: sqllineage # or 'sqlglot', 'sqlparse'
+      column_level: true
+      confidence_threshold: 0.8
+
+  # Orchestration-based lineage
+  orchestration:
+    enabled: true
+    sources:
+      - type: airflow
+        connection: airflow_prod
+        extract:
+          - dag_structure
+          - task_dependencies
+          - dataset_reads_writes
+
+      - type: dbt
+        manifest_path: /path/to/manifest.json
+        extract:
+          - model_dependencies
+          - source_references
+          - column_lineage
+
+  # Runtime instrumentation
+  runtime_capture:
+    enabled: true
+    methods:
+      - type: openlineage # OpenLineage standard
+        endpoint: http://marquez:5000
+        namespace: production
+
+      - type: datahub
+        gms_endpoint: http://datahub-gms:8080
+
+  # Refresh schedule
+  extraction_schedule:
+    sql_lineage: "0 */6 * * *"  # Every 6 hours
+    orchestration: "0 1 * * *"   # Daily at 1 AM
+    runtime: realtime
+
+  # Storage
+  storage:
+    backend: postgres # or 'neo4j', 'janusgraph'
+    retention_days: 365
+    archive_inactive_days: 90
+```
+
+**3. SQL Lineage Extraction**
+```python
+from sqllineage.runner import LineageRunner
+from typing import List, Dict, Set
+from dataclasses import dataclass
+
+@dataclass
+class LineageRelationship:
+    source_table: str
+    target_table: str
+    source_columns: List[str]
+    target_columns: List[str]
+    transformation_type: str
+    sql_snippet: str
+
+class SQLLineageExtractor:
+    def __init__(self, metadata_store):
+        self.metadata_store = metadata_store
+
+    def extract_lineage_from_query(self, sql: str, dialect: str = 'generic') -> List[LineageRelationship]:
+        """Extract lineage from a SQL query"""
+
+        relationships = []
+
+        try:
+            # Parse SQL to extract lineage
+            result = LineageRunner(sql, dialect=dialect)
+
+            # Table-level lineage
+            source_tables = result.source_tables
+            target_tables = result.target_tables
+
+            for target in target_tables:
+                for source in source_tables:
+                    relationships.append(LineageRelationship(
+                        source_table=str(source),
+                        target_table=str(target),
+                        source_columns=[],
+                        target_columns=[],
+                        transformation_type='transforms',
+                        sql_snippet=sql[:500]  # Truncate for storage
+                    ))
+
+            # Column-level lineage
+            if hasattr(result, 'column_lineage'):
+                for target_col, source_cols in result.column_lineage.items():
+                    for source_col in source_cols:
+                        # Create column-level relationship
+                        # (implementation depends on sqllineage version)
+                        pass
+
+        except Exception as e:
+            # Log parsing error
+            print(f"Failed to parse SQL: {e}")
+
+        return relationships
+
+    def extract_from_query_history(
+        self,
+        connection,
+        start_date: str,
+        end_date: str,
+        limit: int = 10000
+    ) -> List[LineageRelationship]:
+        """Extract lineage from query history"""
+
+        query = """
+            SELECT
+                query_text,
+                query_id,
+                user_name,
+                start_time,
+                end_time
+            FROM snowflake.account_usage.query_history
+            WHERE start_time BETWEEN %s AND %s
+                AND query_type IN ('INSERT', 'CREATE_TABLE_AS_SELECT', 'MERGE', 'UPDATE')
+                AND execution_status = 'SUCCESS'
+            ORDER BY start_time DESC
+            LIMIT %s
+        """
+
+        results = connection.execute(query, (start_date, end_date, limit))
+
+        all_relationships = []
+
+        for row in results:
+            sql = row['query_text']
+            relationships = self.extract_lineage_from_query(sql, dialect='snowflake')
+
+            # Enrich with query metadata
+            for rel in relationships:
+                rel.metadata = {
+                    'query_id': row['query_id'],
+                    'user': row['user_name'],
+                    'timestamp': row['start_time']
+                }
+
+            all_relationships.extend(relationships)
+
+        return all_relationships
+```
+
+**4. DBT Lineage Extraction**
+```python
+import json
+from pathlib import Path
+from typing import Dict, List
+
+class DBTLineageExtractor:
+    def __init__(self, manifest_path: str):
+        self.manifest_path = Path(manifest_path)
+        self.manifest = self._load_manifest()
+
+    def _load_manifest(self) -> Dict:
+        """Load DBT manifest.json"""
+        with open(self.manifest_path) as f:
+            return json.load(f)
+
+    def extract_model_lineage(self) -> List[LineageRelationship]:
+        """Extract lineage from DBT models"""
+
+        relationships = []
+
+        # Iterate through nodes (models, seeds, sources)
+        for node_id, node in self.manifest.get('nodes', {}).items():
+            if node['resource_type'] not in ['model', 'seed', 'snapshot']:
+                continue
+
+            target_table = f"{node['database']}.{node['schema']}.{node['name']}"
+
+            # Get upstream dependencies
+            for dep_id in node.get('depends_on', {}).get('nodes', []):
+                if dep_id in self.manifest['nodes']:
+                    dep_node = self.manifest['nodes'][dep_id]
+                    source_table = f"{dep_node['database']}.{dep_node['schema']}.{dep_node['name']}"
+
+                    relationships.append(LineageRelationship(
+                        source_table=source_table,
+                        target_table=target_table,
+                        source_columns=[],
+                        target_columns=[],
+                        transformation_type='dbt_ref',
+                        sql_snippet=node.get('raw_sql', '')[:500]
+                    ))
+
+        # Extract source references
+        for source_id, source in self.manifest.get('sources', {}).items():
+            source_table = f"{source['database']}.{source['schema']}.{source['name']}"
+
+            # Find models that reference this source
+            for node_id, node in self.manifest.get('nodes', {}).items():
+                if source_id in node.get('depends_on', {}).get('nodes', []):
+                    target_table = f"{node['database']}.{node['schema']}.{node['name']}"
+
+                    relationships.append(LineageRelationship(
+                        source_table=source_table,
+                        target_table=target_table,
+                        source_columns=[],
+                        target_columns=[],
+                        transformation_type='dbt_source',
+                        sql_snippet=''
+                    ))
+
+        return relationships
+
+    def extract_column_lineage(self) -> Dict[str, List[Dict]]:
+        """Extract column-level lineage from DBT"""
+
+        column_lineage = {}
+
+        for node_id, node in self.manifest.get('nodes', {}).items():
+            if 'columns' not in node:
+                continue
+
+            target_table = f"{node['database']}.{node['schema']}.{node['name']}"
+
+            for col_name, col_info in node['columns'].items():
+                # DBT doesn't natively track column lineage,
+                # but we can extract from descriptions/meta
+                if 'meta' in col_info and 'source_column' in col_info['meta']:
+                    source_col = col_info['meta']['source_column']
+
+                    if target_table not in column_lineage:
+                        column_lineage[target_table] = []
+
+                    column_lineage[target_table].append({
+                        'target_column': col_name,
+                        'source_column': source_col,
+                        'description': col_info.get('description', '')
+                    })
+
+        return column_lineage
+```
+
+**5. Lineage Query Engine**
+```python
+from typing import List, Set, Dict, Optional
+
+class LineageQueryEngine:
+    def __init__(self, db_connection):
+        self.db = db_connection
+
+    def get_upstream_lineage(
+        self,
+        node_id: str,
+        max_depth: int = 10,
+        include_columns: bool = False
+    ) -> Dict:
+        """Get all upstream dependencies (sources) of a node"""
+
+        query = """
+            WITH RECURSIVE lineage_tree AS (
+                -- Base case: start with target node
+                SELECT
+                    n.id,
+                    n.node_id,
+                    n.qualified_name,
+                    n.node_type,
+                    0 as depth,
+                    ARRAY[n.id] as path
+                FROM lineage_nodes n
+                WHERE n.node_id = %s
+
+                UNION ALL
+
+                -- Recursive case: follow edges upstream
+                SELECT
+                    n.id,
+                    n.node_id,
+                    n.qualified_name,
+                    n.node_type,
+                    lt.depth + 1,
+                    lt.path || n.id
+                FROM lineage_tree lt
+                JOIN lineage_edges e ON lt.id = e.target_node_id
+                JOIN lineage_nodes n ON e.source_node_id = n.id
+                WHERE
+                    lt.depth < %s
+                    AND e.is_active = TRUE
+                    AND n.id != ALL(lt.path)  -- Prevent cycles
+            )
+            SELECT DISTINCT
+                node_id,
+                qualified_name,
+                node_type,
+                depth
+            FROM lineage_tree
+            ORDER BY depth, qualified_name
+        """
+
+        results = self.db.execute(query, (node_id, max_depth))
+
+        return {
+            'target': node_id,
+            'upstream_nodes': [
+                {
+                    'node_id': r['node_id'],
+                    'name': r['qualified_name'],
+                    'type': r['node_type'],
+                    'depth': r['depth']
+                }
+                for r in results
+            ]
+        }
+
+    def get_downstream_lineage(
+        self,
+        node_id: str,
+        max_depth: int = 10
+    ) -> Dict:
+        """Get all downstream dependents (consumers) of a node"""
+
+        query = """
+            WITH RECURSIVE lineage_tree AS (
+                -- Base case
+                SELECT
+                    n.id,
+                    n.node_id,
+                    n.qualified_name,
+                    n.node_type,
+                    0 as depth,
+                    ARRAY[n.id] as path
+                FROM lineage_nodes n
+                WHERE n.node_id = %s
+
+                UNION ALL
+
+                -- Recursive case: follow edges downstream
+                SELECT
+                    n.id,
+                    n.node_id,
+                    n.qualified_name,
+                    n.node_type,
+                    lt.depth + 1,
+                    lt.path || n.id
+                FROM lineage_tree lt
+                JOIN lineage_edges e ON lt.id = e.source_node_id
+                JOIN lineage_nodes n ON e.target_node_id = n.id
+                WHERE
+                    lt.depth < %s
+                    AND e.is_active = TRUE
+                    AND n.id != ALL(lt.path)
+            )
+            SELECT DISTINCT
+                node_id,
+                qualified_name,
+                node_type,
+                depth
+            FROM lineage_tree
+            WHERE depth > 0
+            ORDER BY depth, qualified_name
+        """
+
+        results = self.db.execute(query, (node_id, max_depth))
+
+        return {
+            'source': node_id,
+            'downstream_nodes': [
+                {
+                    'node_id': r['node_id'],
+                    'name': r['qualified_name'],
+                    'type': r['node_type'],
+                    'depth': r['depth']
+                }
+                for r in results
+            ]
+        }
+
+    def get_impact_analysis(
+        self,
+        node_id: str,
+        change_type: str = 'schema_change'
+    ) -> Dict:
+        """Analyze impact of changes to a node"""
+
+        # Get all downstream dependencies
+        downstream = self.get_downstream_lineage(node_id, max_depth=20)
+
+        # Classify impact by depth and criticality
+        immediate_impact = [n for n in downstream['downstream_nodes'] if n['depth'] == 1]
+        total_impact = len(downstream['downstream_nodes'])
+
+        # Get unique systems affected
+        systems_query = """
+            SELECT DISTINCT n.system_type
+            FROM lineage_nodes n
+            WHERE n.node_id = ANY(%s)
+        """
+
+        node_ids = [n['node_id'] for n in downstream['downstream_nodes']]
+        systems = self.db.execute(systems_query, (node_ids,))
+
+        return {
+            'source_node': node_id,
+            'change_type': change_type,
+            'immediate_impact_count': len(immediate_impact),
+            'total_impact_count': total_impact,
+            'systems_affected': [s['system_type'] for s in systems],
+            'impacted_nodes': downstream['downstream_nodes'],
+            'severity': self._calculate_impact_severity(total_impact, len(systems))
+        }
+
+    def _calculate_impact_severity(self, node_count: int, system_count: int) -> str:
+        """Calculate severity of impact"""
+        if node_count > 50 or system_count > 5:
+            return 'critical'
+        elif node_count > 20 or system_count > 3:
+            return 'high'
+        elif node_count > 5:
+            return 'medium'
+        else:
+            return 'low'
+
+    def find_lineage_path(
+        self,
+        source_node_id: str,
+        target_node_id: str,
+        max_depth: int = 20
+    ) -> List[List[str]]:
+        """Find all paths between two nodes"""
+
+        query = """
+            WITH RECURSIVE lineage_paths AS (
+                -- Base case
+                SELECT
+                    n.node_id,
+                    ARRAY[n.qualified_name] as path,
+                    ARRAY[n.id] as id_path,
+                    0 as depth
+                FROM lineage_nodes n
+                WHERE n.node_id = %s
+
+                UNION ALL
+
+                -- Recursive case
+                SELECT
+                    n.node_id,
+                    lp.path || n.qualified_name,
+                    lp.id_path || n.id,
+                    lp.depth + 1
+                FROM lineage_paths lp
+                JOIN lineage_edges e ON lp.node_id = e.source_node_id
+                JOIN lineage_nodes n ON e.target_node_id = n.id
+                WHERE
+                    lp.depth < %s
+                    AND n.id != ALL(lp.id_path)
+                    AND e.is_active = TRUE
+            )
+            SELECT path
+            FROM lineage_paths
+            WHERE node_id = %s
+        """
+
+        results = self.db.execute(query, (source_node_id, max_depth, target_node_id))
+
+        return [r['path'] for r in results]
+```
+
+**6. Lineage Visualization**
+```python
+import json
+from typing import Dict, List
+
+class LineageVisualizer:
+    def __init__(self, query_engine: LineageQueryEngine):
+        self.query_engine = query_engine
+
+    def generate_graph_json(
+        self,
+        node_id: str,
+        direction: str = 'both',  # 'upstream', 'downstream', 'both'
+        max_depth: int = 5
+    ) -> Dict:
+        """Generate JSON for graph visualization (D3.js, Cytoscape, etc.)"""
+
+        nodes = []
+        edges = []
+        visited = set()
+
+        # Get lineage data
+        if direction in ['upstream', 'both']:
+            upstream = self.query_engine.get_upstream_lineage(node_id, max_depth)
+            for node in upstream['upstream_nodes']:
+                if node['node_id'] not in visited:
+                    nodes.append({
+                        'id': node['node_id'],
+                        'label': node['name'],
+                        'type': node['type'],
+                        'depth': -node['depth']  # Negative for upstream
+                    })
+                    visited.add(node['node_id'])
+
+        if direction in ['downstream', 'both']:
+            downstream = self.query_engine.get_downstream_lineage(node_id, max_depth)
+            for node in downstream['downstream_nodes']:
+                if node['node_id'] not in visited:
+                    nodes.append({
+                        'id': node['node_id'],
+                        'label': node['name'],
+                        'type': node['type'],
+                        'depth': node['depth']
+                    })
+                    visited.add(node['node_id'])
+
+        # Add the target node itself
+        if node_id not in visited:
+            nodes.append({
+                'id': node_id,
+                'label': node_id,
+                'type': 'target',
+                'depth': 0
+            })
+
+        # Get edges
+        edge_query = """
+            SELECT
+                s.node_id as source,
+                t.node_id as target,
+                e.edge_type,
+                e.transformation_type
+            FROM lineage_edges e
+            JOIN lineage_nodes s ON e.source_node_id = s.id
+            JOIN lineage_nodes t ON e.target_node_id = t.id
+            WHERE
+                (s.node_id = ANY(%s) OR t.node_id = ANY(%s))
+                AND e.is_active = TRUE
+        """
+
+        node_ids = [n['id'] for n in nodes]
+        edge_results = self.query_engine.db.execute(edge_query, (node_ids, node_ids))
+
+        for edge in edge_results:
+            edges.append({
+                'source': edge['source'],
+                'target': edge['target'],
+                'type': edge['edge_type'],
+                'transformation': edge['transformation_type']
+            })
+
+        return {
+            'nodes': nodes,
+            'edges': edges,
+            'metadata': {
+                'center_node': node_id,
+                'direction': direction,
+                'max_depth': max_depth,
+                'node_count': len(nodes),
+                'edge_count': len(edges)
+            }
+        }
+
+    def export_to_mermaid(self, graph_data: Dict) -> str:
+        """Export lineage to Mermaid diagram format"""
+
+        lines = ['graph LR']
+
+        # Add nodes with styling
+        for node in graph_data['nodes']:
+            node_id = node['id'].replace('.', '_').replace('-', '_')
+            label = node['label'].split('.')[-1]  # Use last part of qualified name
+
+            # Style based on type
+            if node['type'] == 'source':
+                lines.append(f'    {node_id}[({label})]')
+            elif node['type'] == 'target':
+                lines.append(f'    {node_id}[{label}]:::highlight')
+            else:
+                lines.append(f'    {node_id}[{label}]')
+
+        # Add edges
+        for edge in graph_data['edges']:
+            source = edge['source'].replace('.', '_').replace('-', '_')
+            target = edge['target'].replace('.', '_').replace('-', '_')
+            lines.append(f'    {source} --> {target}')
+
+        # Add styling
+        lines.append('    classDef highlight fill:#f9f,stroke:#333,stroke-width:4px')
+
+        return '\n'.join(lines)
+```
+
+## Structure
+
+### End-to-End Lineage System
+```python
+def setup_lineage_system(config: dict):
+    """Initialize complete lineage capture and visualization system"""
+
+    # 1. Initialize storage
+    metadata_store = initialize_metadata_store(config['storage'])
+
+    # 2. Set up extractors
+    extractors = []
+
+    if config['sql_parsing']['enabled']:
+        sql_extractor = SQLLineageExtractor(metadata_store)
+        extractors.append(sql_extractor)
+
+    if config['orchestration']['enabled']:
+        for source in config['orchestration']['sources']:
+            if source['type'] == 'dbt':
+                dbt_extractor = DBTLineageExtractor(source['manifest_path'])
+                extractors.append(dbt_extractor)
+
+    # 3. Run extraction
+    for extractor in extractors:
+        relationships = extractor.extract_lineage()
+        store_lineage_relationships(metadata_store, relationships)
+
+    # 4. Set up query engine
+    query_engine = LineageQueryEngine(metadata_store)
+
+    # 5. Set up visualization
+    visualizer = LineageVisualizer(query_engine)
+
+    return {
+        'metadata_store': metadata_store,
+        'query_engine': query_engine,
+        'visualizer': visualizer
+    }
+```
+
+## Consequences
+
+### Benefits
+- **Impact Analysis**: Understand downstream effects of changes
+- **Root Cause Investigation**: Trace data quality issues to source
+- **Compliance**: Document data provenance for regulatory requirements
+- **Discoverability**: Find relevant datasets and understand relationships
+- **Change Management**: Assess risk before making schema changes
+- **Documentation**: Automatic, always up-to-date data flow documentation
+
+### Drawbacks
+- **Extraction Complexity**: Parsing SQL and extracting lineage is challenging
+- **Accuracy Issues**: Inferred lineage may have false positives/negatives
+- **Performance**: Graph queries can be slow on large lineage graphs
+- **Maintenance**: Lineage metadata requires continuous updates
+- **Storage Costs**: Comprehensive lineage requires significant storage
+- **Multi-System Complexity**: Integrating lineage across tools is difficult
+
+## Applicability
+
+**Use when**:
+- Complex data pipelines with many dependencies
+- Multiple teams sharing data
+- Compliance requires data provenance tracking
+- Schema changes are frequent and risky
+- Data quality issues need rapid investigation
+- Documentation is outdated or missing
+
+**Avoid when**:
+- Simple, linear data flows
+- Single-team, single-system environments
+- Cost of lineage tracking exceeds benefits
+- Data is entirely ephemeral with no persistence
+
+## Required Traits
+- **Metadata Store**: Graph database or relational DB for lineage storage
+- **Extraction Tools**: SQL parsers, API integrations for orchestration tools
+- **Visualization Library**: Graph rendering for user interfaces
+- **Continuous Updates**: Scheduled or event-driven lineage refresh
+
+## Related Patterns
+- **Complements**: `pat-contract-testing`, `pat-catalog-registration`
+- **Requires**: Metadata management, graph storage
+- **Enables**: Impact analysis, compliance reporting, data discovery
+- **Alternative**: Manual documentation (insufficient at scale)
+
+## Tradeoffs
+| Aspect | Automated Lineage | Manual Documentation |
+|--------|------------------|---------------------|
+| Accuracy | High (if extraction works) | Low (often outdated) |
+| Maintenance | Low (automated) | High (manual updates) |
+| Setup Cost | High | Low |
+| Coverage | Comprehensive | Partial |
+| Column-Level | Possible | Rare |
+
+## Checks
+```yaml
+checks:
+  - id: chk-lineage-capture-enabled
+    type: configuration
+    description: Production datasets should have lineage capture enabled
+    severity: warning
+    scope: production datasets
+
+  - id: chk-lineage-freshness
+    type: validation
+    description: Lineage metadata should be refreshed regularly
+    severity: warning
+    max_age_hours: 24
+
+  - id: chk-lineage-coverage
+    type: metric
+    description: Lineage coverage should exceed threshold
+    severity: info
+    min_coverage_percent: 80
+```
+
+## Metrics to Watch
+- `lineage_nodes_total` (gauge) - Total nodes in lineage graph
+- `lineage_edges_total` (gauge) - Total edges in lineage graph
+- `lineage_extraction_duration_seconds` (histogram) - Extraction performance
+- `lineage_query_duration_seconds` (histogram) - Query performance
+- `lineage_coverage_percent` (gauge) - Percentage of datasets with lineage
+- `lineage_extraction_errors_total` (counter) - Extraction failures
+
+## Known Uses
+- **Data Mesh**: Track data product dependencies across domains
+- **ML Pipelines**: Trace feature lineage for model debugging
+- **Regulatory Compliance**: Document data provenance for audits (GDPR, CCPA)
+- **Data Governance**: Understand who owns and uses data
+- **Migration Projects**: Map dependencies before system migrations
+
+## Implementation Examples
+
+### Apache Atlas Integration
+```python
+from apache_atlas.client.base_client import AtlasClient
+from apache_atlas.model.instance import AtlasEntity, AtlasRelationship
+
+def push_lineage_to_atlas(atlas_client: AtlasClient, lineage_data: Dict):
+    """Push lineage to Apache Atlas"""
+
+    entities = []
+
+    # Create table entities
+    for table in lineage_data['tables']:
+        entity = AtlasEntity(
+            typeName='hive_table',
+            attributes={
+                'qualifiedName': table['qualified_name'],
+                'name': table['name'],
+                'owner': table['owner'],
+                'description': table['description']
+            }
+        )
+        entities.append(entity)
+
+    # Create entities in Atlas
+    created = atlas_client.entity_bulk.create_entities({'entities': entities})
+
+    # Create lineage relationships
+    for edge in lineage_data['edges']:
+        relationship = AtlasRelationship(
+            typeName='dataset_derived_from',
+            attributes={},
+            end1={'guid': edge['source_guid']},
+            end2={'guid': edge['target_guid']}
+        )
+        atlas_client.relationship.create(relationship)
+```
+
+### DataHub Integration
+```python
+from datahub.emitter.mce_builder import make_dataset_urn
+from datahub.emitter.rest_emitter import DatahubRestEmitter
+from datahub.metadata.schema_classes import DatasetLineageTypeClass, UpstreamClass, UpstreamLineageClass
+
+def push_lineage_to_datahub(lineage_data: Dict, datahub_url: str):
+    """Push lineage to LinkedIn DataHub"""
+
+    emitter = DatahubRestEmitter(datahub_url)
+
+    for table, upstream_tables in lineage_data.items():
+        dataset_urn = make_dataset_urn(platform='snowflake', name=table)
+
+        # Create upstream lineage
+        upstream_lineage = UpstreamLineageClass(
+            upstreams=[
+                UpstreamClass(
+                    dataset=make_dataset_urn(platform='snowflake', name=upstream),
+                    type=DatasetLineageTypeClass.TRANSFORMED
+                )
+                for upstream in upstream_tables
+            ]
+        )
+
+        # Emit metadata
+        emitter.emit_mcp(
+            make_lineage_mcp(dataset_urn, upstream_lineage)
+        )
+```
+
+### Interactive Visualization (React + D3)
+```javascript
+// Example: Render lineage graph with D3.js
+import * as d3 from 'd3';
+
+function renderLineageGraph(graphData, containerId) {
+  const width = 960;
+  const height = 600;
+
+  const svg = d3.select(`#${containerId}`)
+    .append('svg')
+    .attr('width', width)
+    .attr('height', height);
+
+  // Create force simulation
+  const simulation = d3.forceSimulation(graphData.nodes)
+    .force('link', d3.forceLink(graphData.edges).id(d => d.id))
+    .force('charge', d3.forceManyBody().strength(-400))
+    .force('center', d3.forceCenter(width / 2, height / 2));
+
+  // Render edges
+  const link = svg.append('g')
+    .selectAll('line')
+    .data(graphData.edges)
+    .enter().append('line')
+    .attr('stroke', '#999')
+    .attr('stroke-width', 2);
+
+  // Render nodes
+  const node = svg.append('g')
+    .selectAll('circle')
+    .data(graphData.nodes)
+    .enter().append('circle')
+    .attr('r', 10)
+    .attr('fill', d => getNodeColor(d.type))
+    .call(d3.drag()
+      .on('start', dragStarted)
+      .on('drag', dragged)
+      .on('end', dragEnded));
+
+  // Add labels
+  const label = svg.append('g')
+    .selectAll('text')
+    .data(graphData.nodes)
+    .enter().append('text')
+    .text(d => d.label)
+    .attr('font-size', 12);
+
+  simulation.on('tick', () => {
+    link
+      .attr('x1', d => d.source.x)
+      .attr('y1', d => d.source.y)
+      .attr('x2', d => d.target.x)
+      .attr('y2', d => d.target.y);
+
+    node
+      .attr('cx', d => d.x)
+      .attr('cy', d => d.y);
+
+    label
+      .attr('x', d => d.x + 12)
+      .attr('y', d => d.y + 4);
+  });
+}
+```
+
+## References
+- OpenLineage Specification: https://openlineage.io/
+- Apache Atlas: https://atlas.apache.org/
+- LinkedIn DataHub: https://datahubproject.io/
+- Marquez (OpenLineage implementation): https://marquezproject.ai/
+- "Data Lineage: The Key to Understanding Your Data" (DataKitchen)
+- SQLLineage Library: https://github.com/reata/sqllineage

@@ -1,0 +1,682 @@
+---
+uid: pat-schema-evolution-policy
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-governance-team]
+last_updated: 2025-10-08
+tags: [governance, schema, evolution, compatibility, versioning]
+---
+
+# Schema Evolution Policy
+
+## Intent
+Define rules and processes for evolving data schemas over time while maintaining compatibility guarantees for consumers and preventing breaking changes.
+
+## Context
+- Data schemas change as business requirements evolve
+- Multiple consumers depend on schema stability
+- Breaking changes cause downstream pipeline failures
+- No clear process for coordinating schema changes
+- Unclear what changes are safe vs. breaking
+- Different compatibility requirements across datasets
+
+## Problem
+How do we evolve data schemas safely over time while maintaining backward/forward compatibility guarantees and preventing disruption to existing consumers?
+
+## Forces
+- **Innovation vs. Stability**: New features require schema changes; consumers need stability
+- **Producer vs. Consumer Control**: Who dictates compatibility requirements?
+- **Versioning Overhead**: Multiple schema versions increase complexity
+- **Breaking Change Necessity**: Sometimes breaking changes are unavoidable
+- **Discovery**: Consumers need to know when schemas change
+
+## Solution
+Implement a formal schema evolution policy with compatibility modes, allowed/blocked changes, versioning strategy, and change approval process.
+
+### Compatibility Modes
+
+**1. Backward Compatibility (Consumers Read New Data with Old Schema)**
+```yaml
+schema_evolution:
+  compatibility_mode: backward
+
+  # Old consumers can read new data
+  # Safe changes only
+  allowed_changes:
+    - add_optional_column
+    - delete_optional_column
+    - promote_optional_to_required: false
+    - widen_type: true  # int -> long, float -> double
+
+  blocked_changes:
+    - remove_required_column
+    - add_required_column
+    - narrow_type  # long -> int
+    - change_column_name
+    - change_column_type_incompatible
+
+  example:
+    old_schema: |
+      - order_id: string
+      - amount: int
+
+    new_schema: |
+      - order_id: string
+      - amount: long  # Widened type (safe)
+      - discount: float?  # New optional field (safe)
+```
+
+**2. Forward Compatibility (Producers Write Old Data to New Schema)**
+```yaml
+schema_evolution:
+  compatibility_mode: forward
+
+  # New consumers can read old data
+  allowed_changes:
+    - add_required_column_with_default
+    - delete_required_column
+    - narrow_type_with_validation
+
+  blocked_changes:
+    - remove_default_value
+    - add_column_without_default
+
+  example:
+    old_data: |
+      {"order_id": "123", "amount": 100}
+
+    new_schema: |
+      - order_id: string
+      - amount: int
+      - status: string (default: "pending")  # Safe: has default
+```
+
+**3. Full Compatibility (Bidirectional)**
+```yaml
+schema_evolution:
+  compatibility_mode: full
+
+  # Both backward AND forward compatible
+  # Most restrictive: only the safest changes
+  allowed_changes:
+    - add_optional_column
+    - delete_optional_column
+
+  blocked_changes:
+    - add_required_column  # Even with default
+    - remove_required_column
+    - change_any_type
+    - rename_column
+
+  use_case: "Long-term stable APIs, regulatory data"
+```
+
+**4. None (No Compatibility Guarantee)**
+```yaml
+schema_evolution:
+  compatibility_mode: none
+
+  # Breaking changes allowed
+  # Requires coordinated rollout
+  allowed_changes:
+    - any_change
+
+  required_process:
+    - notify_all_consumers: 14 days advance
+    - dual_write_period: 30 days
+    - consumer_migration_tracking: true
+    - rollback_plan: required
+```
+
+### Policy Configuration
+
+**Complete Evolution Policy**
+```yaml
+schema_evolution_policy:
+  id: sep-orders-production
+  applies_to:
+    datasets: [orders, customers, products]
+    environments: [production, staging]
+
+  default_compatibility: backward
+
+  compatibility_by_tier:
+    tier_1_critical:
+      compatibility: full
+      datasets: [orders, payments, transactions]
+      rationale: "Financial data requiring maximum stability"
+
+    tier_2_analytics:
+      compatibility: backward
+      datasets: [events, logs, metrics]
+      rationale: "Analytics can handle new fields"
+
+    tier_3_experimental:
+      compatibility: none
+      datasets: [ml_features, experiments]
+      rationale: "Rapid iteration needed"
+
+  versioning_strategy:
+    scheme: semantic  # major.minor.patch
+
+    version_bump_rules:
+      major:
+        - remove_required_column
+        - change_column_type_incompatible
+        - rename_column
+        - change_partitioning_key
+
+      minor:
+        - add_optional_column
+        - add_required_column_with_default
+        - widen_type
+
+      patch:
+        - update_description
+        - add_constraint_relaxation
+        - fix_typo_in_column_name_comment
+
+  change_approval_process:
+    minor_change:
+      approval_required: false
+      notification: slack
+      automated_deployment: true
+
+    major_change:
+      approval_required: true
+      approvers:
+        - data_governance_team
+        - all_registered_consumers
+      slo: 5 business days
+      notification: [email, slack, pagerduty]
+      migration_plan_required: true
+      rollback_plan_required: true
+
+  type_evolution_matrix:
+    # What type changes are allowed
+    # from -> to
+    type_promotions:
+      int32 -> int64: allowed
+      int64 -> int32: blocked
+      float32 -> float64: allowed
+      float64 -> float32: blocked
+      string -> varchar: blocked  # Potential truncation
+      varchar -> string: allowed  # Safe expansion
+
+    nullability_changes:
+      nullable -> required: blocked  # Breaking
+      required -> nullable: allowed  # Safe (backward compatible)
+
+  column_evolution_rules:
+    rename:
+      method: alias  # Keep old name as alias
+      deprecation_period: 90 days
+      example: |
+        # Old: customer_name
+        # New: customer_full_name
+        # Transition: Both names point to same column for 90 days
+
+    remove:
+      method: soft_delete
+      steps:
+        - mark_deprecated: true
+        - deprecation_period: 90 days
+        - populate_with_null: true
+        - physical_removal: after_consumer_migration
+
+    add_required:
+      blocked: true
+      workaround: add_as_optional_first_then_populate
+
+  default_value_policy:
+    new_columns:
+      default_required: true
+      allowed_defaults:
+        - null
+        - static_value
+        - system_generated  # e.g., current_timestamp
+
+    changing_defaults:
+      requires_approval: true
+      impact_analysis: required
+
+  schema_registry_integration:
+    registry: confluent_schema_registry
+    subject_naming: "{dataset}-{environment}-value"
+
+    validation:
+      on_publish: true
+      compatibility_check: true
+      breaking_change_detection: true
+
+    metadata:
+      store_changelog: true
+      track_consumers: true
+      impact_analysis: true
+
+  documentation_requirements:
+    required_for_all_changes:
+      - change_description
+      - business_justification
+      - consumer_impact_assessment
+
+    required_for_major_changes:
+      - migration_guide
+      - example_queries_before_after
+      - rollback_procedure
+
+  testing_requirements:
+    minor_changes:
+      - unit_tests: required
+      - integration_tests: recommended
+
+    major_changes:
+      - unit_tests: required
+      - integration_tests: required
+      - consumer_acceptance_tests: required
+      - canary_deployment: required
+
+  monitoring:
+    track_metrics:
+      - schema_version_usage  # Which versions are active
+      - consumer_version_lag  # Consumers on old versions
+      - compatibility_violations
+      - schema_change_frequency
+
+    alerts:
+      - name: consumer_on_deprecated_version
+        condition: consumer using version marked deprecated
+        severity: warning
+
+      - name: multiple_active_versions
+        condition: more than 2 active major versions
+        severity: medium
+
+      - name: compatibility_violation
+        condition: incompatible schema published
+        severity: critical
+```
+
+## Structure
+
+### Schema Change Workflow
+
+```yaml
+schema_change_workflow:
+  1_propose:
+    action: create_pull_request
+    includes:
+      - updated_schema_definition
+      - version_bump_justification
+      - compatibility_check_results
+      - consumer_impact_analysis
+
+  2_validate:
+    automated_checks:
+      - schema_syntax_validation
+      - compatibility_mode_enforcement
+      - breaking_change_detection
+      - version_number_correctness
+
+  3_review:
+    human_approval:
+      - schema_owner_team
+      - data_governance (if major change)
+      - affected_consumers (if breaking change)
+
+  4_test:
+    validation_tests:
+      - backward_compatibility_test
+      - forward_compatibility_test
+      - consumer_integration_tests
+
+  5_deploy:
+    rollout_strategy:
+      - publish_to_schema_registry
+      - update_documentation
+      - notify_consumers
+      - monitor_adoption
+
+  6_monitor:
+    post_deployment:
+      - track_consumer_migration
+      - monitor_compatibility_violations
+      - collect_feedback
+```
+
+## Consequences
+
+### Benefits
+- **Predictability**: Clear rules for what changes are allowed
+- **Safety**: Automated validation prevents breaking changes
+- **Communication**: Formal process ensures consumer notification
+- **Versioning Clarity**: Semantic versioning conveys impact
+- **Auditability**: All changes tracked and justified
+- **Consumer Protection**: Compatibility guarantees reduce breakage
+
+### Drawbacks
+- **Change Friction**: Formal process slows rapid iteration
+- **Coordination Overhead**: Major changes require multi-team alignment
+- **Version Proliferation**: Supporting multiple versions adds complexity
+- **Tooling Dependency**: Requires schema registry and validation tools
+- **Cultural Shift**: Teams must adopt disciplined approach
+
+## Applicability
+
+**Use when**:
+- Multiple teams consume shared datasets
+- Schema changes have caused production incidents
+- Data has external consumers (APIs, partners)
+- Regulatory compliance requires change control
+- Long-term data stability is critical
+
+**Avoid when**:
+- Single team owns producer and all consumers
+- Exploratory/experimental datasets
+- Rapid prototyping phase
+- Data is not shared beyond team boundary
+
+## Required Traits
+- **Schema Registry**: Centralized schema storage and versioning
+- **Compatibility Validation**: Automated checking of schema changes
+- **Version Control**: Schemas stored as code
+- **Consumer Registry**: Track who consumes each dataset
+- **CI/CD Integration**: Automated validation in deployment pipeline
+
+## Related Patterns
+- **Complements**: `pat-data-contract`, `pat-schema-enforcement`, `pat-catalog-registration`
+- **Enables**: `pat-contract-testing`, `pat-dual-write`
+- **Conflicts with**: `apn-cowboy-schema-changes`, `apn-schema-sprawl`
+
+## Tradeoffs
+
+| Compatibility Mode | Change Freedom | Consumer Safety | Version Complexity | Use Case |
+|-------------------|----------------|-----------------|-------------------|----------|
+| **None** | Maximum | Minimum | Low | Experiments, internal tools |
+| **Backward** | Medium | High | Medium | Most production data |
+| **Forward** | Medium | Medium | Medium | Event streams, logs |
+| **Full** | Minimum | Maximum | High | APIs, regulated data |
+
+## Checks
+```yaml
+checks:
+  - id: chk-schema-versioned
+    type: presence
+    description: All schemas must have semantic version
+    severity: error
+
+  - id: chk-compatibility-mode-set
+    type: presence
+    description: Schema must declare compatibility mode
+    severity: error
+
+  - id: chk-breaking-change-approval
+    type: validation
+    description: Breaking changes require governance approval
+    severity: error
+    condition: is_breaking_change == true
+
+  - id: chk-migration-guide-exists
+    type: presence
+    description: Major version bumps must include migration guide
+    severity: error
+    condition: version_change == major
+
+  - id: chk-consumer-notification
+    type: process
+    description: Major changes must notify all consumers
+    severity: error
+    condition: version_change == major
+```
+
+## Metrics to Watch
+- `schema_versions_active` (gauge) - Number of active schema versions
+- `schema_compatibility_violations` (counter) - Failed compatibility checks
+- `schema_change_rate` (counter) - Changes by type (major/minor/patch)
+- `consumer_version_lag_days` (histogram) - Time consumers are behind latest
+- `deprecated_version_usage` (gauge) - Consumers on deprecated versions
+- `breaking_change_frequency` (counter) - How often breaking changes occur
+
+## Known Uses
+- **Confluent Schema Registry**: Avro/Protobuf/JSON schema evolution
+- **AWS Glue Schema Registry**: Schema versioning for streaming/batch
+- **Google BigQuery**: Column addition/deletion policies
+- **Apache Iceberg**: Schema evolution in table format
+- **Delta Lake**: Schema evolution and enforcement
+
+## Implementation Examples
+
+### Compatibility Validation in CI
+```python
+from schema_registry.client import SchemaRegistryClient
+from schema_registry.serializers import AvroSerializer
+
+def validate_schema_compatibility(new_schema_path: str, subject: str):
+    """Validate schema compatibility before deployment"""
+
+    registry_client = SchemaRegistryClient({'url': 'http://schema-registry:8081'})
+
+    # Load new schema
+    with open(new_schema_path) as f:
+        new_schema = f.read()
+
+    # Test compatibility against latest version
+    is_compatible = registry_client.test_compatibility(
+        subject=subject,
+        schema=new_schema
+    )
+
+    if not is_compatible:
+        raise ValueError(f"Schema not compatible with {subject}")
+
+    # Get compatibility mode
+    config = registry_client.get_compatibility(subject)
+    print(f"Compatibility mode: {config}")
+
+    return is_compatible
+```
+
+### Type Evolution Validator
+```python
+from typing import Dict, Tuple
+
+class TypeEvolutionValidator:
+    """Validate type changes according to policy"""
+
+    SAFE_PROMOTIONS = {
+        ('int', 'long'): True,
+        ('float', 'double'): True,
+        ('varchar', 'string'): True,
+    }
+
+    UNSAFE_DEMOTIONS = {
+        ('long', 'int'): True,
+        ('double', 'float'): True,
+        ('string', 'varchar'): True,
+    }
+
+    def validate_type_change(
+        self,
+        old_type: str,
+        new_type: str,
+        column_name: str
+    ) -> Tuple[bool, str]:
+        """Check if type change is allowed"""
+
+        if old_type == new_type:
+            return True, "No change"
+
+        # Check safe promotions
+        if (old_type, new_type) in self.SAFE_PROMOTIONS:
+            return True, f"Safe promotion: {old_type} -> {new_type}"
+
+        # Check unsafe demotions
+        if (old_type, new_type) in self.UNSAFE_DEMOTIONS:
+            return False, f"Unsafe demotion: {old_type} -> {new_type}"
+
+        # Incompatible change
+        return False, f"Incompatible type change: {old_type} -> {new_type}"
+
+    def validate_nullability_change(
+        self,
+        old_nullable: bool,
+        new_nullable: bool,
+        column_name: str
+    ) -> Tuple[bool, str]:
+        """Check if nullability change is allowed"""
+
+        if old_nullable == new_nullable:
+            return True, "No change"
+
+        # Making required -> nullable is safe (backward compatible)
+        if not old_nullable and new_nullable:
+            return True, "Safe: required -> nullable"
+
+        # Making nullable -> required is breaking
+        if old_nullable and not new_nullable:
+            return False, "Breaking: nullable -> required"
+
+        return True, "No change"
+
+# Usage
+validator = TypeEvolutionValidator()
+is_valid, message = validator.validate_type_change('int', 'long', 'order_count')
+print(f"Valid: {is_valid}, Reason: {message}")
+```
+
+### Schema Version Comparison
+```python
+import json
+from deepdiff import DeepDiff
+
+def detect_breaking_changes(old_schema: dict, new_schema: dict) -> dict:
+    """Detect breaking changes between schema versions"""
+
+    breaking_changes = []
+    safe_changes = []
+
+    old_fields = {f['name']: f for f in old_schema['fields']}
+    new_fields = {f['name']: f for f in new_schema['fields']}
+
+    # Removed fields
+    for name in old_fields:
+        if name not in new_fields:
+            if old_fields[name].get('nullable', True) == False:
+                breaking_changes.append({
+                    'type': 'removed_required_field',
+                    'field': name,
+                    'severity': 'major'
+                })
+            else:
+                safe_changes.append({
+                    'type': 'removed_optional_field',
+                    'field': name,
+                    'severity': 'minor'
+                })
+
+    # Added fields
+    for name in new_fields:
+        if name not in old_fields:
+            if new_fields[name].get('nullable', True) == False:
+                if 'default' not in new_fields[name]:
+                    breaking_changes.append({
+                        'type': 'added_required_field_no_default',
+                        'field': name,
+                        'severity': 'major'
+                    })
+                else:
+                    safe_changes.append({
+                        'type': 'added_required_field_with_default',
+                        'field': name,
+                        'severity': 'minor'
+                    })
+            else:
+                safe_changes.append({
+                    'type': 'added_optional_field',
+                    'field': name,
+                    'severity': 'patch'
+                })
+
+    # Changed fields
+    for name in old_fields:
+        if name in new_fields:
+            old_field = old_fields[name]
+            new_field = new_fields[name]
+
+            # Type change
+            if old_field['type'] != new_field['type']:
+                if is_type_promotion(old_field['type'], new_field['type']):
+                    safe_changes.append({
+                        'type': 'type_widened',
+                        'field': name,
+                        'from': old_field['type'],
+                        'to': new_field['type'],
+                        'severity': 'minor'
+                    })
+                else:
+                    breaking_changes.append({
+                        'type': 'type_changed_incompatible',
+                        'field': name,
+                        'from': old_field['type'],
+                        'to': new_field['type'],
+                        'severity': 'major'
+                    })
+
+    return {
+        'breaking_changes': breaking_changes,
+        'safe_changes': safe_changes,
+        'is_breaking': len(breaking_changes) > 0,
+        'recommended_version_bump': calculate_version_bump(breaking_changes, safe_changes)
+    }
+
+def calculate_version_bump(breaking: list, safe: list) -> str:
+    """Determine semantic version bump"""
+    if breaking:
+        return 'major'
+    elif any(c['severity'] == 'minor' for c in safe):
+        return 'minor'
+    else:
+        return 'patch'
+```
+
+### Delta Lake Schema Evolution
+```python
+from pyspark.sql import SparkSession
+
+# Enable schema evolution in Delta Lake
+spark = SparkSession.builder \
+    .config("spark.databricks.delta.schema.autoMerge.enabled", "true") \
+    .getOrCreate()
+
+# Write with automatic schema evolution
+df_new_schema = spark.read.parquet("s3://new-data/")
+
+df_new_schema.write \
+    .format("delta") \
+    .mode("append") \
+    .option("mergeSchema", "true") \  # Allow schema evolution
+    .save("s3://lake/gold/orders/")
+
+# Check schema evolution history
+delta_table = DeltaTable.forPath(spark, "s3://lake/gold/orders/")
+history = delta_table.history()
+schema_changes = history.filter("operation == 'MERGE SCHEMA'")
+schema_changes.show()
+```
+
+## References
+- Confluent. "Schema Evolution and Compatibility." 2023.
+  https://docs.confluent.io/platform/current/schema-registry/avro.html
+  Relevance: Definitive guide to Avro schema evolution
+
+- Martin Kleppmann. "Designing Data-Intensive Applications." O'Reilly, 2017.
+  Relevance: Schema evolution patterns and compatibility modes
+
+- Apache Iceberg. "Schema Evolution." 2023.
+  https://iceberg.apache.org/docs/latest/evolution/
+  Relevance: Table format schema evolution approach
+
+- Databricks. "Delta Lake Schema Evolution." 2023.
+  https://docs.databricks.com/delta/schema-evolution.html
+  Relevance: Practical implementation in lakehouse architecture

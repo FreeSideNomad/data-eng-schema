@@ -1,0 +1,873 @@
+---
+uid: pat-zorder-clustering
+name: Z-Order and Data Clustering
+category: storage
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [z-order, clustering, data-layout, query-optimization, performance]
+---
+
+# Z-Order and Data Clustering
+
+## Intent
+Optimize data layout through multi-dimensional clustering techniques (Z-ordering, Hilbert curves, sort-based clustering) to dramatically improve query performance for specific access patterns by colocating related data.
+
+## Context
+- Traditional row-based or column-based layouts don't optimize for multi-dimensional queries
+- Queries often filter on multiple columns simultaneously (e.g., WHERE user_id = X AND date = Y)
+- Data locality improves when related records are stored physically close together
+- Columnar formats (Parquet, ORC) benefit from data skipping with min/max statistics
+- Cloud object storage makes sequential reads much faster than random access
+- Modern table formats (Delta, Iceberg, Hudi) support advanced clustering strategies
+- Query engines use file-level statistics to skip irrelevant data files
+
+## Problem
+How do we organize data layout to optimize query performance when queries filter on multiple dimensions simultaneously, without requiring separate indexes or materialized views for each query pattern?
+
+## Forces
+- **Multi-dimensional Access vs. Single-dimension Sorting**: Traditional sorting optimizes one dimension
+- **Write Amplification vs. Query Performance**: Clustering requires rewriting data
+- **Column Cardinality vs. Clustering Benefit**: High-cardinality columns benefit most from clustering
+- **Data Skew vs. Even Distribution**: Skewed data reduces clustering effectiveness
+- **Column Selection vs. Query Coverage**: Limited columns can be optimally clustered
+- **Maintenance Frequency vs. Data Drift**: Data layout degrades as new data arrives
+- **File Size vs. Data Skipping**: Larger files reduce skipping granularity
+
+## Solution
+Apply multi-dimensional clustering techniques—primarily Z-ordering (space-filling curves) or sort-based clustering—to organize data layout so that records likely to be queried together are physically colocated, enabling efficient data skipping and reduced I/O.
+
+### Core Clustering Techniques
+
+**1. Z-Order (Space-Filling Curve)**
+Maps multi-dimensional data to one dimension while preserving locality.
+
+**2. Hilbert Curve**
+Alternative space-filling curve with better locality preservation than Z-order.
+
+**3. Sort-Based Clustering**
+Simple multi-column sorting for specific query patterns.
+
+**4. Partition + Cluster**
+Combine partitioning with intra-partition clustering.
+
+### Clustering Patterns
+
+**Pattern 1: User Analytics (High-Cardinality Dimensions)**
+```yaml
+clustering:
+  user_events:
+    strategy: z_order
+    columns: [user_id, event_type, session_id]
+
+    rationale: |
+      Queries typically filter by user_id AND event_type.
+      High cardinality (millions of users, hundreds of event types).
+      Z-order provides ~10x better data skipping than simple sorting.
+
+    implementation:
+      table_format: delta_lake
+      schedule: "0 3 * * *"  # Daily at 3 AM
+      partition_filter: "dt >= current_date() - interval 7 days"
+      target_file_size_mb: 512
+
+    expected_improvement:
+      query_latency_reduction: "70-90%"
+      data_scanned_reduction: "80-95%"
+      io_reduction: "80-90%"
+```
+
+**Pattern 2: E-commerce Orders (Time + Dimension)**
+```yaml
+clustering:
+  orders:
+    strategy: z_order
+    columns: [customer_id, order_date, product_category]
+
+    rationale: |
+      Common queries: customer order history, daily orders by category.
+      Partitioned by order_date, clustered within partitions.
+
+    implementation:
+      table_format: iceberg
+      partition_columns: [order_date]
+      sort_order: [customer_id, product_category]
+      schedule: "0 2 * * *"
+      target_file_size_mb: 1024
+```
+
+**Pattern 3: IoT Telemetry (Spatial + Temporal)**
+```yaml
+clustering:
+  sensor_data:
+    strategy: hilbert_curve
+    columns: [device_id, timestamp, location_hash]
+
+    rationale: |
+      Hilbert curve preserves spatial locality better than Z-order.
+      Queries filter by device and time range.
+
+    implementation:
+      table_format: hudi
+      partition_columns: [dt, region]
+      clustering_columns: [device_id, timestamp]
+      schedule: "0 */6 * * *"  # Every 6 hours
+```
+
+**Pattern 4: Point Lookups (Single High-Cardinality Key)**
+```yaml
+clustering:
+  customer_profile:
+    strategy: sort
+    columns: [customer_id]
+
+    rationale: |
+      Primary access pattern: point lookups by customer_id.
+      Simple sorting sufficient for single-dimension access.
+
+    implementation:
+      table_format: delta_lake
+      schedule: "0 4 * * SUN"  # Weekly
+      target_file_size_mb: 512
+```
+
+## Structure
+
+### Delta Lake Z-ORDER Configuration
+```yaml
+tables:
+  - id: tbl-events
+    name: events
+    format: delta
+    location: s3://data-lake/silver/events/
+
+    partitioning:
+      columns: [dt]
+      partition_filter_required: true
+
+    clustering:
+      enabled: true
+      technique: z_order
+
+      columns:
+        - name: user_id
+          cardinality: high  # ~10M distinct values
+          selectivity: high  # Frequently in WHERE clause
+
+        - name: event_type
+          cardinality: medium  # ~500 distinct values
+          selectivity: high
+
+        - name: session_id
+          cardinality: high  # ~50M distinct values
+          selectivity: medium
+
+      optimization:
+        schedule: "0 3 * * *"  # Daily 3 AM
+
+        partition_strategy:
+          recent_partitions:
+            filter: "dt >= current_date() - interval 7 days"
+            frequency: daily
+
+          historical_partitions:
+            filter: "dt < current_date() - interval 7 days"
+            frequency: weekly
+
+        target_file_size_mb: 512
+        max_file_size_mb: 1024
+
+      validation:
+        check_cardinality: true
+        min_distinct_values: 1000
+        warn_low_selectivity: true
+
+    properties:
+      delta.dataSkippingNumIndexedCols: 32  # Track stats for data skipping
+
+# Example optimization command
+optimization_sql: |
+  OPTIMIZE events
+  WHERE dt >= current_date() - interval 7 days
+  ZORDER BY (user_id, event_type, session_id)
+```
+
+### Iceberg Sort Order Configuration
+```yaml
+tables:
+  - id: tbl-orders
+    name: orders
+    format: iceberg
+    location: s3://data-lake/iceberg/orders/
+
+    partitioning:
+      spec:
+        - type: day
+          field: order_date
+
+    sort_order:
+      - field: customer_id
+        direction: asc
+        null_order: nulls_first
+
+      - field: order_date
+        direction: desc
+        null_order: nulls_last
+
+      - field: total_amount
+        direction: desc
+        null_order: nulls_last
+
+    clustering:
+      rewrite_strategy: binpack_and_sort
+      schedule: "0 2 * * *"
+
+      target_file_size_mb: 512
+      min_input_files: 5
+
+      sort_execution:
+        partial_progress_enabled: true
+        max_concurrent_rewrites: 10
+
+# Example rewrite with sorting
+rewrite_sql: |
+  CALL glue_catalog.system.rewrite_data_files(
+    table => 'production.orders',
+    strategy => 'sort',
+    sort_order => 'customer_id ASC NULLS FIRST, order_date DESC',
+    where => 'order_date >= current_date() - interval 30 days',
+    options => map(
+      'target-file-size-bytes', '536870912',
+      'partial-progress.enabled', 'true'
+    )
+  )
+```
+
+### Hudi Clustering Configuration
+```yaml
+tables:
+  - id: tbl-user-activity
+    name: user_activity
+    format: hudi
+    table_type: MERGE_ON_READ
+    base_path: s3://data-lake/hudi/user_activity/
+
+    clustering:
+      enabled: true
+      inline: false
+      async: true
+
+      plan_strategy:
+        class: org.apache.hudi.client.clustering.plan.strategy.SparkSizeBasedClusteringPlanStrategy
+
+        sort_columns: [user_id, activity_timestamp, activity_type]
+
+        target_file_max_bytes: 1073741824  # 1GB
+        small_file_limit_bytes: 629145600  # 600MB
+        max_num_groups: 30
+
+      execution_strategy:
+        class: org.apache.hudi.client.clustering.run.strategy.SparkSortAndSizeExecutionStrategy
+
+      update_strategy:
+        class: org.apache.hudi.client.clustering.update.strategy.SparkRejectUpdateStrategy  # Block updates during clustering
+
+      schedule:
+        trigger: num_commits
+        commits_threshold: 4
+
+# Example Hudi configuration
+hudi_clustering_options:
+  hoodie.clustering.async.enabled: "true"
+  hoodie.clustering.inline: "false"
+  hoodie.clustering.plan.strategy.sort.columns: "user_id,activity_timestamp"
+  hoodie.clustering.plan.strategy.target.file.max.bytes: "1073741824"
+```
+
+## Consequences
+
+### Benefits
+- **Dramatic Query Speedup**: 10-100x faster for multi-dimensional queries
+- **Reduced I/O**: 80-95% reduction in data scanned through data skipping
+- **Lower Costs**: Fewer S3 requests, reduced compute time
+- **Improved Cache Hit Rate**: Related data colocated improves caching
+- **Statistics-Based Pruning**: Better min/max statistics for file skipping
+- **Multi-Query Optimization**: Single clustering benefits multiple query patterns
+- **No Index Overhead**: Unlike traditional indexes, no separate index structures
+- **Scalable**: Works at petabyte scale without centralized indexes
+
+### Drawbacks
+- **Write Amplification**: Data must be rewritten to apply clustering
+- **Compute Cost**: Clustering operations consume significant resources
+- **Limited Dimensions**: Typically 2-4 columns, diminishing returns beyond that
+- **Data Drift**: Clustering degrades as new unordered data arrives
+- **Not a Silver Bullet**: Benefits depend on query patterns matching clustered columns
+- **Blocking Operations**: Clustering can take hours for large tables
+- **Column Selection Critical**: Wrong columns provide little benefit
+
+## Applicability
+
+**Use when**:
+- Queries filter on multiple high-cardinality columns simultaneously
+- Query patterns are known and relatively stable
+- Read performance is critical (analytics, dashboards)
+- Data volume is large (>100GB, benefits scale with size)
+- Using columnar formats with statistics-based pruning
+- Tables are partitioned but queries still scan too much data
+- Cost of rewriting data is justified by query savings
+
+**Avoid when**:
+- Queries access random subsets of columns (unpredictable patterns)
+- Tables are write-heavy with rare queries
+- Data volume is small (<10GB, overhead exceeds benefit)
+- Queries are already fast enough
+- Frequent schema changes affect clustering columns
+- Write latency is more critical than read performance
+
+## Required Traits
+- `pat-compaction` - File consolidation with clustering
+- `pat-partitioning-strategies` - Combine partitioning with clustering
+- `pat-columnar-storage` - Requires columnar format with statistics
+- `pat-monitoring-observability` - Track clustering effectiveness
+
+## Related Patterns
+- **Complements**: `pat-partitioning-strategies`, `pat-data-skipping`
+- **Requires**: `pat-compaction`, `pat-columnar-storage`
+- **Alternative**: Materialized views, manual partitioning
+- **Solves**: Multi-dimensional query performance, excessive data scanning
+
+## Tradeoffs
+
+| Dimension | Z-Order Clustering | Simple Sorting | No Clustering |
+|-----------|-------------------|----------------|---------------|
+| Multi-Dim Query Performance | Excellent | Poor | Very Poor |
+| Single-Dim Query Performance | Good | Excellent | Poor |
+| Write Amplification | High | High | None |
+| Maintenance Complexity | High | Medium | None |
+| Storage Efficiency | Good | Good | Fair |
+| Implementation Complexity | Medium | Low | None |
+
+## Checks
+```yaml
+checks:
+  - id: chk-clustering-column-cardinality
+    type: validation
+    description: Clustered columns should have high cardinality
+    severity: warning
+    condition: |
+      COUNT(DISTINCT clustering_column) >= 1000
+
+  - id: chk-clustering-selectivity
+    type: analysis
+    description: Clustered columns should appear in WHERE clauses
+    severity: warning
+    threshold:
+      column_query_frequency: 0.5  # 50% of queries
+
+  - id: chk-zorder-column-count
+    type: validation
+    description: Limit Z-ORDER columns to 2-4 for effectiveness
+    severity: warning
+    condition: |
+      LENGTH(z_order_columns) <= 4
+
+  - id: chk-data-skipping-ratio
+    type: metric
+    description: Monitor data skipping effectiveness
+    severity: warning
+    threshold:
+      files_scanned_ratio: 0.3  # Should scan <30% of files
+
+  - id: chk-clustering-freshness
+    type: metric
+    description: Alert on stale clustering
+    severity: warning
+    threshold:
+      days_since_last_cluster: 7
+
+  - id: chk-query-improvement
+    type: metric
+    description: Validate clustering improves query performance
+    severity: warning
+    threshold:
+      p95_latency_reduction: 0.5  # 50% improvement
+```
+
+## Metrics to Watch
+- `data_skipping_files_pruned_percent` (gauge) - % of files skipped
+- `data_skipping_bytes_pruned_percent` (gauge) - % of data skipped
+- `clustering_data_rewritten_gb` (counter)
+- `clustering_duration_seconds` (histogram)
+- `clustering_cost_usd` (counter)
+- `query_latency_p95_before_clustering` (gauge)
+- `query_latency_p95_after_clustering` (gauge)
+- `file_statistics_min_max_accuracy` (gauge)
+- `clustering_column_correlation` (gauge) - How well columns correlate
+- `days_since_last_clustering` (gauge)
+
+## Known Uses
+
+**Use Case 1: Advertising Analytics Platform**
+- Context: 100B daily ad impressions, queries by user_id + campaign_id
+- Clustering: Z-ORDER BY (user_id, campaign_id, timestamp)
+- Outcome: 95% reduction in data scanned, query time 5min → 15sec
+
+**Use Case 2: Financial Fraud Detection**
+- Context: Transaction history, queries by account_id + merchant_id + amount_range
+- Clustering: Z-ORDER BY (account_id, merchant_id)
+- Outcome: 90% fewer files scanned, real-time fraud detection enabled
+
+**Use Case 3: Supply Chain Tracking**
+- Context: Package tracking events, queries by package_id + location + time
+- Clustering: Hilbert curve on (package_id, location_hash)
+- Outcome: 10x faster package journey queries
+
+**Use Case 4: Customer 360 Analytics**
+- Context: Customer interactions across channels, queries by customer_id + channel + date
+- Clustering: SORT BY customer_id, date DESC
+- Outcome: 80% faster customer profile queries, reduced cost by 60%
+
+## Implementation Examples
+
+### Delta Lake Z-ORDER Implementation
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col
+import time
+
+spark = SparkSession.builder \
+    .appName("delta-zorder") \
+    .config("spark.databricks.delta.optimizeWrite.enabled", "true") \
+    .getOrCreate()
+
+table_path = "s3://data-lake/silver/events"
+table_name = "events"
+
+def analyze_query_before_clustering():
+    """
+    Benchmark query performance before clustering
+    """
+    query = """
+        SELECT COUNT(*), AVG(duration)
+        FROM events
+        WHERE user_id = 'user_12345'
+          AND event_type = 'page_view'
+          AND dt >= '2025-10-01'
+    """
+
+    start = time.time()
+    result = spark.sql(query).collect()
+    duration = time.time() - start
+
+    print(f"Query before clustering: {duration:.2f}s")
+    return duration
+
+def apply_zorder_clustering():
+    """
+    Apply Z-ORDER clustering to optimize data layout
+    """
+    print("Applying Z-ORDER clustering...")
+
+    # Z-ORDER recent partitions
+    spark.sql("""
+        OPTIMIZE events
+        WHERE dt >= current_date() - interval 7 days
+        ZORDER BY (user_id, event_type, session_id)
+    """).show(truncate=False)
+
+    print("Z-ORDER clustering completed")
+
+def analyze_query_after_clustering():
+    """
+    Benchmark query performance after clustering
+    """
+    query = """
+        SELECT COUNT(*), AVG(duration)
+        FROM events
+        WHERE user_id = 'user_12345'
+          AND event_type = 'page_view'
+          AND dt >= '2025-10-01'
+    """
+
+    start = time.time()
+    result = spark.sql(query).collect()
+    duration = time.time() - start
+
+    print(f"Query after clustering: {duration:.2f}s")
+    return duration
+
+def analyze_data_skipping():
+    """
+    Analyze data skipping effectiveness
+    """
+    # Enable data skipping statistics
+    spark.conf.set("spark.databricks.delta.stats.collect", "true")
+
+    # Query with explain to see file pruning
+    explain_query = """
+        EXPLAIN COST
+        SELECT COUNT(*)
+        FROM events
+        WHERE user_id = 'user_12345'
+          AND event_type = 'page_view'
+          AND dt >= '2025-10-01'
+    """
+
+    spark.sql(explain_query).show(truncate=False)
+
+    # Get detailed table stats
+    detail = spark.sql("DESCRIBE DETAIL events").collect()[0]
+    print(f"Total files: {detail['numFiles']}")
+    print(f"Table size: {detail['sizeInBytes'] / (1024**3):.2f} GB")
+
+def compare_clustering_strategies():
+    """
+    Compare different column orderings
+    """
+    strategies = [
+        ("user_id, event_type", "Primary key + type"),
+        ("event_type, user_id", "Type + primary key"),
+        ("user_id, event_type, session_id", "3-column Z-ORDER"),
+    ]
+
+    test_query = """
+        SELECT COUNT(*)
+        FROM events
+        WHERE user_id IN ('user_1', 'user_2', 'user_3')
+          AND event_type = 'page_view'
+          AND dt = '2025-10-08'
+    """
+
+    for columns, description in strategies:
+        print(f"\nTesting: {description}")
+        print(f"Z-ORDER BY ({columns})")
+
+        # Apply clustering
+        spark.sql(f"""
+            OPTIMIZE events
+            WHERE dt = '2025-10-08'
+            ZORDER BY ({columns})
+        """)
+
+        # Benchmark
+        start = time.time()
+        spark.sql(test_query).collect()
+        duration = time.time() - start
+        print(f"Query time: {duration:.2f}s")
+
+# Execute clustering analysis
+print("=== Clustering Performance Analysis ===")
+before = analyze_query_before_clustering()
+apply_zorder_clustering()
+after = analyze_query_after_clustering()
+
+improvement = (before - after) / before * 100
+print(f"\nPerformance improvement: {improvement:.1f}%")
+
+analyze_data_skipping()
+```
+
+### Iceberg Sort-Based Clustering
+```python
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName("iceberg-clustering") \
+    .config("spark.sql.catalog.glue_catalog", "org.apache.iceberg.spark.SparkCatalog") \
+    .config("spark.sql.catalog.glue_catalog.catalog-impl", "org.apache.iceberg.aws.glue.GlueCatalog") \
+    .getOrCreate()
+
+def create_table_with_sort_order():
+    """
+    Create Iceberg table with sort order
+    """
+    spark.sql("""
+        CREATE TABLE glue_catalog.production.orders (
+            order_id STRING,
+            customer_id STRING,
+            order_date DATE,
+            product_category STRING,
+            total_amount DECIMAL(10,2)
+        )
+        USING iceberg
+        PARTITIONED BY (days(order_date))
+        TBLPROPERTIES (
+            'write.format.default' = 'parquet',
+            'write.target-file-size-bytes' = '536870912'
+        )
+    """)
+
+    # Set sort order
+    spark.sql("""
+        ALTER TABLE glue_catalog.production.orders
+        WRITE ORDERED BY customer_id, order_date DESC
+    """)
+
+def rewrite_with_sorting():
+    """
+    Rewrite data files with sorting
+    """
+    spark.sql("""
+        CALL glue_catalog.system.rewrite_data_files(
+            table => 'production.orders',
+            strategy => 'sort',
+            sort_order => 'customer_id ASC, order_date DESC, total_amount DESC',
+            where => 'order_date >= current_date() - interval 30 days',
+            options => map(
+                'target-file-size-bytes', '536870912',
+                'min-input-files', '5',
+                'partial-progress.enabled', 'true',
+                'max-concurrent-file-group-rewrites', '10'
+            )
+        )
+    """).show(truncate=False)
+
+def benchmark_sorted_reads():
+    """
+    Compare query performance with/without sorting
+    """
+    # Customer order history query
+    query = """
+        SELECT order_id, order_date, total_amount
+        FROM glue_catalog.production.orders
+        WHERE customer_id = 'CUST_12345'
+          AND order_date >= DATE '2025-01-01'
+        ORDER BY order_date DESC
+        LIMIT 100
+    """
+
+    start = time.time()
+    result = spark.sql(query).collect()
+    duration = time.time() - start
+
+    print(f"Customer query with sorting: {duration:.2f}s")
+    print(f"Rows returned: {len(result)}")
+
+rewrite_with_sorting()
+benchmark_sorted_reads()
+```
+
+### Hudi Clustering with Sort Columns
+```python
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder \
+    .appName("hudi-clustering") \
+    .getOrCreate()
+
+def configure_hudi_clustering(base_path, table_name):
+    """
+    Configure Hudi table for clustering with sort columns
+    """
+    hudi_options = {
+        'hoodie.table.name': table_name,
+        'hoodie.datasource.write.table.type': 'MERGE_ON_READ',
+
+        # Clustering configuration
+        'hoodie.clustering.async.enabled': 'true',
+        'hoodie.clustering.inline': 'false',
+        'hoodie.clustering.async.max.commits': '4',
+
+        # Plan strategy with sort columns
+        'hoodie.clustering.plan.strategy.class': 'org.apache.hudi.client.clustering.plan.strategy.SparkSizeBasedClusteringPlanStrategy',
+        'hoodie.clustering.plan.strategy.target.file.max.bytes': '1073741824',
+        'hoodie.clustering.plan.strategy.small.file.limit': '629145600',
+
+        # Critical: Define sort columns for clustering
+        'hoodie.clustering.plan.strategy.sort.columns': 'user_id,activity_timestamp,activity_type',
+
+        # Execution strategy
+        'hoodie.clustering.execution.strategy.class': 'org.apache.hudi.client.clustering.run.strategy.SparkSortAndSizeExecutionStrategy',
+
+        # Update handling
+        'hoodie.clustering.updates.strategy': 'org.apache.hudi.client.clustering.update.strategy.SparkRejectUpdateStrategy',
+    }
+
+    return hudi_options
+
+def write_with_clustering():
+    """
+    Write data with clustering enabled
+    """
+    df = spark.read.parquet("s3://source-data/user_activity/")
+
+    hudi_options = configure_hudi_clustering(
+        base_path="s3://data-lake/hudi/user_activity/",
+        table_name="user_activity"
+    )
+
+    df.write.format("hudi") \
+        .options(**hudi_options) \
+        .mode("append") \
+        .save("s3://data-lake/hudi/user_activity/")
+
+    print("Data written with clustering configuration")
+
+def query_clustered_data():
+    """
+    Query clustered data for specific user
+    """
+    query_options = {
+        'hoodie.datasource.read.begin.instanttime': '20251001000000',
+    }
+
+    df = spark.read.format("hudi") \
+        .options(**query_options) \
+        .load("s3://data-lake/hudi/user_activity/")
+
+    result = df.filter(
+        (col("user_id") == "user_12345") &
+        (col("activity_type") == "purchase")
+    ).select("activity_timestamp", "activity_type", "details")
+
+    print(f"Query returned: {result.count()} rows")
+    result.show(20)
+
+write_with_clustering()
+query_clustered_data()
+```
+
+### Automated Clustering Framework
+```python
+from pyspark.sql import SparkSession
+from datetime import datetime, timedelta
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+class ClusteringOptimizer:
+    def __init__(self, spark, table_format='delta'):
+        self.spark = spark
+        self.table_format = table_format
+
+    def analyze_column_selectivity(self, table, columns):
+        """
+        Analyze which columns are most selective for clustering
+        """
+        logger.info(f"Analyzing column selectivity for: {columns}")
+
+        selectivity = {}
+        for col in columns:
+            distinct_count = spark.sql(f"""
+                SELECT COUNT(DISTINCT {col})
+                FROM {table}
+            """).collect()[0][0]
+
+            total_count = spark.sql(f"SELECT COUNT(*) FROM {table}").collect()[0][0]
+
+            selectivity[col] = distinct_count / total_count
+            logger.info(f"{col}: {distinct_count:,} distinct values, selectivity: {selectivity[col]:.4f}")
+
+        return selectivity
+
+    def recommend_clustering_columns(self, table, candidate_columns, max_columns=3):
+        """
+        Recommend best columns for clustering based on cardinality
+        """
+        selectivity = self.analyze_column_selectivity(table, candidate_columns)
+
+        # Sort by selectivity (higher is better for clustering)
+        ranked = sorted(selectivity.items(), key=lambda x: x[1], reverse=True)
+
+        recommended = [col for col, _ in ranked[:max_columns]]
+        logger.info(f"Recommended clustering columns: {recommended}")
+
+        return recommended
+
+    def apply_clustering(self, table, columns, partition_filter=None):
+        """
+        Apply clustering based on table format
+        """
+        if self.table_format == 'delta':
+            return self._apply_delta_zorder(table, columns, partition_filter)
+        elif self.table_format == 'iceberg':
+            return self._apply_iceberg_sort(table, columns, partition_filter)
+        elif self.table_format == 'hudi':
+            return self._apply_hudi_clustering(table, columns)
+
+    def _apply_delta_zorder(self, table, columns, partition_filter):
+        """
+        Apply Delta Lake Z-ORDER
+        """
+        columns_str = ", ".join(columns)
+        sql = f"OPTIMIZE {table}"
+
+        if partition_filter:
+            sql += f" WHERE {partition_filter}"
+
+        sql += f" ZORDER BY ({columns_str})"
+
+        logger.info(f"Executing: {sql}")
+        start = datetime.now()
+        result = self.spark.sql(sql)
+        duration = (datetime.now() - start).total_seconds()
+
+        logger.info(f"Z-ORDER completed in {duration:.2f}s")
+        return result
+
+    def _apply_iceberg_sort(self, table, columns, partition_filter):
+        """
+        Apply Iceberg sort-based clustering
+        """
+        sort_order = ", ".join([f"{col} ASC" for col in columns])
+
+        where = f", where => '{partition_filter}'" if partition_filter else ""
+
+        sql = f"""
+            CALL glue_catalog.system.rewrite_data_files(
+                table => '{table}',
+                strategy => 'sort',
+                sort_order => '{sort_order}'{where}
+            )
+        """
+
+        logger.info(f"Executing Iceberg sort clustering")
+        start = datetime.now()
+        result = self.spark.sql(sql)
+        duration = (datetime.now() - start).total_seconds()
+
+        logger.info(f"Clustering completed in {duration:.2f}s")
+        return result
+
+# Usage
+spark = SparkSession.builder.appName("clustering-optimizer").getOrCreate()
+
+optimizer = ClusteringOptimizer(spark, table_format='delta')
+
+# Analyze and recommend
+recommended = optimizer.recommend_clustering_columns(
+    table='events',
+    candidate_columns=['user_id', 'event_type', 'session_id', 'device_type'],
+    max_columns=3
+)
+
+# Apply clustering
+optimizer.apply_clustering(
+    table='events',
+    columns=recommended,
+    partition_filter="dt >= current_date() - interval 7 days"
+)
+```
+
+## References
+- title: "Delta Lake: Z-Ordering (Multi-Dimensional Clustering)"
+  url: "https://docs.delta.io/latest/optimizations-oss.html#z-ordering-multi-dimensional-clustering"
+  relevance: "Official Z-ORDER documentation and best practices"
+
+- title: "Apache Iceberg: Sort Order"
+  url: "https://iceberg.apache.org/docs/latest/spark-writes/#writing-with-sort-order"
+  relevance: "Iceberg sort-based clustering approach"
+
+- title: "Space-Filling Curves and Data Locality"
+  author: "H. Sagan"
+  year: 1994
+  relevance: "Mathematical foundation for Z-order and Hilbert curves"
+
+- title: "Databricks: Data Skipping and Z-Ordering"
+  author: "Databricks"
+  year: 2024
+  url: "https://docs.databricks.com/delta/data-skipping.html"
+  relevance: "Production optimization techniques and case studies"

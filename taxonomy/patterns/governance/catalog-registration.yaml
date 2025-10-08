@@ -1,0 +1,747 @@
+---
+uid: pat-catalog-registration
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-governance-team]
+last_updated: 2025-10-08
+tags: [governance, catalog, metadata, discovery, lineage]
+---
+
+# Catalog Registration
+
+## Intent
+Automatically register datasets in a centralized data catalog with rich metadata, enabling discovery, governance, and lineage tracking across the data platform.
+
+## Context
+- Data assets scattered across multiple storage systems
+- No central inventory of available datasets
+- Data scientists waste time searching for data
+- Duplicate datasets created due to lack of discovery
+- No visibility into data lineage and dependencies
+- Compliance requires knowing where sensitive data resides
+- Metadata (ownership, quality, usage) not readily available
+
+## Problem
+How do we maintain a centralized, up-to-date catalog of all data assets with rich metadata to enable discovery, governance, and compliance while minimizing manual registration overhead?
+
+## Forces
+- **Automation vs. Control**: Automatic registration vs. curated metadata
+- **Completeness vs. Quality**: Catalog everything vs. only high-quality metadata
+- **Centralized vs. Federated**: Single catalog vs. domain-specific catalogs
+- **Technical vs. Business Metadata**: Schema details vs. business context
+- **Freshness**: Keeping catalog synchronized with actual data
+- **Standardization**: Consistent metadata across heterogeneous sources
+
+## Solution
+Implement automated catalog registration as part of data pipeline deployment, enriching technical metadata with business context, ownership, lineage, and quality metrics.
+
+### Catalog Entry Structure
+
+**1. Comprehensive Catalog Registration**
+```yaml
+catalog_registration:
+  dataset_id: ds-orders-gold
+  registration_type: automatic  # automatic, manual, hybrid
+
+  basic_metadata:
+    name: orders
+    display_name: "Customer Orders"
+    description: |
+      Processed customer orders with enriched customer and product data.
+      Updated in near real-time from operational databases via CDC.
+    domain: commerce
+    sub_domain: transactions
+    data_product: order_management
+
+  technical_metadata:
+    location:
+      uri: s3://prod-lake/gold/orders/
+      format: delta
+      compression: snappy
+      partition_columns: [order_date, region]
+      clustering_columns: [customer_id]
+
+    schema:
+      source: schema_registry
+      subject: orders-value
+      version: 3.2.1
+      fields_count: 24
+      pii_fields: [customer_email, shipping_address, phone_number]
+
+    storage:
+      size_bytes: 547483648000  # ~547 GB
+      row_count: 1234567890
+      file_count: 4521
+      oldest_partition: 2020-01-01
+      latest_partition: 2025-10-08
+
+    quality:
+      completeness: 99.7
+      freshness_minutes: 8
+      last_quality_check: 2025-10-08T14:30:00Z
+      quality_score: 95.5
+      known_issues:
+        - type: data_quality
+          severity: low
+          description: "Email field has 0.3% null values"
+
+  business_metadata:
+    owner:
+      team: orders-platform
+      tech_lead: jane.doe@company.com
+      product_owner: john.smith@company.com
+      slack_channel: "#data-orders"
+
+    governance:
+      classification: confidential  # public, internal, confidential, restricted
+      pii_present: true
+      regulated_data: true
+      regulations: [GDPR, CCPA, SOX]
+      retention_years: 7
+
+    usage:
+      tier: tier_1_critical
+      sla:
+        freshness: 15 minutes
+        availability: 99.95
+      consumers_count: 47
+      queries_per_day: 15420
+
+    business_context:
+      business_owner: sales_operations
+      business_glossary_terms:
+        - customer_lifetime_value
+        - order_fulfillment
+        - revenue_recognition
+      use_cases:
+        - revenue_reporting
+        - customer_analytics
+        - ml_churn_prediction
+
+  lineage:
+    upstream_datasets:
+      - dataset_id: ds-orders-raw
+        relationship: derived_from
+        transformation: cdc_merge
+
+      - dataset_id: ds-customers-dim
+        relationship: joined_with
+        join_keys: [customer_id]
+
+      - dataset_id: ds-products-dim
+        relationship: enriched_by
+        join_keys: [product_id]
+
+    downstream_datasets:
+      - dataset_id: ds-revenue-daily-agg
+        relationship: aggregated_to
+
+      - dataset_id: ds-customer-360
+        relationship: merged_into
+
+    transformations:
+      - pipeline_id: pip-orders-cdc-merge
+        type: cdc_merge
+        tool: spark
+        schedule: continuous
+
+      - pipeline_id: pip-orders-enrichment
+        type: join
+        tool: dbt
+        schedule: hourly
+
+  access_control:
+    default_access: deny
+    access_groups:
+      - group: analytics_team
+        permission: read
+        granted_date: 2024-01-15
+
+      - group: orders_platform
+        permission: write
+        granted_date: 2023-06-01
+
+    row_level_security:
+      - policy: region_filter
+        applies_to: [analytics_team]
+
+    column_masking:
+      - column: customer_email
+        mask_type: hash_sha256
+        applies_to: [bi_users]
+
+  documentation:
+    wiki_page: https://wiki.company.com/data/orders
+    dbt_docs: https://dbt-docs.company.com/#!/model/model.orders
+    data_contract: https://github.com/company/contracts/orders-v3.yaml
+    example_queries: https://github.com/company/sql-examples/orders/
+
+  tags:
+    - production
+    - pii
+    - financial
+    - real-time
+    - gold-layer
+
+  custom_properties:
+    cost_center: "CC-1234"
+    data_mesh_domain: commerce
+    criticality: high
+    backup_enabled: true
+```
+
+**2. Automatic Registration via Pipeline**
+```yaml
+pipeline:
+  id: pip-create-orders-gold
+  name: "Create Orders Gold Table"
+
+  stages:
+    - id: stg-transform
+      type: transformation
+      # ... transformation logic ...
+
+    - id: stg-write
+      type: write
+      destination: s3://prod-lake/gold/orders/
+      format: delta
+
+    - id: stg-catalog-register
+      type: catalog_registration
+      catalog: datahub  # datahub, glue, collibra, alation
+
+      registration:
+        auto_detect_schema: true
+        auto_infer_lineage: true
+
+        metadata_sources:
+          - type: pipeline_config
+            extract: [owner, description, tags]
+
+          - type: schema_registry
+            subject: orders-value
+
+          - type: dbt_manifest
+            model: orders
+
+          - type: git_repo
+            extract_from_readme: true
+
+        enrichment:
+          - type: profiling
+            sample_size: 100000
+            compute: [row_count, null_rates, distinct_counts]
+
+          - type: quality_checks
+            run_checks: true
+            attach_results: true
+
+          - type: lineage_parsing
+            extract_from: [sql, spark_plan]
+
+        update_strategy: merge  # merge, replace, append_only
+
+      on_failure: warn  # warn, fail, ignore
+```
+
+**3. Lineage Capture**
+```yaml
+lineage_capture:
+  method: automatic  # automatic, manual, hybrid
+
+  sources:
+    - type: spark_listener
+      capture:
+        - input_tables
+        - output_tables
+        - column_lineage
+        - transformation_logic
+
+    - type: dbt_manifest
+      parse: models/manifest.json
+      extract:
+        - ref_dependencies
+        - source_dependencies
+        - column_lineage
+
+    - type: airflow_dag
+      extract:
+        - task_dependencies
+        - dataset_dependencies
+
+    - type: sql_parser
+      parse_sql: true
+      extract_from: [select, insert, merge, create]
+
+  lineage_graph:
+    granularity: column  # dataset, table, column
+    include_transformations: true
+    track_schema_changes: true
+
+  storage:
+    backend: datahub
+    api_endpoint: https://datahub.company.com/api
+```
+
+## Structure
+
+### Catalog Integration Points
+
+```yaml
+catalog_integration:
+  # 1. Pipeline Deployment
+  on_pipeline_deploy:
+    - validate_metadata_completeness
+    - register_dataset_in_catalog
+    - publish_schema_to_registry
+    - create_access_policies
+    - generate_documentation
+
+  # 2. Data Write
+  on_data_write:
+    - update_storage_metrics
+    - update_freshness_timestamp
+    - capture_lineage
+    - run_quality_checks
+    - publish_metrics
+
+  # 3. Schema Change
+  on_schema_change:
+    - version_schema
+    - update_catalog_schema
+    - notify_consumers
+    - impact_analysis
+
+  # 4. Access Request
+  on_access_request:
+    - check_catalog_for_existence
+    - validate_classification
+    - apply_access_policy
+    - log_access_grant
+
+  # 5. Periodic Refresh
+  on_schedule:
+    frequency: daily
+    actions:
+      - recompute_statistics
+      - update_usage_metrics
+      - validate_metadata_freshness
+      - detect_orphaned_datasets
+```
+
+## Consequences
+
+### Benefits
+- **Discoverability**: Centralized search for all data assets
+- **Self-Service**: Data consumers can find data independently
+- **Governance**: Centralized view for compliance and security
+- **Lineage**: Understand data flows and impact analysis
+- **Efficiency**: Reduce time searching for data
+- **Quality**: Centralized quality metrics and monitoring
+- **Deduplication**: Prevent redundant dataset creation
+
+### Drawbacks
+- **Maintenance Overhead**: Keeping catalog synchronized with reality
+- **Metadata Quality**: Garbage in, garbage out
+- **Tool Costs**: Enterprise catalogs can be expensive
+- **Adoption Resistance**: Teams must adopt catalog workflows
+- **Complexity**: Integration with diverse data systems
+- **Performance**: Catalog queries can be slow at scale
+
+## Applicability
+
+**Use when**:
+- Data platform has 100+ datasets
+- Multiple teams create and consume data
+- Data discovery is time-consuming
+- Compliance requires asset inventory
+- Data lineage is needed for impact analysis
+- Data governance program is established
+
+**Avoid when**:
+- Small team with few datasets (< 20)
+- All data is well-known to all users
+- No compliance or governance requirements
+- Resource constraints prevent catalog maintenance
+
+## Required Traits
+- **Metadata Store**: Centralized catalog (DataHub, Glue, Collibra, Alation)
+- **Schema Registry**: Versioned schema storage
+- **Lineage Engine**: Capture data flow relationships
+- **Access Control**: Integration with IAM/RBAC
+- **Search Index**: Fast metadata search
+
+## Related Patterns
+- **Complements**: `pat-data-contract`, `pat-schema-enforcement`, `pat-lineage-capture`
+- **Enables**: `pat-access-tiers`, `pat-retention-policy`, `pat-impact-analysis`
+- **Requires**: `pat-schema-versioning`, `pat-ownership-model`
+
+## Tradeoffs
+
+| Approach | Discoverability | Maintenance | Accuracy | Cost |
+|----------|-----------------|-------------|----------|------|
+| **Manual Registration** | Medium | High | Variable | Low |
+| **Automatic Registration** | High | Low | High (technical) | Medium |
+| **Hybrid** | High | Medium | High | Medium |
+| **No Catalog** | Low | None | N/A | None |
+
+## Checks
+```yaml
+checks:
+  - id: chk-catalog-registered
+    type: presence
+    description: Production datasets must be registered in catalog
+    severity: error
+    scope: production
+
+  - id: chk-metadata-complete
+    type: validation
+    description: Catalog entries must have owner, description, classification
+    severity: error
+
+  - id: chk-lineage-captured
+    type: presence
+    description: Dataset lineage must be documented
+    severity: warning
+
+  - id: chk-schema-synchronized
+    type: validation
+    description: Catalog schema must match actual schema
+    severity: error
+
+  - id: chk-freshness-tracked
+    type: presence
+    description: Catalog must track last update timestamp
+    severity: warning
+```
+
+## Metrics to Watch
+- `catalog_datasets_total` (gauge) - Total registered datasets
+- `catalog_metadata_completeness` (gauge) - % with complete metadata
+- `catalog_search_queries_total` (counter) - Search activity
+- `catalog_sync_lag_seconds` (histogram) - Catalog vs. reality lag
+- `orphaned_datasets_count` (gauge) - Datasets not in catalog
+- `catalog_lineage_coverage` (gauge) - % with lineage
+
+## Known Uses
+- **LinkedIn DataHub**: Open-source metadata platform
+- **AWS Glue Data Catalog**: Managed catalog for AWS
+- **Google Dataplex**: Unified data management on GCP
+- **Collibra**: Enterprise data governance platform
+- **Alation**: Data catalog with machine learning
+- **Netflix Metacat**: Unified metadata API
+
+## Implementation Examples
+
+### DataHub Automatic Registration
+```python
+from datahub.emitter.mce_builder import make_dataset_urn, make_schema_field_urn
+from datahub.emitter.rest_emitter import DatahubRestEmitter
+from datahub.metadata.schema_classes import (
+    DatasetPropertiesClass,
+    SchemaMetadataClass,
+    SchemaFieldClass,
+    OwnershipClass,
+    OwnerClass,
+)
+
+def register_dataset_in_datahub(
+    dataset_name: str,
+    platform: str,
+    schema: dict,
+    owner_team: str
+):
+    """Register dataset in DataHub catalog"""
+
+    emitter = DatahubRestEmitter("http://datahub:8080")
+
+    # Create dataset URN
+    dataset_urn = make_dataset_urn(
+        platform=platform,
+        name=dataset_name,
+        env="PROD"
+    )
+
+    # Dataset properties
+    dataset_properties = DatasetPropertiesClass(
+        description="Customer orders with enriched data",
+        customProperties={
+            "format": "delta",
+            "location": "s3://prod-lake/gold/orders/",
+            "partition_keys": "order_date,region"
+        },
+        tags=["production", "pii", "financial"]
+    )
+
+    # Schema metadata
+    fields = []
+    for field in schema['fields']:
+        fields.append(
+            SchemaFieldClass(
+                fieldPath=field['name'],
+                type=field['type'],
+                nativeDataType=field['type'],
+                description=field.get('description', ''),
+                nullable=field.get('nullable', True),
+                globalTags={
+                    "tags": [{"tag": "pii"}] if field.get('pii') else []
+                }
+            )
+        )
+
+    schema_metadata = SchemaMetadataClass(
+        schemaName=dataset_name,
+        platform=platform,
+        version=schema['version'],
+        fields=fields,
+        platformSchema=None
+    )
+
+    # Ownership
+    ownership = OwnershipClass(
+        owners=[
+            OwnerClass(
+                owner=f"urn:li:corpGroup:{owner_team}",
+                type="DATAOWNER"
+            )
+        ]
+    )
+
+    # Emit metadata
+    emitter.emit_mcp(
+        dataset_urn,
+        aspect_name="datasetProperties",
+        aspect=dataset_properties
+    )
+
+    emitter.emit_mcp(
+        dataset_urn,
+        aspect_name="schemaMetadata",
+        aspect=schema_metadata
+    )
+
+    emitter.emit_mcp(
+        dataset_urn,
+        aspect_name="ownership",
+        aspect=ownership
+    )
+
+    emitter.close()
+
+    return dataset_urn
+```
+
+### AWS Glue Catalog Registration
+```python
+import boto3
+
+def register_in_glue_catalog(
+    database: str,
+    table_name: str,
+    location: str,
+    schema: list,
+    partition_keys: list = None
+):
+    """Register table in AWS Glue Data Catalog"""
+
+    glue = boto3.client('glue')
+
+    # Convert schema to Glue format
+    columns = [
+        {
+            'Name': field['name'],
+            'Type': map_to_glue_type(field['type']),
+            'Comment': field.get('description', '')
+        }
+        for field in schema
+    ]
+
+    # Partition keys
+    partition_keys_glue = [
+        {
+            'Name': key,
+            'Type': 'string'
+        }
+        for key in (partition_keys or [])
+    ]
+
+    # Create or update table
+    table_input = {
+        'Name': table_name,
+        'Description': 'Customer orders with enriched data',
+        'Owner': 'orders-platform',
+        'StorageDescriptor': {
+            'Columns': columns,
+            'Location': location,
+            'InputFormat': 'org.apache.hadoop.mapred.SequenceFileInputFormat',
+            'OutputFormat': 'org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat',
+            'SerdeInfo': {
+                'SerializationLibrary': 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'
+            }
+        },
+        'PartitionKeys': partition_keys_glue,
+        'TableType': 'EXTERNAL_TABLE',
+        'Parameters': {
+            'classification': 'parquet',
+            'compressionType': 'snappy',
+            'EXTERNAL': 'TRUE',
+            'spark.sql.sources.provider': 'delta',
+            'spark.sql.sources.schema.numParts': '1'
+        }
+    }
+
+    try:
+        glue.update_table(
+            DatabaseName=database,
+            TableInput=table_input
+        )
+        print(f"Updated table {table_name}")
+    except glue.exceptions.EntityNotFoundException:
+        glue.create_table(
+            DatabaseName=database,
+            TableInput=table_input
+        )
+        print(f"Created table {table_name}")
+```
+
+### Lineage Extraction from Spark
+```python
+from pyspark.sql import SparkSession
+from typing import List, Dict
+
+class SparkLineageExtractor:
+    """Extract lineage from Spark execution plans"""
+
+    def __init__(self, spark: SparkSession):
+        self.spark = spark
+
+    def extract_lineage(self, df) -> Dict:
+        """Extract input/output lineage from DataFrame"""
+
+        # Get logical plan
+        logical_plan = df._jdf.queryExecution().optimizedPlan().toString()
+
+        # Parse input sources
+        input_tables = self._parse_input_tables(logical_plan)
+
+        # Get column lineage
+        column_lineage = self._extract_column_lineage(df)
+
+        return {
+            'input_tables': input_tables,
+            'output_schema': df.schema.jsonValue(),
+            'column_lineage': column_lineage,
+            'transformation_plan': logical_plan
+        }
+
+    def _parse_input_tables(self, plan: str) -> List[str]:
+        """Extract input table names from plan"""
+        import re
+
+        # Pattern for Delta/Parquet tables
+        pattern = r'Location: (s3://[^\s]+)'
+        locations = re.findall(pattern, plan)
+
+        # Pattern for Hive tables
+        pattern_hive = r'Relation\[.*\] ([\w\.]+)'
+        tables = re.findall(pattern_hive, plan)
+
+        return locations + tables
+
+    def _extract_column_lineage(self, df) -> Dict:
+        """Map output columns to input columns"""
+        lineage = {}
+
+        for field in df.schema.fields:
+            # Simplified: would need query plan analysis
+            lineage[field.name] = {
+                'source_columns': [],  # Parse from plan
+                'transformations': []  # Extract transformation logic
+            }
+
+        return lineage
+```
+
+### DBT Integration
+```yaml
+# dbt_project.yml
+models:
+  my_project:
+    +meta:
+      catalog_registration: true
+      owner: orders-platform
+      domain: commerce
+      classification: confidential
+      pii: true
+
+# models/orders.sql
+{{
+  config(
+    materialized='table',
+    meta={
+      'catalog': {
+        'display_name': 'Customer Orders',
+        'description': 'Processed customer orders with enrichments',
+        'business_owner': 'sales_operations',
+        'sla_freshness_hours': 1,
+        'tags': ['production', 'pii', 'financial']
+      }
+    }
+  )
+}}
+
+select * from {{ ref('orders_raw') }}
+```
+
+### Metadata Profiling
+```python
+from pyspark.sql import DataFrame
+from typing import Dict
+
+def profile_dataset(df: DataFrame) -> Dict:
+    """Generate metadata profile for catalog registration"""
+
+    profile = {
+        'row_count': df.count(),
+        'column_count': len(df.columns),
+        'size_bytes': None,  # Would get from storage
+        'columns': {}
+    }
+
+    for col in df.columns:
+        col_stats = df.select(col).summary('count', 'min', 'max', 'mean').collect()
+
+        profile['columns'][col] = {
+            'type': df.schema[col].dataType.simpleString(),
+            'nullable': df.schema[col].nullable,
+            'null_count': df.filter(df[col].isNull()).count(),
+            'null_rate': None,  # Calculate
+            'distinct_count': df.select(col).distinct().count(),
+            'sample_values': df.select(col).limit(5).rdd.flatMap(lambda x: x).collect()
+        }
+
+        # Calculate null rate
+        if profile['row_count'] > 0:
+            profile['columns'][col]['null_rate'] = (
+                profile['columns'][col]['null_count'] / profile['row_count']
+            )
+
+    return profile
+```
+
+## References
+- DataHub. "Metadata Architecture and Events." 2023.
+  https://datahubproject.io/docs/architecture/architecture
+  Relevance: Open-source metadata platform architecture
+
+- Google. "Dataplex: Intelligent Data Fabric." 2023.
+  https://cloud.google.com/dataplex/docs
+  Relevance: Cloud-native catalog implementation
+
+- AWS. "Glue Data Catalog." 2023.
+  https://docs.aws.amazon.com/glue/latest/dg/catalog-and-crawler.html
+  Relevance: Managed catalog service
+
+- O'Reilly. "Data Catalogs: The Foundation for Data Governance." 2021.
+  Relevance: Best practices for catalog implementation

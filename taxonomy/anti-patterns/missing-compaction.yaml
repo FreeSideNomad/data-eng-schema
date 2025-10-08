@@ -1,0 +1,290 @@
+---
+uid: apn-missing-compaction
+name: Missing Compaction Strategy
+severity: high
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Warns against not implementing file compaction, leading to small file problems that degrade query performance, overwhelm metadata systems, and increase cloud storage costs.
+
+context: |
+  Data lakes ingest data continuously in micro-batches or streaming mode, writing many small files. Teams focus on data correctness and pipeline reliability but neglect file size optimization. Compaction seems like an optimization to defer until performance problems appear.
+
+problem: |
+  Without compaction, tables accumulate thousands or millions of small files. Each query must open, read, and close every file, overwhelming the query engine. Metadata operations become prohibitively expensive. Cloud storage list operations time out. Query planning takes longer than query execution. Performance degrades exponentially as file count grows.
+
+forces:
+  - Focus on getting data flowing, not optimizing file layout.
+  - Compaction seems like unnecessary complexity for early-stage pipelines.
+  - Small files aren't visible until they cause performance crisis.
+  - Belief that columnar formats automatically solve performance.
+  - Lack of awareness about metadata overhead and file system limits.
+
+typical_implementation: |
+  **Anti-Pattern: Streaming Writes with No Compaction**
+  ```python
+  # ANTI-PATTERN: Write micro-batches without compaction
+  def ingest_stream(kafka_stream):
+      df = spark.readStream.format("kafka") \
+          .option("kafka.bootstrap.servers", "localhost:9092") \
+          .load()
+
+      # Write every micro-batch as separate file(s)
+      df.writeStream \
+          .format("delta") \
+          .option("checkpointLocation", "/checkpoints/events") \
+          .start("/data/events")
+
+      # After 1 month: 1M+ tiny files (each ~10MB)
+      # After 1 year: 10M+ files, query planning takes 30+ minutes
+  ```
+
+  **Anti-Pattern: High-Frequency Batch Jobs**
+  ```python
+  # ANTI-PATTERN: Hourly jobs writing small partitions
+  @schedule(cron="0 * * * *")  # Every hour
+  def hourly_aggregation():
+      df = spark.read.parquet(f"/raw/events/date={date}/hour={hour}")
+      agg = df.groupBy("customer_id").agg(...)
+
+      # Writes 24 files per day × 365 days = 8,760 files/year per partition
+      # With 1000 customer partitions = 8.7M files
+      agg.write.mode("append") \
+          .partitionBy("customer_id") \
+          .parquet("/silver/customer_metrics")
+
+      # NO COMPACTION - file count grows forever
+  ```
+
+  **Anti-Pattern: Fine-Grained Partitioning**
+  ```sql
+  -- ANTI-PATTERN: Over-partitioning creates small files
+  CREATE TABLE events (
+      event_id STRING,
+      user_id BIGINT,
+      event_type STRING,
+      timestamp TIMESTAMP
+  )
+  PARTITIONED BY (date STRING, hour INT, event_type STRING)
+  -- With 100 event_types × 24 hours × 365 days = 876K partitions
+  -- Each partition has 1-10 files = 1-10M files total
+  -- Query scans ALL partitions if not filtering by event_type
+  ```
+
+  **Failure Modes**:
+  - **Query Planning Overhead**: Listing millions of files takes minutes before query starts.
+  - **Metadata System Overload**: Hive metastore/Glue catalog times out listing partitions.
+  - **Cloud API Throttling**: S3 ListObjects throttled, slowing all operations.
+  - **Memory Exhaustion**: Driver OOM when reading metadata for millions of files.
+  - **Inefficient I/O**: Reading 1KB from 1M files instead of 1GB from 1 file.
+  - **Cost Explosion**: Cloud storage request costs dominate (millions of GET/LIST calls).
+
+consequences:
+  symptoms:
+    - Query planning takes minutes or hours before execution starts.
+    - "List partitions" operations time out in data catalog.
+    - Spark driver crashes with OutOfMemoryError during query planning.
+    - S3/ADLS/GCS API rate limits exceeded, causing throttling.
+    - Simple SELECT COUNT(*) queries take 10+ minutes.
+    - Cloud storage bills show millions of request charges.
+    - File system operations (ls, du) timeout or return incomplete results.
+    - Vacuum/cleanup operations fail due to file count.
+
+  impacts:
+    - Query performance degraded 10-100x compared to optimal file layout.
+    - Analyst productivity destroyed by slow queries and timeouts.
+    - Cloud costs inflated by excessive API requests (can exceed storage costs).
+    - Data platform reliability suffers from frequent timeouts and OOMs.
+    - Maintenance operations (VACUUM, OPTIMIZE) become impossible to complete.
+    - Pipeline development slowed by query performance during testing.
+    - Business value delayed when reports take hours instead of minutes.
+    - Engineering time consumed investigating "slow queries" caused by small files.
+
+alternatives:
+  - uid: pat-compaction
+    why: "Regularly merge small files into larger files optimized for query performance."
+
+  - uid: pat-delta-lake-maintenance
+    why: "Use Delta Lake OPTIMIZE command to compact files automatically."
+
+  - uid: pat-iceberg-maintenance
+    why: "Leverage Iceberg's built-in compaction and maintenance procedures."
+
+  - uid: pat-hudi-maintenance
+    why: "Configure Hudi clustering and compaction for optimal file layout."
+
+  - uid: pat-partitioning-strategies
+    why: "Choose partition granularity that balances file size and query selectivity."
+
+detection:
+  indicators:
+    - Tables with 100K+ files (check via DESCRIBE DETAIL or file count queries).
+    - Average file size <128MB (optimal is 128MB-1GB for Parquet/Delta).
+    - Query planning time exceeds query execution time.
+    - Metadata operations (SHOW PARTITIONS, DESCRIBE TABLE) timeout.
+    - Cloud storage bills show request costs exceeding storage costs.
+    - Streaming ingestion with no periodic compaction job.
+    - Hourly/minute-level batch jobs writing to same table forever.
+    - No OPTIMIZE/VACUUM/maintenance jobs scheduled.
+
+  queries:
+    - description: "Count files per table in Delta Lake"
+      example: |
+        -- Delta Lake file count
+        SELECT
+          table_name,
+          COUNT(*) as file_count,
+          AVG(size_bytes) / 1024 / 1024 as avg_file_size_mb,
+          SUM(size_bytes) / 1024 / 1024 / 1024 as total_size_gb
+        FROM (
+          SELECT
+            input_file_name() as file_path,
+            size_bytes
+          FROM delta.`/data/events`
+        )
+        GROUP BY table_name
+        HAVING COUNT(*) > 100000 OR AVG(size_bytes) < 128 * 1024 * 1024
+
+    - description: "Identify tables with small file problem in Iceberg"
+      example: |
+        -- Iceberg metadata query
+        SELECT
+          file_path,
+          file_size_in_bytes / 1024 / 1024 as size_mb
+        FROM table_name.files
+        WHERE file_size_in_bytes < 128 * 1024 * 1024  -- Files smaller than 128MB
+        ORDER BY file_size_in_bytes
+        LIMIT 100
+
+    - description: "Check S3 request metrics for excessive API calls"
+      example: |
+        -- CloudWatch metrics for S3 bucket
+        -- Look for AllRequests metric with high counts
+        -- Compare GetObject + ListObjects count to PutObject count
+        -- Ratio >10:1 suggests small file problem (many reads per write)
+
+    - description: "Analyze query planning time vs execution time"
+      example: |
+        -- Spark query history analysis
+        SELECT
+          query_id,
+          planning_time_ms,
+          execution_time_ms,
+          planning_time_ms::float / (planning_time_ms + execution_time_ms) as planning_ratio
+        FROM query_history
+        WHERE table_name = 'events'
+          AND planning_time_ms > 60000  -- Planning >1 minute
+        ORDER BY planning_ratio DESC
+
+remediation:
+  steps:
+    - step: 1
+      action: "Audit all tables to identify small file problems."
+      note: "Query file count, average size, total size. Prioritize tables with >100K files or avg <100MB."
+
+    - step: 2
+      action: "Implement regular compaction schedule for streaming/incremental tables."
+      note: "Daily OPTIMIZE for Delta, weekly compaction for Iceberg/Hudi, based on write frequency."
+
+    - step: 3
+      action: "Configure optimal file size targets for table format."
+      note: "Target 128MB-1GB per file. Delta: optimize.maxFileSize=1GB. Parquet: df.repartition(n)."
+
+    - step: 4
+      action: "Add compaction to streaming pipeline checkpoints."
+      note: "Trigger OPTIMIZE after N micro-batches or on schedule (e.g., hourly)."
+
+    - step: 5
+      action: "Review and adjust partitioning strategy to avoid over-partitioning."
+      note: "Aim for 1000-10000 partitions max. Combine fine-grained partitions (date+hour → date only)."
+
+    - step: 6
+      action: "Implement Z-ordering or clustering for query optimization."
+      note: "Delta: OPTIMIZE ZORDER BY (common_filter_cols). Iceberg: ALTER TABLE SET SORT ORDER."
+
+    - step: 7
+      action: "Set up monitoring and alerts for file count and size metrics."
+      note: "Alert when file count >50K or avg size <64MB. Dashboard showing file metrics over time."
+
+    - step: 8
+      action: "Schedule VACUUM/snapshot expiration to clean up old files."
+      note: "Delta: VACUUM after compaction. Iceberg: expire_snapshots(). Keep retention for time travel."
+
+  effort: medium
+  risk: low
+
+known_incidents:
+  - context: "E-commerce company ingested clickstream events via Kafka to Delta Lake every 10 seconds. No compaction implemented. After 6 months, events table had 5.2M files averaging 8MB each."
+    outcome: "Simple dashboard queries took 45 minutes due to query planning overhead. Spark driver crashed with OOM when listing files. S3 request costs hit $15K/month (exceeded storage costs of $8K/month). Business intelligence completely blocked."
+    lesson: "Implemented hourly OPTIMIZE job compacting files to 512MB target. File count reduced from 5.2M to 80K. Query planning time dropped from 45min to 30sec. S3 request costs reduced to $500/month."
+
+  - context: "AdTech platform wrote impression events to Parquet table partitioned by date and hour. Wrote 100M impressions/hour in micro-batches, creating 500+ files per hour-partition. No compaction."
+    outcome: "After 1 year: 4.3M files across 8,760 hour partitions. Attribution queries scanning 30 days took 2+ hours (mostly planning). Hive metastore timed out listing partitions. Monthly reporting completely broken."
+    lesson: "Re-architected partitioning to date-only (reduced partitions from 8760 to 365). Added daily compaction job. File count reduced to 50K. Query time improved from 2 hours to 3 minutes."
+
+  - context: "IoT telemetry pipeline wrote sensor data every minute to S3 in Parquet format, partitioned by device_id (50K devices). Each minute created 50K tiny files (~100KB each)."
+    outcome: "After 3 months: 200M files totaling 20TB. S3 ListObjects calls throttled at AWS API limits. Queries impossible (planning never completed). Athena returned 'too many files' errors. Complete platform outage for analytics."
+    lesson: "Implemented 15-minute micro-batch accumulation before write, reducing file rate 15x. Added hourly compaction to merge files to 256MB target. Migrated to Apache Iceberg for better file management. Platform recovered, queries functional again."
+
+  - context: "Financial services platform ingested transaction data to Delta Lake partitioned by date and customer_id (10M customers). Streaming ingestion created 1-5 files per customer per day."
+    outcome: "After 6 months: 10M customers × 180 days × 3 files avg = 5.4B files. File system metadata consumed 500GB. Query planning exhausted driver memory. OPTIMIZE command failed (too many files to process). Data lake unusable."
+    lesson: "Migrated to date-only partitioning. Implemented incremental compaction strategy (compact recent data only, archive old data). Reduced file count by 99%. Rebuilt table with proper strategy, learned hard lesson about prevention vs cure."
+
+  - context: "SaaS analytics platform used hourly batch jobs to write metrics to 5000 customer-specific partitions. No compaction. Each job wrote 5000 small files (one per customer)."
+    outcome: "After 1 year: 5000 customers × 24 hours × 365 days = 43.8M files. Customer dashboard load time increased from 5sec to 5min. Cloud storage API costs exceeded compute costs. Customer satisfaction declined, churn increased."
+    lesson: "Changed partitioning strategy to date-based only. Compacted historical data. Implemented daily compaction job. File count reduced to 2000 (365 days × 5-6 files per day). Dashboard performance restored, costs reduced 80%."
+
+  - context: "Data warehouse ingestion from CDC stream wrote every database change to Parquet immediately. High-frequency tables (user sessions, clicks) generated 100K+ files per day."
+    outcome: "After 2 months: 6M files for sessions table alone. Downstream ETL jobs failed with 'too many open files' errors. Iceberg snapshot metadata files exceeded 1GB. Table became unmaintainable. Had to rebuild from scratch."
+    lesson: "Implemented Iceberg with auto-compaction enabled. Configured target file size 512MB. Added scheduled compaction every 6 hours for high-frequency tables. File growth controlled, table healthy."
+
+related:
+  - uid: pat-compaction
+    relationship: solves
+
+  - uid: pat-delta-lake-maintenance
+    relationship: solves
+
+  - uid: pat-iceberg-maintenance
+    relationship: solves
+
+  - uid: pat-hudi-maintenance
+    relationship: solves
+
+  - uid: pat-partitioning-strategies
+    relationship: complements
+
+  - uid: pat-zorder-clustering
+    relationship: complements
+
+references:
+  - title: "Delta Lake: High-Performance ACID Table Storage"
+    author: "Databricks"
+    url: "https://docs.databricks.com/delta/optimize.html"
+    relevance: "Documents OPTIMIZE command for compaction and Z-ordering to solve small file problem."
+
+  - title: "Apache Iceberg: Table Format for Large Analytic Datasets"
+    author: "Apache Software Foundation"
+    url: "https://iceberg.apache.org/docs/latest/maintenance/"
+    relevance: "Describes Iceberg maintenance operations including compaction, snapshot expiration, and file consolidation."
+
+  - title: "The Small Files Problem in Data Lakes"
+    author: "AWS"
+    url: "https://aws.amazon.com/blogs/big-data/the-small-file-problem/"
+    relevance: "Explains performance and cost impacts of small files in S3-based data lakes, with solutions."
+
+  - title: "Apache Hudi: Managing Storage for Real-time Data"
+    url: "https://hudi.apache.org/docs/compaction"
+    relevance: "Details Hudi's built-in compaction and clustering strategies for small file management."
+
+tags:
+  - performance
+  - compaction
+  - small-files
+  - optimization
+  - maintenance
+  - storage
+  - metadata
+  - cost

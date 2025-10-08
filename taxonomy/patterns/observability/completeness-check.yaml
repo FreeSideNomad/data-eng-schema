@@ -1,0 +1,547 @@
+---
+uid: pat-completeness-check
+version: 0.1.0
+status: draft
+maturity: intermediate
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [observability, monitoring, quality, completeness, validation]
+---
+
+# Completeness Check
+
+## Intent
+Validate that datasets contain the expected volume and coverage of data by monitoring row counts, null rates, and missing values to detect data quality issues early.
+
+## Context
+- Data pipelines can fail partially, loading only a subset of expected records
+- Upstream systems may stop sending data without explicit failure signals
+- Business logic errors can filter out valid records unexpectedly
+- Schema changes can introduce unexpected null values
+- Incremental loads may skip partitions silently
+
+## Problem
+How do we detect when datasets are incomplete due to missing records, excessive null values, or unexpectedly low data volumes, before these issues impact downstream analytics or operations?
+
+## Forces
+- **Volume Variability**: Legitimate business fluctuations vs. data quality issues
+- **Null Semantics**: Some nulls are valid, others indicate missing data
+- **Historical Baselines**: Need historical context to identify anomalies
+- **Performance**: Completeness checks can be expensive on large datasets
+- **Alert Sensitivity**: Balance between catching issues and avoiding false positives
+- **Granularity**: Row-level vs. aggregate-level completeness
+
+## Solution
+Implement systematic completeness validation by tracking row counts, null rates, and required field coverage. Compare current values against historical baselines, business rules, and explicit expectations to identify completeness violations.
+
+### Core Components
+
+**1. Completeness Metadata Schema**
+```sql
+-- Track completeness metrics over time
+CREATE TABLE data_completeness_metrics (
+  id BIGSERIAL PRIMARY KEY,
+  dataset_id VARCHAR(255) NOT NULL,
+  partition_key VARCHAR(255),
+  measurement_timestamp TIMESTAMP WITH TIME ZONE NOT NULL,
+  total_row_count BIGINT NOT NULL,
+  expected_min_row_count BIGINT,
+  expected_max_row_count BIGINT,
+  null_counts JSONB, -- {column_name: null_count}
+  null_rates JSONB,  -- {column_name: null_rate}
+  missing_required_fields TEXT[],
+  completeness_score DECIMAL(5,2), -- 0-100
+  is_complete BOOLEAN,
+  violation_reasons TEXT[]
+);
+
+CREATE INDEX idx_completeness_time
+ON data_completeness_metrics(dataset_id, measurement_timestamp DESC);
+
+CREATE INDEX idx_incomplete_datasets
+ON data_completeness_metrics(dataset_id, is_complete)
+WHERE is_complete = FALSE;
+```
+
+**2. Completeness Rules Definition**
+```yaml
+completeness_rules:
+  dataset: ds-orders-silver
+
+  # Row count expectations
+  row_count:
+    # Absolute thresholds
+    min_rows: 1000
+    max_rows: 1000000
+
+    # Relative to historical baseline
+    baseline_comparison:
+      lookback_days: 7
+      min_percent_of_baseline: 80
+      max_percent_of_baseline: 120
+
+    # Time-based expectations
+    per_hour_min: 100
+    per_day_min: 10000
+
+  # Null rate constraints
+  null_constraints:
+    # Required fields - zero nulls allowed
+    required_fields:
+      - order_id
+      - customer_id
+      - order_date
+      - amount
+
+    # Maximum null rates
+    max_null_rates:
+      customer_email: 0.05  # 5% nulls acceptable
+      shipping_address: 0.10
+      phone_number: 0.15
+
+    # Conditional completeness
+    conditional_rules:
+      - condition: "order_status = 'shipped'"
+        required_fields: [tracking_number, shipped_date]
+
+      - condition: "amount > 100"
+        required_fields: [approval_code]
+
+  # Missing value patterns
+  missing_patterns:
+    # Detect placeholder values that indicate missing data
+    invalid_placeholders:
+      - value: "N/A"
+        columns: [customer_name, email]
+      - value: "0000-00-00"
+        columns: [order_date, shipped_date]
+      - value: -1
+        columns: [customer_id, product_id]
+```
+
+**3. Completeness Check Implementation**
+```sql
+-- Comprehensive completeness check query
+WITH current_stats AS (
+  SELECT
+    COUNT(*) as total_rows,
+    COUNT(CASE WHEN order_id IS NULL THEN 1 END) as null_order_id,
+    COUNT(CASE WHEN customer_id IS NULL THEN 1 END) as null_customer_id,
+    COUNT(CASE WHEN order_date IS NULL THEN 1 END) as null_order_date,
+    COUNT(CASE WHEN amount IS NULL THEN 1 END) as null_amount,
+    COUNT(CASE WHEN customer_email IS NULL THEN 1 END) as null_email,
+    COUNT(CASE WHEN customer_email = 'N/A' THEN 1 END) as placeholder_email
+  FROM orders_silver
+  WHERE DATE(order_date) = CURRENT_DATE
+),
+null_rates AS (
+  SELECT
+    total_rows,
+    ROUND(100.0 * null_order_id / NULLIF(total_rows, 0), 2) as order_id_null_rate,
+    ROUND(100.0 * null_customer_id / NULLIF(total_rows, 0), 2) as customer_id_null_rate,
+    ROUND(100.0 * null_order_date / NULLIF(total_rows, 0), 2) as order_date_null_rate,
+    ROUND(100.0 * null_amount / NULLIF(total_rows, 0), 2) as amount_null_rate,
+    ROUND(100.0 * (null_email + placeholder_email) / NULLIF(total_rows, 0), 2) as email_null_rate
+  FROM current_stats
+),
+historical_baseline AS (
+  SELECT
+    AVG(total_row_count) as avg_rows,
+    STDDEV(total_row_count) as stddev_rows
+  FROM data_completeness_metrics
+  WHERE dataset_id = 'ds-orders-silver'
+    AND measurement_timestamp >= CURRENT_DATE - INTERVAL '7 days'
+    AND measurement_timestamp < CURRENT_DATE
+)
+SELECT
+  nr.*,
+  hb.avg_rows as baseline_avg,
+  ROUND(100.0 * nr.total_rows / NULLIF(hb.avg_rows, 0), 2) as percent_of_baseline,
+  CASE
+    WHEN nr.total_rows < 1000 THEN FALSE
+    WHEN nr.total_rows < hb.avg_rows * 0.8 THEN FALSE
+    WHEN nr.order_id_null_rate > 0 THEN FALSE
+    WHEN nr.customer_id_null_rate > 0 THEN FALSE
+    WHEN nr.email_null_rate > 5 THEN FALSE
+    ELSE TRUE
+  END as is_complete
+FROM null_rates nr
+CROSS JOIN historical_baseline hb;
+```
+
+## Structure
+
+### Producer-Side Tracking
+```python
+from dataclasses import dataclass
+from typing import Dict, List, Optional
+import pandas as pd
+
+@dataclass
+class CompletenessResult:
+    dataset_id: str
+    total_rows: int
+    null_counts: Dict[str, int]
+    null_rates: Dict[str, float]
+    missing_required_fields: List[str]
+    completeness_score: float
+    is_complete: bool
+    violations: List[str]
+
+class CompletenessChecker:
+    def __init__(self, config: dict):
+        self.config = config
+        self.dataset_id = config['dataset_id']
+
+    def check_completeness(self, df: pd.DataFrame) -> CompletenessResult:
+        """Run comprehensive completeness checks on dataset"""
+        total_rows = len(df)
+
+        # Calculate null statistics
+        null_counts = df.isnull().sum().to_dict()
+        null_rates = {col: (count / total_rows * 100) if total_rows > 0 else 0
+                      for col, count in null_counts.items()}
+
+        # Check required fields
+        missing_required = self._check_required_fields(df, null_rates)
+
+        # Check null rate constraints
+        null_violations = self._check_null_constraints(null_rates)
+
+        # Check row count
+        row_count_violations = self._check_row_count(total_rows)
+
+        # Check placeholder values
+        placeholder_violations = self._check_placeholders(df)
+
+        # Calculate overall completeness score
+        all_violations = missing_required + null_violations + row_count_violations + placeholder_violations
+        completeness_score = self._calculate_score(df, all_violations)
+
+        return CompletenessResult(
+            dataset_id=self.dataset_id,
+            total_rows=total_rows,
+            null_counts=null_counts,
+            null_rates=null_rates,
+            missing_required_fields=missing_required,
+            completeness_score=completeness_score,
+            is_complete=len(all_violations) == 0,
+            violations=all_violations
+        )
+
+    def _check_required_fields(self, df: pd.DataFrame, null_rates: Dict[str, float]) -> List[str]:
+        """Validate required fields have no nulls"""
+        violations = []
+        required_fields = self.config.get('required_fields', [])
+
+        for field in required_fields:
+            if field in null_rates and null_rates[field] > 0:
+                violations.append(
+                    f"Required field '{field}' has {null_rates[field]:.2f}% null values"
+                )
+
+        return violations
+
+    def _check_null_constraints(self, null_rates: Dict[str, float]) -> List[str]:
+        """Check null rates against maximum thresholds"""
+        violations = []
+        max_null_rates = self.config.get('max_null_rates', {})
+
+        for column, max_rate in max_null_rates.items():
+            if column in null_rates and null_rates[column] > max_rate * 100:
+                violations.append(
+                    f"Column '{column}' null rate {null_rates[column]:.2f}% exceeds max {max_rate*100}%"
+                )
+
+        return violations
+
+    def _check_row_count(self, total_rows: int) -> List[str]:
+        """Validate row count meets expectations"""
+        violations = []
+
+        min_rows = self.config.get('min_rows', 0)
+        max_rows = self.config.get('max_rows', float('inf'))
+
+        if total_rows < min_rows:
+            violations.append(f"Row count {total_rows} below minimum {min_rows}")
+
+        if total_rows > max_rows:
+            violations.append(f"Row count {total_rows} exceeds maximum {max_rows}")
+
+        return violations
+
+    def _check_placeholders(self, df: pd.DataFrame) -> List[str]:
+        """Detect placeholder values indicating missing data"""
+        violations = []
+        placeholder_rules = self.config.get('invalid_placeholders', [])
+
+        for rule in placeholder_rules:
+            placeholder_value = rule['value']
+            columns = rule['columns']
+
+            for col in columns:
+                if col in df.columns:
+                    placeholder_count = (df[col] == placeholder_value).sum()
+                    if placeholder_count > 0:
+                        violations.append(
+                            f"Column '{col}' contains {placeholder_count} placeholder values ('{placeholder_value}')"
+                        )
+
+        return violations
+
+    def _calculate_score(self, df: pd.DataFrame, violations: List[str]) -> float:
+        """Calculate overall completeness score 0-100"""
+        if len(df) == 0:
+            return 0.0
+
+        # Start with 100, deduct points for violations
+        score = 100.0
+
+        # Deduct for each violation type
+        score -= len(violations) * 5  # 5 points per violation
+
+        return max(0.0, min(100.0, score))
+```
+
+### Consumer-Side Validation
+```python
+def validate_completeness_before_use(dataset_id: str, min_completeness_score: float = 95.0):
+    """Ensure dataset meets completeness requirements before consumption"""
+    query = """
+        SELECT
+            completeness_score,
+            is_complete,
+            violation_reasons,
+            total_row_count,
+            measurement_timestamp
+        FROM data_completeness_metrics
+        WHERE dataset_id = %s
+        ORDER BY measurement_timestamp DESC
+        LIMIT 1
+    """
+
+    result = execute_query(query, (dataset_id,))
+
+    if not result:
+        raise ValueError(f"No completeness metrics found for {dataset_id}")
+
+    metrics = result[0]
+
+    if not metrics['is_complete']:
+        raise CompletenessViolationError(
+            f"Dataset {dataset_id} failed completeness checks: {metrics['violation_reasons']}"
+        )
+
+    if metrics['completeness_score'] < min_completeness_score:
+        raise CompletenessViolationError(
+            f"Completeness score {metrics['completeness_score']:.1f} below threshold {min_completeness_score}"
+        )
+
+    return True
+```
+
+## Consequences
+
+### Benefits
+- **Early Issue Detection**: Catch incomplete data before downstream impact
+- **Data Quality Confidence**: Quantifiable completeness metrics build trust
+- **Root Cause Analysis**: Detailed violation tracking aids debugging
+- **SLA Enforcement**: Clear completeness guarantees for consumers
+- **Historical Tracking**: Trend analysis identifies degrading quality
+
+### Drawbacks
+- **Performance Overhead**: Completeness checks add processing time
+- **False Positives**: Legitimate business fluctuations trigger alerts
+- **Configuration Complexity**: Rules require domain knowledge and tuning
+- **Storage Costs**: Historical metrics require additional storage
+- **Maintenance Burden**: Rules need updates as schemas evolve
+
+## Applicability
+
+**Use when**:
+- Downstream analytics depend on complete datasets
+- Partial pipeline failures are common or costly
+- Data volumes are predictable and measurable
+- Critical fields must never be null
+- Historical baselines enable anomaly detection
+
+**Avoid when**:
+- Data volumes are highly unpredictable
+- All null values are semantically valid
+- Completeness has no business impact
+- Cost of validation exceeds cost of incomplete data
+
+## Required Traits
+- **Baseline Metrics**: Historical data to establish normal ranges
+- **Schema Metadata**: Knowledge of required vs. optional fields
+- **Measurement Infrastructure**: Ability to compute and store metrics
+- **Alert System**: Notifications for completeness violations
+
+## Related Patterns
+- **Complements**: `pat-freshness-check`, `pat-anomaly-detection`
+- **Requires**: Metadata tracking, statistical baselines
+- **Enables**: Data quality dashboards, SLA reporting
+- **Alternative**: `pat-drift-detection` for schema-level changes
+
+## Tradeoffs
+| Aspect | Strict Validation | Lenient Validation |
+|--------|------------------|-------------------|
+| Quality Guarantee | Higher | Lower |
+| False Positives | More frequent | Less frequent |
+| Performance Impact | Higher | Lower |
+| Configuration Effort | Higher | Lower |
+| Business Alignment | Requires tuning | More flexible |
+
+## Checks
+```yaml
+checks:
+  - id: chk-completeness-rules-defined
+    type: presence
+    description: Datasets must have completeness validation rules
+    severity: warning
+    scope: production datasets
+
+  - id: chk-required-fields-specified
+    type: configuration
+    description: Required fields must be explicitly documented
+    severity: error
+
+  - id: chk-completeness-monitoring-enabled
+    type: validation
+    description: Completeness metrics must be tracked
+    severity: warning
+```
+
+## Metrics to Watch
+- `data_completeness_score` (gauge) - Overall completeness percentage per dataset
+- `null_rate_by_column` (gauge) - Null percentage per column
+- `row_count_deviation_percent` (gauge) - Deviation from baseline
+- `completeness_violations_total` (counter) - Total violations detected
+- `completeness_check_duration_seconds` (histogram) - Check performance
+- `incomplete_datasets_count` (gauge) - Currently incomplete datasets
+
+## Known Uses
+- **Financial Reconciliation**: All transactions must be present for accurate totals
+- **ML Training Data**: Complete feature coverage required for model quality
+- **Regulatory Reporting**: Completeness audit trail for compliance
+- **Operational Dashboards**: Missing data creates misleading visualizations
+- **Data Warehouse**: Dimension tables require complete reference data
+
+## Implementation Examples
+
+### DBT Completeness Test
+```sql
+-- models/tests/test_orders_completeness.sql
+WITH completeness_check AS (
+  SELECT
+    COUNT(*) as total_rows,
+    COUNT(CASE WHEN order_id IS NULL THEN 1 END) as null_order_ids,
+    COUNT(CASE WHEN customer_id IS NULL THEN 1 END) as null_customer_ids,
+    ROUND(100.0 * COUNT(CASE WHEN customer_email IS NULL THEN 1 END) / COUNT(*), 2) as email_null_rate
+  FROM {{ ref('orders_silver') }}
+  WHERE order_date >= CURRENT_DATE - INTERVAL '1 day'
+)
+SELECT
+  total_rows,
+  null_order_ids,
+  null_customer_ids,
+  email_null_rate
+FROM completeness_check
+WHERE
+  total_rows < 1000  -- minimum row count
+  OR null_order_ids > 0  -- required field
+  OR null_customer_ids > 0  -- required field
+  OR email_null_rate > 5  -- max 5% null emails
+```
+
+### Great Expectations Suite
+```python
+import great_expectations as ge
+
+def create_completeness_expectations(df: pd.DataFrame) -> ge.Dataset:
+    """Define comprehensive completeness expectations"""
+    ge_df = ge.from_pandas(df)
+
+    # Row count expectations
+    ge_df.expect_table_row_count_to_be_between(
+        min_value=1000,
+        max_value=1000000
+    )
+
+    # Required fields - zero nulls
+    for field in ['order_id', 'customer_id', 'order_date', 'amount']:
+        ge_df.expect_column_values_to_not_be_null(field)
+
+    # Null rate constraints
+    ge_df.expect_column_values_to_not_be_null(
+        'customer_email',
+        mostly=0.95  # At least 95% non-null
+    )
+
+    # Placeholder detection
+    ge_df.expect_column_values_to_not_match_regex(
+        'customer_email',
+        regex='^(N/A|n/a|NA|null)$'
+    )
+
+    return ge_df.validate()
+```
+
+### Airflow Completeness Check
+```python
+from airflow.decorators import task
+from airflow.exceptions import AirflowException
+
+@task
+def validate_completeness(dataset_id: str, **context):
+    """Airflow task to validate dataset completeness"""
+
+    config = load_completeness_config(dataset_id)
+    checker = CompletenessChecker(config)
+
+    # Load data from previous task
+    df = context['task_instance'].xcom_pull(task_ids='extract_data')
+
+    # Run completeness checks
+    result = checker.check_completeness(df)
+
+    # Store metrics
+    store_completeness_metrics(result)
+
+    # Fail task if incomplete
+    if not result.is_complete:
+        raise AirflowException(
+            f"Completeness validation failed:\n" +
+            "\n".join(result.violations)
+        )
+
+    # Return score for downstream tasks
+    return {
+        'completeness_score': result.completeness_score,
+        'total_rows': result.total_rows
+    }
+```
+
+### SQL Monitoring Query
+```sql
+-- Dashboard query: completeness trends over time
+SELECT
+  dataset_id,
+  DATE(measurement_timestamp) as check_date,
+  AVG(completeness_score) as avg_score,
+  MIN(total_row_count) as min_rows,
+  MAX(total_row_count) as max_rows,
+  AVG(total_row_count) as avg_rows,
+  SUM(CASE WHEN is_complete THEN 0 ELSE 1 END) as incomplete_checks,
+  COUNT(*) as total_checks
+FROM data_completeness_metrics
+WHERE measurement_timestamp >= CURRENT_DATE - INTERVAL '30 days'
+GROUP BY dataset_id, DATE(measurement_timestamp)
+ORDER BY dataset_id, check_date DESC;
+```
+
+## References
+- "Data Quality: The Accuracy Dimension" (Batini & Scannapieco, 2016)
+- Great Expectations: Data Quality Documentation
+- "Measuring Data Quality" (Sebastian-Coleman, 2013)
+- DBT Testing Documentation: https://docs.getdbt.com/docs/building-a-dbt-project/tests

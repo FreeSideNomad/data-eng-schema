@@ -1,0 +1,791 @@
+---
+uid: pat-sampling
+name: Data Sampling for Cost Reduction
+category: cost
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [cost-optimization, sampling, statistical-analysis, data-reduction, exploratory-analysis]
+---
+
+# Data Sampling for Cost Reduction
+
+## Intent
+Process representative subsets of data instead of full datasets to reduce compute costs while maintaining statistical validity for analysis, development, and testing.
+
+## Context
+- Large-scale data processing incurs significant compute costs
+- Many analytical queries don't require 100% data accuracy
+- Development and testing on production-scale data is expensive
+- Exploratory data analysis (EDA) can be done on samples
+- Statistical methods can provide accurate insights from samples
+- Cloud compute pricing is proportional to data volume processed
+- Sampling can reduce costs by 90%+ for appropriate use cases
+
+## Problem
+How do we reduce data processing costs for analytics, development, and testing while maintaining acceptable accuracy and statistical confidence?
+
+## Forces
+- **Accuracy vs. Cost**: Larger samples = higher accuracy but higher cost
+- **Statistical Confidence**: Sample size determines confidence intervals
+- **Representativeness**: Samples must reflect population characteristics
+- **Query Patterns**: Some queries require full data (aggregations), others don't (exploration)
+- **Data Skew**: Non-uniform distributions require stratified sampling
+- **Temporal Patterns**: Time-series data may need time-aware sampling
+- **Compliance**: Some use cases require full audit trails
+
+## Solution
+Implement intelligent sampling strategies that provide statistically valid subsets of data for different use cases, with clear policies on when sampling is appropriate.
+
+### Sampling Strategies
+
+**1. Random Sampling**
+```yaml
+sampling:
+  strategy: random
+  sample_rate: 0.01  # 1% sample
+
+  # Simple random sampling
+  methods:
+    - type: uniform_random
+      sample_percentage: 1.0
+      seed: 42  # Reproducible sampling
+      use_case: exploratory_analysis
+
+  # Stratified sampling
+    - type: stratified
+      strata_column: customer_segment
+      samples_per_stratum: 1000
+      use_case: segment_analysis
+
+  # Systematic sampling
+    - type: systematic
+      interval: 100  # Every 100th row
+      offset: random
+      use_case: time_series_approximation
+
+  # Reservoir sampling (streaming)
+    - type: reservoir
+      reservoir_size: 10000
+      use_case: streaming_preview
+
+  configuration:
+    tables:
+      - name: fact_clickstream
+        location: s3://data-lake/gold/fact_clickstream/
+        sampling_enabled: true
+        default_sample_rate: 0.01
+
+        sampling_rules:
+          - use_case: development
+            sample_rate: 0.001  # 0.1% for dev
+            partitions: latest_7_days
+
+          - use_case: testing
+            sample_rate: 0.0001  # 0.01% for tests
+            partitions: latest_1_day
+
+          - use_case: exploratory_analysis
+            sample_rate: 0.05  # 5% for EDA
+            method: stratified
+            strata: [country, device_type]
+
+          - use_case: model_training
+            sample_rate: 0.10  # 10% for ML
+            method: stratified
+            strata: [label]
+```
+
+**2. Query-Level Sampling**
+```yaml
+sampling:
+  strategy: query_level
+
+  # Automatic sampling triggers
+  auto_sampling:
+    enabled: true
+
+    triggers:
+      - condition: query_type == 'exploratory'
+        sample_rate: 0.01
+        indicator_keywords: [LIMIT, DISTINCT, GROUP BY]
+
+      - condition: estimated_cost > 100_usd
+        sample_rate: 0.10
+        require_approval: true
+
+      - condition: query_complexity > high
+        sample_rate: 0.05
+        show_warning: true
+
+  # Sample views
+  sample_views:
+    - name: clickstream_1pct_sample
+      base_table: fact_clickstream
+      sample_method: random
+      sample_rate: 0.01
+      refresh_schedule: "0 0 * * *"  # Daily
+      partition_aligned: true
+
+    - name: orders_stratified_sample
+      base_table: fact_orders
+      sample_method: stratified
+      strata: [product_category, customer_tier]
+      samples_per_stratum: 5000
+      refresh_schedule: "0 */6 * * *"  # Every 6 hours
+```
+
+**3. Adaptive Sampling**
+```yaml
+sampling:
+  strategy: adaptive
+
+  # Adjust sample rate based on data characteristics
+  adaptive_rules:
+    - metric: data_volume
+      thresholds:
+        - when: volume_gb < 10
+          sample_rate: 1.0  # No sampling for small data
+
+        - when: volume_gb between 10 and 100
+          sample_rate: 0.10
+
+        - when: volume_gb between 100 and 1000
+          sample_rate: 0.01
+
+        - when: volume_gb > 1000
+          sample_rate: 0.001
+
+    - metric: query_selectivity
+      thresholds:
+        - when: selectivity > 0.5  # Query returns >50% of data
+          sample_rate: 1.0  # No sampling
+
+        - when: selectivity < 0.1
+          sample_rate: 0.10
+
+    - metric: data_skew
+      action: |
+        if skew_coefficient > 2.0:
+          use_stratified_sampling()
+        else:
+          use_random_sampling()
+
+  # Progressive sampling for interactive queries
+  progressive_sampling:
+    enabled: true
+    initial_sample_rate: 0.001
+    max_sample_rate: 1.0
+    increment_factor: 10
+
+    convergence_criteria:
+      - metric: result_stability
+        threshold: 0.95  # Results stable within 5%
+
+      - metric: confidence_interval
+        threshold: 0.90  # 90% confidence
+```
+
+## Structure
+
+### Spark-Based Sampling
+```yaml
+spark_sampling:
+  # DataFrame sampling
+  methods:
+    - name: random_fraction
+      code: df.sample(fraction=0.01, seed=42)
+      deterministic: true
+
+    - name: random_split
+      code: train, test = df.randomSplit([0.8, 0.2], seed=42)
+      use_case: ml_train_test_split
+
+    - name: stratified
+      code: df.sampleBy("category", fractions={...}, seed=42)
+      use_case: balanced_sampling
+
+  # Table sampling (SQL)
+  sql_sampling:
+    - method: TABLESAMPLE
+      syntax: SELECT * FROM table TABLESAMPLE (1 PERCENT)
+      note: Not all engines support this
+
+    - method: WHERE_RAND
+      syntax: SELECT * FROM table WHERE rand() < 0.01
+      note: Full table scan, expensive
+
+    - method: BUCKET_SAMPLING
+      syntax: |
+        SELECT * FROM table
+        TABLESAMPLE (BUCKET 1 OUT OF 100 ON user_id)
+      note: Requires bucketed table
+
+# Implementation
+implementations:
+  - engine: spark
+    method: dataframe_sample
+    example: |
+      # Random sampling
+      sample_df = df.sample(withReplacement=False, fraction=0.01, seed=42)
+
+      # Stratified sampling
+      fractions = {"premium": 0.1, "standard": 0.05, "basic": 0.01}
+      stratified_df = df.sampleBy("customer_tier", fractions, seed=42)
+
+  - engine: presto
+    method: tablesample
+    example: |
+      -- Bernoulli sampling (row-level)
+      SELECT * FROM orders TABLESAMPLE BERNOULLI (1)
+
+      -- System sampling (block-level, faster)
+      SELECT * FROM orders TABLESAMPLE SYSTEM (5)
+
+  - engine: bigquery
+    method: tablesample_system
+    example: |
+      SELECT * FROM `project.dataset.table`
+      TABLESAMPLE SYSTEM (1 PERCENT)
+
+  - engine: snowflake
+    method: sample_row
+    example: |
+      SELECT * FROM orders SAMPLE (1)  -- 1% sample
+      SELECT * FROM orders SAMPLE (1000 ROWS)  -- Fixed row count
+```
+
+### Sample Table Creation
+```yaml
+sample_tables:
+  - name: clickstream_dev_sample
+    source: gold.fact_clickstream
+    sample_config:
+      method: random
+      sample_rate: 0.001
+      partition_filter: dt >= current_date() - interval 7 days
+      seed: 42
+
+    ddl: |
+      CREATE TABLE dev.clickstream_sample AS
+      SELECT *
+      FROM gold.fact_clickstream
+      WHERE dt >= current_date() - interval 7 days
+        AND rand(42) < 0.001
+
+    refresh:
+      schedule: "0 6 * * *"  # Daily at 6 AM
+      incremental: true
+      partition_aligned: true
+
+    metadata:
+      tags:
+        - environment: development
+        - sample_rate: "0.1%"
+        - source: gold.fact_clickstream
+      description: "0.1% random sample for development and testing"
+
+  - name: orders_stratified_sample
+    source: gold.fact_orders
+    sample_config:
+      method: stratified
+      strata: [product_category, customer_segment]
+      min_samples_per_stratum: 1000
+
+    ddl: |
+      CREATE TABLE analytics.orders_sample AS
+      WITH stratified AS (
+        SELECT *,
+          ROW_NUMBER() OVER (
+            PARTITION BY product_category, customer_segment
+            ORDER BY rand(42)
+          ) as rn
+        FROM gold.fact_orders
+      )
+      SELECT * EXCEPT(rn)
+      FROM stratified
+      WHERE rn <= 1000
+```
+
+### Sampling Quality Validation
+```yaml
+sampling_validation:
+  # Statistical tests
+  quality_checks:
+    - id: chk-sample-representativeness
+      type: statistical_test
+      description: Chi-square test for distribution similarity
+      severity: warning
+      test: chi_square_test
+      significance_level: 0.05
+
+    - id: chk-sample-size-adequacy
+      type: calculation
+      description: Ensure sample size meets statistical requirements
+      formula: |
+        n >= (Z^2 * p * (1-p)) / E^2
+        where:
+          Z = z-score (1.96 for 95% confidence)
+          p = expected proportion (0.5 for max sample size)
+          E = margin of error (e.g., 0.05)
+
+    - id: chk-stratification-balance
+      type: validation
+      description: Verify each stratum has minimum samples
+      severity: error
+      condition: all_strata_count >= min_samples
+
+  # Sample quality metrics
+  metrics:
+    - name: sample_coverage
+      description: Percentage of unique values captured
+      target: "> 95%"
+
+    - name: distribution_divergence
+      description: KL divergence between sample and population
+      target: "< 0.1"
+
+    - name: statistical_power
+      description: Ability to detect effects
+      target: "> 0.8"
+```
+
+## Consequences
+
+### Benefits
+- **Cost Reduction**: 90%+ reduction in compute costs for sampled queries
+- **Faster Iteration**: Quicker development and testing cycles
+- **Resource Efficiency**: Lower memory and CPU requirements
+- **Statistical Validity**: Proper sampling maintains accuracy
+- **Scalability**: Fixed sample sizes scale independently of data growth
+- **Environmental Impact**: Reduced carbon footprint from lower compute
+
+### Drawbacks
+- **Accuracy Loss**: Rare events may be missed in samples
+- **Confidence Intervals**: Results have statistical uncertainty
+- **Query Limitations**: Some queries require full data (exact counts, rare aggregates)
+- **Complexity**: Requires statistical knowledge to use correctly
+- **Governance**: Must track which queries use samples vs. full data
+- **Bias Risk**: Poor sampling methods introduce bias
+
+## Applicability
+
+**Use when**:
+- Exploratory data analysis and ad-hoc queries
+- Development and testing environments
+- Interactive dashboards with approximate results
+- Machine learning model experimentation
+- Data quality profiling
+- Large datasets (>100GB) with uniform distributions
+- Queries tolerant to 5-10% error margins
+
+**Avoid when**:
+- Regulatory reporting requiring exact numbers
+- Financial reconciliation and accounting
+- Rare event detection (fraud, anomalies)
+- Small datasets (<1GB) where sampling overhead exceeds benefits
+- Queries already selective (filtering most data)
+- Real-time dashboards requiring precision
+
+## Tradeoffs
+
+| Aspect | Full Data | 10% Sample | 1% Sample | 0.1% Sample |
+|--------|-----------|------------|-----------|-------------|
+| Compute Cost | 100% | 10% | 1% | 0.1% |
+| Query Time | Baseline | 10x faster | 100x faster | 1000x faster |
+| Accuracy | 100% | ~95-99% | ~90-95% | ~80-90% |
+| Rare Events | All detected | Most detected | Some missed | Many missed |
+| Use Case | Production | Analysis | EDA | Dev/Test |
+
+## Required Traits
+- **Statistical Knowledge**: Understanding of sampling theory
+- **Sample Management**: Infrastructure for sample table creation/refresh
+- **Metadata Tracking**: Label samples clearly to prevent misuse
+- **Query Routing**: Automatic sampling for appropriate queries
+- **Validation Framework**: Statistical tests for sample quality
+
+## Must-Have Checks
+```yaml
+checks:
+  - id: chk-sample-labeled
+    type: governance
+    description: Sample tables must be clearly labeled
+    severity: error
+    condition: table_name contains 'sample' OR tags contains 'sample'
+
+  - id: chk-minimum-sample-size
+    type: statistical
+    description: Sample must meet minimum size for confidence level
+    severity: warning
+    formula: |
+      n >= (1.96^2 * 0.25) / (margin_of_error^2)
+
+  - id: chk-production-not-sampled
+    type: governance
+    description: Production reports must use full data
+    severity: critical
+    condition: |
+      if environment == 'production' AND report_type == 'regulatory':
+        assert sample_rate == 1.0
+
+  - id: chk-sample-freshness
+    type: data_quality
+    description: Sample tables refreshed regularly
+    severity: warning
+    condition: last_refresh_hours < 24
+
+  - id: chk-stratification-valid
+    type: validation
+    description: Stratified samples have adequate per-stratum counts
+    severity: error
+    condition: min(stratum_counts) >= 30  # Statistical rule of thumb
+```
+
+## Metrics to Watch
+- `cost_savings_from_sampling_usd` (counter) - Savings vs. full scans
+- `sampled_query_count` (counter) - Number of queries using samples
+- `sample_accuracy_error_pct` (gauge) - Validation against full data
+- `sample_refresh_duration_seconds` (histogram)
+- `sample_table_size_gb` (gauge) - Storage overhead for samples
+- `queries_eligible_for_sampling` (gauge) - Optimization opportunity
+
+## Known Uses
+- **Data Science**: Model prototyping on 10% samples before full training
+- **BI Dashboards**: Approximate real-time metrics (1-5% samples)
+- **Development**: Test on 0.1% samples to reduce CI/CD costs
+- **Data Quality**: Profile 5-10% samples for schema validation
+- **A/B Testing**: Statistical tests on stratified samples
+
+## Implementation Examples
+
+### PySpark Random Sampling
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import rand, col
+
+spark = SparkSession.builder.appName("sampling").getOrCreate()
+
+# Read full table
+df = spark.read.table("gold.fact_clickstream")
+
+print(f"Full data: {df.count():,} rows")
+
+# 1. Simple random sampling
+sample_1pct = df.sample(withReplacement=False, fraction=0.01, seed=42)
+print(f"1% sample: {sample_1pct.count():,} rows")
+
+# 2. Stratified sampling
+fractions = {
+    "mobile": 0.05,
+    "desktop": 0.02,
+    "tablet": 0.10
+}
+stratified_sample = df.sampleBy("device_type", fractions, seed=42)
+
+# 3. Approximate counts (faster than exact)
+approx_count = df.agg({"*": "approx_count_distinct"}).collect()[0][0]
+print(f"Approximate unique users: {approx_count:,}")
+
+# 4. Create sample table
+sample_1pct.write.mode("overwrite").saveAsTable("dev.clickstream_1pct_sample")
+
+# Add metadata
+spark.sql("""
+    ALTER TABLE dev.clickstream_1pct_sample
+    SET TBLPROPERTIES (
+        'sample_rate' = '0.01',
+        'source_table' = 'gold.fact_clickstream',
+        'sampling_method' = 'random',
+        'sampling_seed' = '42',
+        'created_at' = current_timestamp()
+    )
+""")
+```
+
+### SQL Sampling Patterns
+```sql
+-- Bernoulli sampling (row-level, exact percentage)
+SELECT *
+FROM gold.fact_orders
+WHERE rand() < 0.01;  -- 1% sample
+
+-- Bucket sampling (deterministic, requires bucketed table)
+SELECT *
+FROM gold.fact_clickstream
+TABLESAMPLE (BUCKET 1 OUT OF 100 ON user_id);
+
+-- System sampling (block-level, faster but approximate)
+SELECT *
+FROM gold.fact_orders
+TABLESAMPLE SYSTEM (5);  -- ~5% of blocks
+
+-- Time-based sampling (sample recent data)
+SELECT *
+FROM gold.fact_events
+WHERE event_date >= current_date() - INTERVAL 7 DAYS
+  AND rand(42) < 0.10;  -- 10% of last 7 days
+
+-- Stratified sampling with CTEs
+WITH stratified AS (
+  SELECT *,
+    ROW_NUMBER() OVER (
+      PARTITION BY product_category
+      ORDER BY rand(42)
+    ) AS rn
+  FROM gold.fact_orders
+)
+SELECT * EXCEPT (rn)
+FROM stratified
+WHERE rn <= 1000;  -- 1000 samples per category
+```
+
+### Adaptive Sampling for Interactive Queries
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, count, stddev
+import time
+
+class AdaptiveSampler:
+    """
+    Progressive sampling that starts small and increases
+    until results converge
+    """
+    def __init__(self, df, initial_rate=0.001, max_rate=1.0):
+        self.df = df
+        self.initial_rate = initial_rate
+        self.max_rate = max_rate
+        self.sample_rates = [initial_rate]
+
+        # Generate progressive rates
+        rate = initial_rate
+        while rate < max_rate:
+            rate = min(rate * 10, max_rate)
+            self.sample_rates.append(rate)
+
+    def query_with_convergence(self, agg_func, convergence_threshold=0.05):
+        """
+        Run query with increasing sample sizes until result converges
+        """
+        results = []
+        previous_result = None
+
+        for rate in self.sample_rates:
+            start_time = time.time()
+
+            # Sample and aggregate
+            sample = self.df.sample(fraction=rate, seed=42)
+            result = sample.agg(agg_func).collect()[0][0]
+
+            query_time = time.time() - start_time
+            results.append({
+                'sample_rate': rate,
+                'result': result,
+                'query_time_sec': query_time
+            })
+
+            print(f"Sample {rate*100:.2f}%: result={result:,.0f}, time={query_time:.2f}s")
+
+            # Check convergence
+            if previous_result is not None:
+                pct_change = abs(result - previous_result) / previous_result
+                if pct_change < convergence_threshold:
+                    print(f"Converged at {rate*100:.2f}% sample (change: {pct_change*100:.2f}%)")
+                    return result, results
+
+            previous_result = result
+
+        print(f"Did not converge, returning result from {rate*100:.2f}% sample")
+        return result, results
+
+# Example usage
+spark = SparkSession.builder.appName("adaptive-sampling").getOrCreate()
+df = spark.read.table("gold.fact_orders")
+
+sampler = AdaptiveSampler(df, initial_rate=0.001, max_rate=0.1)
+
+# Count distinct customers (expensive on full data)
+from pyspark.sql.functions import countDistinct
+
+result, history = sampler.query_with_convergence(
+    countDistinct("customer_id"),
+    convergence_threshold=0.05  # 5% tolerance
+)
+
+print(f"\nFinal result: {result:,.0f} distinct customers")
+print(f"Total time: {sum(r['query_time_sec'] for r in history):.2f}s")
+```
+
+### Sampling Quality Validation
+```python
+from scipy import stats
+import pandas as pd
+import numpy as np
+
+def validate_sample_quality(df_full, df_sample, categorical_cols, numerical_cols):
+    """
+    Validate sample representativeness using statistical tests
+    """
+    results = {}
+
+    # 1. Chi-square test for categorical distributions
+    for col in categorical_cols:
+        # Get distributions
+        pop_dist = df_full.groupBy(col).count().toPandas()
+        sample_dist = df_sample.groupBy(col).count().toPandas()
+
+        # Merge and align
+        merged = pop_dist.merge(sample_dist, on=col, suffixes=('_pop', '_sample'))
+
+        # Chi-square test
+        chi2, p_value = stats.chisquare(
+            f_obs=merged['count_sample'],
+            f_exp=merged['count_pop'] * (df_sample.count() / df_full.count())
+        )
+
+        results[f"{col}_chi2_pvalue"] = p_value
+        results[f"{col}_representative"] = p_value > 0.05  # Not significantly different
+
+    # 2. KS test for numerical distributions
+    for col in numerical_cols:
+        pop_values = df_full.select(col).toPandas()[col].values
+        sample_values = df_sample.select(col).toPandas()[col].values
+
+        # Kolmogorov-Smirnov test
+        ks_stat, p_value = stats.ks_2samp(pop_values, sample_values)
+
+        results[f"{col}_ks_pvalue"] = p_value
+        results[f"{col}_representative"] = p_value > 0.05
+
+    # 3. Summary statistics comparison
+    for col in numerical_cols:
+        pop_stats = df_full.select(col).summary().toPandas()
+        sample_stats = df_sample.select(col).summary().toPandas()
+
+        results[f"{col}_mean_diff_pct"] = (
+            (float(sample_stats.iloc[1][col]) - float(pop_stats.iloc[1][col])) /
+            float(pop_stats.iloc[1][col]) * 100
+        )
+
+    return results
+
+# Example
+df_full = spark.read.table("gold.fact_orders")
+df_sample = df_full.sample(fraction=0.01, seed=42)
+
+validation = validate_sample_quality(
+    df_full=df_full,
+    df_sample=df_sample,
+    categorical_cols=['product_category', 'customer_segment'],
+    numerical_cols=['order_amount', 'quantity']
+)
+
+print("Sample Quality Validation:")
+for metric, value in validation.items():
+    print(f"  {metric}: {value}")
+```
+
+### Cost-Aware Query Optimizer
+```python
+from pyspark.sql import SparkSession
+
+class CostAwareOptimizer:
+    """
+    Automatically apply sampling when estimated cost exceeds threshold
+    """
+    def __init__(self, spark, cost_threshold_usd=10.0):
+        self.spark = spark
+        self.cost_threshold = cost_threshold_usd
+        self.cost_per_gb_scanned = 0.005  # $5 per TB
+
+    def estimate_query_cost(self, table_name, filter_condition=None):
+        """
+        Estimate query cost based on data volume
+        """
+        # Get table size
+        table_stats = self.spark.sql(f"DESCRIBE DETAIL {table_name}").collect()[0]
+        size_gb = table_stats['sizeInBytes'] / (1024**3)
+
+        # Adjust for filter selectivity (rough estimate)
+        if filter_condition:
+            # In practice, use ANALYZE TABLE statistics
+            selectivity = 0.1  # Assume 10% selectivity
+            size_gb *= selectivity
+
+        cost_usd = size_gb * self.cost_per_gb_scanned
+        return cost_usd, size_gb
+
+    def optimize_query(self, query, table_name, auto_sample=True):
+        """
+        Execute query with automatic sampling if cost-effective
+        """
+        cost, size_gb = self.estimate_query_cost(table_name)
+
+        print(f"Estimated cost: ${cost:.2f} (scanning {size_gb:.2f} GB)")
+
+        if cost > self.cost_threshold and auto_sample:
+            # Calculate optimal sample rate
+            target_cost = self.cost_threshold * 0.5
+            optimal_rate = target_cost / cost
+
+            print(f"Applying {optimal_rate*100:.1f}% sampling to reduce cost")
+
+            # Inject sampling into query
+            sampled_query = self._inject_sampling(query, optimal_rate)
+            return self.spark.sql(sampled_query)
+        else:
+            return self.spark.sql(query)
+
+    def _inject_sampling(self, query, sample_rate):
+        """
+        Add TABLESAMPLE clause to query
+        """
+        # Simplified - in practice, parse and modify SQL AST
+        return f"SELECT * FROM ({query}) TABLESAMPLE ({sample_rate * 100} PERCENT)"
+
+# Example
+optimizer = CostAwareOptimizer(spark, cost_threshold_usd=10.0)
+
+query = """
+SELECT customer_segment, COUNT(*), AVG(order_amount)
+FROM gold.fact_orders
+WHERE order_date >= '2024-01-01'
+GROUP BY customer_segment
+"""
+
+result = optimizer.optimize_query(query, "gold.fact_orders")
+result.show()
+```
+
+## Related Patterns
+- **Complements**: `pat-query-result-caching` (cache sampled results)
+- **Complements**: `pat-approximate-aggregations` (combine with sampling)
+- **Alternative**: `pat-data-subsetting` (deterministic subset, not random)
+- **Requires**: `pat-metadata-management` (track sample provenance)
+- **Conflicts**: `pat-exact-once-semantics` (sampling introduces approximation)
+
+## References
+- title: "Sampling: Design and Analysis"
+  author: "Sharon L. Lohr"
+  year: 2021
+  url: "https://www.amazon.com/Sampling-Design-Analysis-Sharon-Lohr/dp/0357509463"
+  relevance: "Comprehensive statistical sampling theory and methods"
+
+- title: "BlinkDB: Queries with Bounded Errors on Very Large Data"
+  author: "UC Berkeley AMPLab"
+  year: 2013
+  url: "https://dl.acm.org/doi/10.1145/2465351.2465355"
+  relevance: "Approximate query processing using stratified sampling"
+
+- title: "Google BigQuery: TABLESAMPLE"
+  author: "Google Cloud"
+  year: 2024
+  url: "https://cloud.google.com/bigquery/docs/table-sampling"
+  relevance: "Production sampling implementation in BigQuery"
+
+- title: "Spark SQL Sampling Methods"
+  author: "Apache Spark Documentation"
+  year: 2024
+  url: "https://spark.apache.org/docs/latest/sql-ref-syntax-qry-select-sampling.html"
+  relevance: "Sampling APIs and best practices in Spark"

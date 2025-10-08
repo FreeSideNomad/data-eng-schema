@@ -1,0 +1,308 @@
+---
+uid: apn-single-giant-silver
+name: Single Giant Denormalized Silver Table
+severity: medium
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Warns against creating one massive denormalized silver table to serve all use cases, leading to performance issues, maintenance nightmares, and query complexity.
+
+context: |
+  Teams want to avoid creating many tables and managing joins. The appeal of "one big table with everything" seems to simplify data access. Denormalization is good for performance, so full denormalization into a single table seems optimal.
+
+problem: |
+  A single giant table becomes an unmaintainable monster. Every use case adds more columns, growing to hundreds or thousands of fields. Updates to any domain require rebuilding the entire table. Query performance degrades as scans process unnecessary columns. No clear ownership or change management. The table becomes too big to understand, update, or optimize.
+
+forces:
+  - Desire to avoid join complexity in queries.
+  - Belief that denormalization always improves performance.
+  - "Single source of truth" interpreted as "single table."
+  - Avoiding the overhead of managing multiple tables.
+  - Pressure to make data "easy to query" for analysts.
+
+typical_implementation: |
+  **Anti-Pattern: Mega Table with Everything**
+  ```sql
+  -- ANTI-PATTERN: One table to rule them all
+  CREATE TABLE silver.unified_data (
+      -- Customer dimensions (100+ fields)
+      customer_id BIGINT,
+      customer_name STRING,
+      customer_email STRING,
+      customer_address STRING,
+      customer_city STRING,
+      customer_state STRING,
+      customer_zip STRING,
+      customer_country STRING,
+      customer_phone STRING,
+      customer_segment STRING,
+      customer_lifetime_value DECIMAL,
+      customer_signup_date DATE,
+      -- ... 90 more customer fields
+
+      -- Product dimensions (150+ fields)
+      product_id BIGINT,
+      product_name STRING,
+      product_category STRING,
+      product_subcategory STRING,
+      product_brand STRING,
+      product_price DECIMAL,
+      product_cost DECIMAL,
+      -- ... 140 more product fields
+
+      -- Order facts (100+ fields)
+      order_id BIGINT,
+      order_date DATE,
+      order_amount DECIMAL,
+      order_quantity INT,
+      -- ... 90 more order fields
+
+      -- Marketing attribution (200+ fields)
+      campaign_id STRING,
+      channel STRING,
+      ad_group STRING,
+      -- ... 190 more marketing fields
+
+      -- 500+ more columns for every possible use case
+  )
+  PARTITIONED BY (date)
+  ```
+
+  **Anti-Pattern: Every Query Scans Hundreds of Columns**
+  ```sql
+  -- Simple customer query scans entire table
+  SELECT customer_id, customer_name, customer_email
+  FROM silver.unified_data
+  WHERE date = '2024-01-01'
+  -- Scans 700 columns even though only 3 needed
+  -- Full partition scan even if filtering by customer_id
+  ```
+
+  **Anti-Pattern: Update Hell**
+  ```python
+  # Product price update requires full table rebuild
+  def update_product_prices(new_prices):
+      # Must reprocess ENTIRE table to update product dimension
+      # Even though product data is tiny, customer/order/marketing data unchanged
+      spark.sql("""
+          CREATE OR REPLACE TABLE silver.unified_data AS
+          SELECT
+              t.*,
+              COALESCE(p.new_price, t.product_price) as product_price
+          FROM silver.unified_data t
+          LEFT JOIN new_prices p ON t.product_id = p.product_id
+      """)
+      # Processes TB of data to update MB of product info
+  ```
+
+  **Failure Modes**:
+  - **Column Explosion**: Table grows to 500+ columns, impossible to understand.
+  - **Update Inefficiency**: Changing any dimension requires full table rebuild.
+  - **Query Performance**: Scanning hundreds of columns kills performance, even with columnar format.
+  - **Storage Bloat**: Massive duplication (customer data repeated for every order).
+  - **Schema Chaos**: No ownership, every team adds columns, no governance.
+  - **Partition Skew**: Date partitioning doesn't help dimension lookups.
+  - **Join Elimination Impossible**: Cannot optimize away unused columns/joins.
+
+consequences:
+  symptoms:
+    - Silver table has 300+ columns and growing every week.
+    - Schema incomprehensible without tribal knowledge.
+    - Simple queries take minutes because of full column scans.
+    - Table rebuild takes hours for minor dimension updates.
+    - Storage costs ballooning due to massive data duplication.
+    - Partition scans process GB even with highly selective filters.
+    - Multiple teams constantly requesting column additions.
+    - "What does this column mean?" questions unanswerable.
+    - Query optimization impossible due to lack of join selectivity.
+
+  impacts:
+    - Analyst productivity suffers from slow queries and complex schema.
+    - Data engineering time wasted rebuilding entire table for minor changes.
+    - Storage costs 10x higher than necessary due to denormalization.
+    - Cannot enforce data quality per domain (everything mixed together).
+    - Breaking changes to shared table affect all consumers simultaneously.
+    - Performance tuning impossible (cannot optimize for all use cases).
+    - Technical debt accumulates as workarounds pile up.
+    - New use cases delayed by fear of breaking existing consumers.
+
+alternatives:
+  - uid: pat-medallion-lakehouse
+    why: "Create multiple silver tables organized by domain/entity, join at query time or in gold layer."
+
+  - uid: pat-dimensional-modeling
+    why: "Model as fact and dimension tables, denormalize selectively in gold layer for specific use cases."
+
+  - uid: pat-cqrs-read-model
+    why: "Create multiple materialized views optimized for different query patterns instead of one-size-fits-all."
+
+  - uid: pat-dimensional-mart
+    why: "Build domain-specific marts in gold layer, each denormalized for its use case."
+
+  - uid: pat-join-broadcast
+    why: "Keep dimensions separate, use broadcast joins for efficient query performance."
+
+detection:
+  indicators:
+    - Silver table with 200+ columns.
+    - Single table serves 10+ different analytical use cases.
+    - Frequent requests to "add columns" to the mega table.
+    - Table rebuild times measured in hours.
+    - Storage size vastly exceeds sum of source data.
+    - Queries selecting 5 columns but scanning 500.
+    - No clear ownership of table schema or updates.
+    - Documentation doesn't exist or is outdated/incomprehensible.
+
+  queries:
+    - description: "Find tables with excessive column counts"
+      example: |
+        SELECT
+          table_schema,
+          table_name,
+          COUNT(*) as column_count
+        FROM information_schema.columns
+        WHERE table_schema = 'silver'
+        GROUP BY table_schema, table_name
+        HAVING COUNT(*) > 200
+        ORDER BY column_count DESC
+
+    - description: "Identify tables with high data duplication ratio"
+      example: |
+        -- Compare table size to source data size
+        WITH source_sizes AS (
+          SELECT SUM(size_bytes) as total_bronze
+          FROM table_metadata
+          WHERE schema_name = 'bronze'
+        ),
+        silver_sizes AS (
+          SELECT table_name, size_bytes
+          FROM table_metadata
+          WHERE schema_name = 'silver'
+        )
+        SELECT
+          s.table_name,
+          s.size_bytes,
+          b.total_bronze,
+          s.size_bytes::float / b.total_bronze as size_ratio
+        FROM silver_sizes s, source_sizes b
+        WHERE s.size_bytes::float / b.total_bronze > 5  -- 5x larger than source
+
+    - description: "Find queries with poor column selectivity"
+      example: |
+        -- Analyze query logs for column scan inefficiency
+        SELECT
+          query_text,
+          columns_scanned,
+          columns_returned,
+          columns_scanned::float / columns_returned as scan_ratio
+        FROM query_history
+        WHERE table_name LIKE 'silver.%'
+          AND columns_scanned > 100
+          AND columns_scanned::float / columns_returned > 10
+
+remediation:
+  steps:
+    - step: 1
+      action: "Analyze current mega table to identify logical domains/entities."
+      note: "Group columns by subject area: customer, product, order, marketing, etc."
+
+    - step: 2
+      action: "Design normalized silver layer with domain-specific tables."
+      note: "silver.customers, silver.products, silver.orders, silver.marketing, etc."
+
+    - step: 3
+      action: "Create migration plan to split mega table incrementally."
+      note: "Start with least-coupled domain, migrate consumers progressively."
+
+    - step: 4
+      action: "Build domain-specific silver tables with proper grain and keys."
+      note: "Customers: one row per customer. Products: one row per product. Orders: one row per order."
+
+    - step: 5
+      action: "Migrate queries to join domain tables or consume from gold marts."
+      note: "Update queries to join silver.customers + silver.orders instead of querying mega table."
+
+    - step: 6
+      action: "Create gold layer dimensional marts for specific use cases."
+      note: "gold.customer_360, gold.sales_analytics denormalized for their specific query patterns."
+
+    - step: 7
+      action: "Implement incremental updates for dimension tables."
+      note: "Use SCD patterns for dimensions, avoid full table rebuilds."
+
+    - step: 8
+      action: "Establish governance: each domain table has clear owner and update SLA."
+      note: "Product team owns silver.products, Marketing owns silver.marketing, etc."
+
+  effort: high
+  risk: medium
+
+known_incidents:
+  - context: "Retail company created 'unified_sales' silver table with customer, product, order, store, and promotion data fully denormalized. Table grew to 450 columns serving 20 different analytics teams."
+    outcome: "Schema was incomprehensible. Simple customer queries scanned 450 columns taking 5 minutes. Product price updates required 8-hour full table rebuild. Storage costs hit $200K/month due to massive duplication. Attempted optimization broke downstream dashboards. Team spent 6 months untangling the mess."
+    lesson: "Refactored to domain tables: silver.customers, silver.products, silver.orders. Created gold.sales_mart for common joins. Query performance improved 20x, storage costs reduced 60%, updates became incremental."
+
+  - context: "SaaS company built 'customer_360' table merging product usage, billing, support tickets, marketing touchpoints into single table with 600+ columns."
+    outcome: "Table rebuilt daily taking 12 hours. New use cases couldn't be added (rebuild time too long). Storage size was 5TB for data that should have been 200GB. Queries timed out regularly. Became critical blocker for analytics org."
+    lesson: "Split into silver.usage_events, silver.billing, silver.support, silver.marketing with separate update cadences. Built gold.customer_360_mart as materialized view for specific use case. Rebuild time dropped to 2 hours, storage to 300GB."
+
+  - context: "Financial services platform created 'transactions_enriched' table joining customer, account, merchant, and transaction data. 320 columns, 500M rows/day."
+    outcome: "Fraud detection queries scanning full table took 10 minutes, too slow for real-time fraud prevention. Merchant data updates (daily) required reprocessing 500M transactions. Storage costs exceeded $500K annually. Fraud losses increased due to detection latency."
+    lesson: "Separated into silver.transactions (fact), silver.customers, silver.merchants (dimensions). Fraud detection consumes real-time stream with broadcast joins. Latency reduced from 10 minutes to 100ms, fraud losses reduced 40%."
+
+  - context: "Healthcare analytics platform built 'patient_encounters_complete' with patient demographics, diagnoses, procedures, medications, lab results fully denormalized. 800+ columns."
+    outcome: "HIPAA audit flagged table as having excessive access scope (users accessing for lab results also saw full medication history). Data governance impossible (no column-level access control). Schema changes broke 30+ downstream reports simultaneously. Compliance risk."
+    lesson: "Restructured to domain tables with proper access controls. silver.demographics (restricted), silver.diagnoses, silver.labs (separate access). Gold layer creates specific views per user role. Achieved compliance, reduced blast radius of changes."
+
+  - context: "IoT platform created 'device_telemetry_enriched' with device metadata, location, telemetry metrics, alerts all merged. Table had 250 columns and 10B rows."
+    outcome: "Queries scanning table for specific metric still processed all 250 columns. Storage format wasn't optimized for time-series access. Alerting queries took 30+ seconds, missing SLAs. Data lake storage hit $1M annually."
+    lesson: "Split into silver.devices (slowly changing dimensions), silver.telemetry (time-series facts) partitioned by device_id and timestamp. Used columnar format optimized for time-series. Query latency dropped to <1s, storage costs reduced 70%."
+
+  - context: "AdTech company built 'impressions_complete' table with ad, campaign, user, publisher, geo, and conversion data denormalized. 400 columns, 50TB."
+    outcome: "Campaign performance queries scanned 400 columns even though only 10 needed. Attribution model updates required full table reprocessing (3 days). Storage costs ballooned. Adding new attribution field blocked by 3-day rebuild time."
+    lesson: "Refactored to silver.impressions (fact), silver.campaigns, silver.users, silver.publishers (dimensions). Attribution logic moved to gold layer with incremental updates. Rebuild time reduced to 4 hours, enabling rapid iteration."
+
+related:
+  - uid: pat-medallion-lakehouse
+    relationship: solves
+
+  - uid: pat-dimensional-modeling
+    relationship: solves
+
+  - uid: pat-dimensional-mart
+    relationship: solves
+
+  - uid: pat-join-broadcast
+    relationship: mitigates
+
+  - uid: pat-partitioning-strategies
+    relationship: complements
+
+references:
+  - title: "The Data Warehouse Toolkit"
+    author: "Ralph Kimball"
+    year: 2013
+    url: "https://www.kimballgroup.com/"
+    relevance: "Defines dimensional modeling approach with fact and dimension tables, avoiding single giant table."
+
+  - title: "Designing Data-Intensive Applications"
+    author: "Martin Kleppmann"
+    year: 2017
+    url: "https://dataintensive.net/"
+    relevance: "Chapter 3 discusses storage layouts and why selective denormalization beats full denormalization."
+
+  - title: "Star Schema The Complete Reference"
+    author: "Christopher Adamson"
+    year: 2010
+    url: "https://www.oreilly.com/library/view/star-schema-the/9780071744324/"
+    relevance: "Explains proper dimensional modeling to avoid single-table anti-pattern."
+
+tags:
+  - schema-design
+  - performance
+  - denormalization
+  - dimensional-modeling
+  - silver-layer
+  - data-modeling

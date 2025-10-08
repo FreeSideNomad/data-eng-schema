@@ -1,0 +1,106 @@
+---
+uid: pat-idempotent
+name: Idempotent Operations
+category: core
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Ensure that applying the same operation multiple times produces the same result as applying it once, enabling safe retries and exactly-once semantics.
+
+context: |
+  In distributed data systems, failures are inevitable. Networks partition, processes crash, and messages may be delivered multiple times. Idempotent operations are critical for any pipeline that needs to be robust to failures and support retries without corrupting data or producing duplicates.
+
+problem: |
+  Without idempotency, retrying a failed operation can lead to duplicate records, incorrect aggregations, or inconsistent state. For example, appending the same batch of records twice doubles row counts, or incrementing a counter twice produces the wrong value.
+
+forces:
+  - Operations may be retried due to transient failures or timeout ambiguity.
+  - Distributed systems cannot guarantee exactly-once delivery without idempotency.
+  - State must be deterministic regardless of retry count.
+  - Performance overhead of idempotency checks must be acceptable.
+
+solution: |
+  Design operations to be naturally idempotent or add explicit deduplication mechanisms:
+
+  **Natural Idempotency**:
+  - Use upsert/merge operations instead of inserts (key-based writes).
+  - Use set operations instead of increments (write absolute values).
+  - Design transformations to be deterministic and stateless.
+
+  **Explicit Deduplication**:
+  - Attach unique IDs to messages/records and track processed IDs.
+  - Use checksums or hashes to detect duplicate content.
+  - Leverage transactional semantics (write + checkpoint in single transaction).
+
+structure:
+  - Producer: Attaches unique ID (e.g., UUID, event_id, sequence_number) to each record.
+  - Consumer: Tracks processed IDs in state store (database, cache, checkpoint).
+  - Operation: Before processing, check if ID exists; skip if already processed.
+  - Cleanup: Optionally expire old IDs to bound state size.
+
+consequences:
+  benefits:
+    - Safe to retry operations without data corruption.
+    - Enables exactly-once semantics when combined with transactional writes.
+    - Simplifies error handling and recovery logic.
+    - Reduces need for complex rollback mechanisms.
+  drawbacks:
+    - Requires additional state storage for tracking processed IDs.
+    - Adds latency for deduplication checks.
+    - State must be durable and highly available.
+    - May require garbage collection of old dedup state.
+
+applicability:
+  use_when:
+    - Building streaming pipelines with at-least-once delivery.
+    - Implementing retry logic for batch jobs.
+    - Ingesting from unreliable sources (APIs, webhooks, message queues).
+    - Ensuring exactly-once semantics is a requirement.
+  avoid_when:
+    - Data is inherently append-only with no duplicates (rare).
+    - System provides exactly-once guarantees natively (e.g., Kafka transactions + Flink checkpointing).
+    - Performance cost of deduplication exceeds business tolerance.
+
+tradeoffs:
+  - latency: Slight increase due to dedup checks (milliseconds)
+  - storage: Additional state for tracking processed IDs
+  - complexity: Moderate (requires dedup logic and state management)
+  - reliability: High (enables fault tolerance)
+
+required_traits: []
+
+must_have_checks:
+  - chk-duplicate-detection
+
+metrics_to_watch:
+  - duplicate_records_skipped
+  - dedup_state_size
+  - dedup_lookup_latency
+
+known_uses:
+  - context: Kafka streaming pipeline with at-least-once delivery consuming order events.
+    outcome: Added event_id tracking in Redis; reduced duplicate orders from 2% to 0%.
+  - context: Daily batch job re-running after partial failure, re-processing already-loaded files.
+    outcome: Used file path + timestamp as key; eliminated double-counting in aggregates.
+
+related_patterns:
+  - uid: pat-exactly-once
+    relationship: complements
+  - uid: pat-deduplication
+    relationship: implements
+  - uid: pat-retryable
+    relationship: requires
+
+references:
+  - title: "Designing Data-Intensive Applications"
+    author: "Martin Kleppmann"
+    year: 2017
+    url: "https://dataintensive.net/"
+    relevance: "Chapter 11 discusses idempotency in distributed systems and exactly-once semantics."
+
+  - title: "Idempotent Receiver Pattern"
+    author: "Gregor Hohpe"
+    url: "https://www.enterpriseintegrationpatterns.com/patterns/messaging/IdempotentReceiver.html"
+    relevance: "Classic enterprise integration pattern for message deduplication."

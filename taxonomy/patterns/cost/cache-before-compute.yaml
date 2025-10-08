@@ -1,0 +1,858 @@
+---
+uid: pat-cache-before-compute
+name: Cache Before Compute (Materialized Views)
+category: cost
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [cost-optimization, caching, materialization, query-optimization, precomputation]
+---
+
+# Cache Before Compute (Materialized Views)
+
+## Intent
+Precompute and cache expensive query results to avoid redundant computation, reducing costs and latency for repeated analytical workloads.
+
+## Context
+- Many analytical queries are run repeatedly with same or similar patterns
+- Complex aggregations and joins are compute-intensive
+- Cloud compute pricing charges per query execution time
+- Users expect sub-second response times for dashboards
+- Data freshness requirements vary (real-time vs. hourly vs. daily)
+- Compute costs compound when many users query same underlying data
+- Caching can reduce costs by 95%+ for frequently-accessed aggregates
+
+## Problem
+How do we reduce compute costs and query latency for repeated analytical queries while managing the tradeoff between freshness and cost?
+
+## Forces
+- **Compute Cost vs. Storage Cost**: Computing is expensive, storage is cheap
+- **Freshness vs. Performance**: Cached results lag real-time data
+- **Cache Hit Ratio**: Higher ratio = more savings
+- **Query Patterns**: Predictable queries benefit most from caching
+- **Cache Invalidation**: Knowing when to refresh cached results
+- **Cache Overhead**: Maintaining materialized views consumes resources
+- **Cardinality**: High-cardinality aggregations require more storage
+
+## Solution
+Implement a tiered caching strategy using materialized views, query result caching, and incremental refresh to serve repeated queries from precomputed results.
+
+### Caching Strategies
+
+**1. Materialized Views**
+```yaml
+materialized_views:
+  strategy: automatic_refresh
+
+  views:
+    - name: daily_sales_summary
+      base_query: |
+        SELECT
+          date_trunc('day', order_timestamp) AS order_date,
+          product_category,
+          customer_segment,
+          COUNT(DISTINCT order_id) AS order_count,
+          COUNT(DISTINCT customer_id) AS customer_count,
+          SUM(order_amount) AS total_revenue,
+          AVG(order_amount) AS avg_order_value
+        FROM gold.fact_orders
+        WHERE order_timestamp >= current_date() - INTERVAL 90 DAYS
+        GROUP BY 1, 2, 3
+
+      refresh:
+        type: incremental
+        schedule: "0 * * * *"  # Hourly
+        partition_key: order_date
+        incremental_where: "order_date >= current_date() - INTERVAL 2 DAYS"
+
+      storage:
+        format: delta
+        partitioned_by: [order_date]
+        z_order_by: [product_category, customer_segment]
+
+      optimization:
+        auto_optimize: true
+        target_file_size_mb: 256
+
+      cost_analysis:
+        query_frequency_per_day: 500
+        avg_query_cost_usd: 0.50
+        materialization_cost_usd: 2.00
+        daily_savings_usd: 248  # (500 * 0.50) - 2.00
+
+    - name: hourly_clickstream_metrics
+      base_query: |
+        SELECT
+          date_trunc('hour', event_timestamp) AS event_hour,
+          page_url,
+          device_type,
+          country,
+          COUNT(*) AS event_count,
+          COUNT(DISTINCT session_id) AS session_count,
+          COUNT(DISTINCT user_id) AS user_count,
+          AVG(page_load_time_ms) AS avg_load_time
+        FROM gold.fact_clickstream
+        WHERE event_timestamp >= current_timestamp() - INTERVAL 7 DAYS
+        GROUP BY 1, 2, 3, 4
+
+      refresh:
+        type: incremental
+        schedule: "*/15 * * * *"  # Every 15 minutes
+        partition_key: event_hour
+        incremental_where: "event_hour >= current_timestamp() - INTERVAL 2 HOURS"
+        auto_refresh_on_write: true  # Refresh when base table updated
+
+      materialization:
+        engine: delta
+        properties:
+          delta.enableChangeDataFeed: true
+          delta.autoOptimize.optimizeWrite: true
+
+    - name: customer_360_view
+      base_query: |
+        SELECT
+          c.customer_id,
+          c.customer_name,
+          c.customer_segment,
+          c.signup_date,
+          o.total_orders,
+          o.total_revenue,
+          o.avg_order_value,
+          o.last_order_date,
+          s.support_ticket_count,
+          s.avg_satisfaction_score
+        FROM gold.dim_customers c
+        LEFT JOIN (
+          SELECT
+            customer_id,
+            COUNT(*) AS total_orders,
+            SUM(order_amount) AS total_revenue,
+            AVG(order_amount) AS avg_order_value,
+            MAX(order_date) AS last_order_date
+          FROM gold.fact_orders
+          GROUP BY customer_id
+        ) o ON c.customer_id = o.customer_id
+        LEFT JOIN (
+          SELECT
+            customer_id,
+            COUNT(*) AS support_ticket_count,
+            AVG(satisfaction_score) AS avg_satisfaction_score
+          FROM gold.fact_support_tickets
+          GROUP BY customer_id
+        ) s ON c.customer_id = s.customer_id
+
+      refresh:
+        type: full
+        schedule: "0 2 * * *"  # Daily at 2 AM
+        reason: "Complex joins across multiple tables"
+
+      use_cases:
+        - customer_service_dashboards
+        - sales_crm_integration
+        - marketing_segmentation
+```
+
+**2. Query Result Caching**
+```yaml
+query_result_cache:
+  strategy: automatic
+
+  # Engine-level caching
+  engines:
+    - name: spark
+      cache_config:
+        spark.sql.cache.enabled: true
+        spark.sql.adaptive.enabled: true
+        spark.databricks.io.cache.enabled: true  # Databricks Delta Cache
+
+        # Explicit caching
+        cache_tables:
+          - table: gold.dim_products
+            reason: "Small dimension, frequently joined"
+            storage_level: MEMORY_AND_DISK
+
+          - table: gold.dim_customers
+            reason: "Medium dimension, hot data"
+            storage_level: MEMORY_ONLY
+
+    - name: presto
+      cache_config:
+        # Presto Alluxio caching
+        hive.cache.enabled: true
+        hive.cache.ttl: 1h
+        cache.base-directory: /alluxio/cache
+
+    - name: bigquery
+      cache_config:
+        # BigQuery automatic result caching (24h)
+        use_query_cache: true
+        cache_mode: all
+
+  # Application-level caching
+  application_cache:
+    - layer: api
+      cache_type: redis
+      ttl_seconds: 300  # 5 minutes
+      patterns:
+        - query_pattern: "SELECT * FROM dashboard_metrics WHERE date = ?"
+          cache_key: "dashboard_metrics:{date}"
+
+        - query_pattern: "SELECT * FROM customer_summary WHERE id = ?"
+          cache_key: "customer:{id}"
+
+    - layer: bi_tool
+      cache_type: tableau_extract
+      refresh_schedule: "0 */4 * * *"  # Every 4 hours
+      extract_filters:
+        - date >= current_date() - INTERVAL 30 DAYS
+```
+
+**3. Incremental Materialization**
+```yaml
+incremental_materialization:
+  strategy: delta_processing
+
+  patterns:
+    - name: append_only_aggregation
+      description: "Aggregate new data and union with existing"
+      use_case: "Event metrics, immutable logs"
+
+      implementation: |
+        -- Identify new data
+        WITH new_data AS (
+          SELECT *
+          FROM source_table
+          WHERE event_date > (SELECT MAX(event_date) FROM materialized_view)
+        ),
+        -- Aggregate new data
+        new_aggregates AS (
+          SELECT
+            event_date,
+            event_type,
+            COUNT(*) AS event_count
+          FROM new_data
+          GROUP BY event_date, event_type
+        )
+        -- Append to materialized view
+        INSERT INTO materialized_view
+        SELECT * FROM new_aggregates
+
+    - name: merge_on_update
+      description: "Merge updates into existing aggregates"
+      use_case: "Slowly changing dimensions, late-arriving data"
+
+      implementation: |
+        -- Calculate aggregates for changed partitions
+        WITH changed_partitions AS (
+          SELECT DISTINCT partition_key
+          FROM source_table
+          WHERE last_modified > (SELECT MAX(last_refresh) FROM mv_metadata)
+        ),
+        updated_aggregates AS (
+          SELECT
+            partition_key,
+            dimension,
+            SUM(metric) AS metric_sum
+          FROM source_table
+          WHERE partition_key IN (SELECT partition_key FROM changed_partitions)
+          GROUP BY partition_key, dimension
+        )
+        -- Merge into materialized view
+        MERGE INTO materialized_view mv
+        USING updated_aggregates ua
+        ON mv.partition_key = ua.partition_key
+          AND mv.dimension = ua.dimension
+        WHEN MATCHED THEN
+          UPDATE SET mv.metric_sum = ua.metric_sum
+        WHEN NOT MATCHED THEN
+          INSERT (partition_key, dimension, metric_sum)
+          VALUES (ua.partition_key, ua.dimension, ua.metric_sum)
+
+    - name: full_refresh_with_swap
+      description: "Rebuild view atomically with table swap"
+      use_case: "Complex views, schema changes"
+
+      implementation: |
+        -- Build in temp location
+        CREATE OR REPLACE TABLE materialized_view_temp AS
+        SELECT ... FROM complex_query;
+
+        -- Atomic swap
+        ALTER TABLE materialized_view RENAME TO materialized_view_old;
+        ALTER TABLE materialized_view_temp RENAME TO materialized_view;
+        DROP TABLE materialized_view_old;
+```
+
+## Structure
+
+### Delta Lake Materialized Views
+```python
+from pyspark.sql import SparkSession
+from delta.tables import DeltaTable
+from datetime import datetime, timedelta
+
+class MaterializedViewManager:
+    def __init__(self, spark):
+        self.spark = spark
+
+    def create_materialized_view(self, name, query, partition_by=None):
+        """
+        Create initial materialized view
+        """
+        # Execute query
+        df = self.spark.sql(query)
+
+        # Write to Delta
+        writer = df.write.format("delta").mode("overwrite")
+
+        if partition_by:
+            writer = writer.partitionBy(partition_by)
+
+        writer.saveAsTable(name)
+
+        # Store metadata
+        self.spark.sql(f"""
+            ALTER TABLE {name} SET TBLPROPERTIES (
+                'materialized_view' = 'true',
+                'source_query' = '{query.replace("'", "''")}',
+                'created_at' = '{datetime.now().isoformat()}',
+                'last_refresh' = '{datetime.now().isoformat()}'
+            )
+        """)
+
+    def refresh_incremental(self, mv_name, partition_key, lookback_days=2):
+        """
+        Incrementally refresh recent partitions
+        """
+        # Get view metadata
+        props = self.spark.sql(f"DESCRIBE DETAIL {mv_name}").collect()[0]
+        source_query = props['properties']['source_query']
+
+        # Add incremental filter
+        cutoff_date = datetime.now() - timedelta(days=lookback_days)
+        incremental_query = f"""
+            {source_query}
+            WHERE {partition_key} >= '{cutoff_date.date()}'
+        """
+
+        # Compute incremental data
+        df_incremental = self.spark.sql(incremental_query)
+
+        # Merge into existing view
+        delta_table = DeltaTable.forName(self.spark, mv_name)
+
+        delta_table.alias("target") \
+            .merge(
+                df_incremental.alias("source"),
+                f"target.{partition_key} = source.{partition_key}"
+            ) \
+            .whenMatchedUpdateAll() \
+            .whenNotMatchedInsertAll() \
+            .execute()
+
+        # Update metadata
+        self.spark.sql(f"""
+            ALTER TABLE {mv_name} SET TBLPROPERTIES (
+                'last_refresh' = '{datetime.now().isoformat()}'
+            )
+        """)
+
+    def refresh_full(self, mv_name):
+        """
+        Full refresh with atomic swap
+        """
+        props = self.spark.sql(f"DESCRIBE DETAIL {mv_name}").collect()[0]
+        source_query = props['properties']['source_query']
+        partition_cols = props.get('partitionColumns', [])
+
+        # Build in temp table
+        temp_name = f"{mv_name}_temp_{int(datetime.now().timestamp())}"
+
+        df = self.spark.sql(source_query)
+        writer = df.write.format("delta").mode("overwrite")
+
+        if partition_cols:
+            writer = writer.partitionBy(partition_cols)
+
+        writer.saveAsTable(temp_name)
+
+        # Atomic swap using table replacement
+        self.spark.sql(f"REPLACE TABLE {mv_name} USING DELTA AS SELECT * FROM {temp_name}")
+        self.spark.sql(f"DROP TABLE {temp_name}")
+
+        # Update timestamp
+        self.spark.sql(f"""
+            ALTER TABLE {mv_name} SET TBLPROPERTIES (
+                'last_refresh' = '{datetime.now().isoformat()}'
+            )
+        """)
+
+# Usage example
+spark = SparkSession.builder.appName("materialized-views").getOrCreate()
+mv_manager = MaterializedViewManager(spark)
+
+# Create materialized view
+query = """
+    SELECT
+        date_trunc('day', order_timestamp) AS order_date,
+        product_category,
+        SUM(order_amount) AS total_revenue,
+        COUNT(*) AS order_count
+    FROM gold.fact_orders
+    GROUP BY 1, 2
+"""
+
+mv_manager.create_materialized_view(
+    name="analytics.daily_revenue_by_category",
+    query=query,
+    partition_by=["order_date"]
+)
+
+# Incremental refresh (refresh last 2 days)
+mv_manager.refresh_incremental(
+    mv_name="analytics.daily_revenue_by_category",
+    partition_key="order_date",
+    lookback_days=2
+)
+```
+
+### BigQuery Materialized Views
+```sql
+-- Create materialized view
+CREATE MATERIALIZED VIEW `project.dataset.daily_sales_summary`
+PARTITION BY order_date
+CLUSTER BY product_category
+OPTIONS (
+  enable_refresh = true,
+  refresh_interval_minutes = 60,
+  max_staleness = INTERVAL 1 HOUR
+) AS
+SELECT
+  DATE(order_timestamp) AS order_date,
+  product_category,
+  customer_segment,
+  COUNT(*) AS order_count,
+  SUM(order_amount) AS total_revenue,
+  AVG(order_amount) AS avg_order_value
+FROM `project.dataset.fact_orders`
+WHERE order_timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 90 DAY)
+GROUP BY order_date, product_category, customer_segment;
+
+-- Query uses materialized view automatically
+SELECT *
+FROM `project.dataset.daily_sales_summary`
+WHERE order_date = CURRENT_DATE();
+
+-- Check materialized view metadata
+SELECT
+  table_name,
+  last_refresh_time,
+  refresh_interval_minutes
+FROM `project.dataset.INFORMATION_SCHEMA.MATERIALIZED_VIEWS`
+WHERE table_name = 'daily_sales_summary';
+
+-- Manual refresh
+CALL BQ.REFRESH_MATERIALIZED_VIEW('project.dataset.daily_sales_summary');
+```
+
+### Snowflake Materialized Views
+```sql
+-- Create materialized view
+CREATE MATERIALIZED VIEW analytics.daily_revenue_summary
+AS
+SELECT
+  DATE_TRUNC('day', order_timestamp) AS order_date,
+  product_category,
+  customer_segment,
+  COUNT(*) AS order_count,
+  SUM(order_amount) AS total_revenue,
+  AVG(order_amount) AS avg_order_value
+FROM gold.fact_orders
+WHERE order_timestamp >= DATEADD(day, -90, CURRENT_TIMESTAMP())
+GROUP BY 1, 2, 3;
+
+-- Snowflake automatically maintains materialized views
+-- Query uses it transparently
+SELECT *
+FROM analytics.daily_revenue_summary
+WHERE order_date = CURRENT_DATE();
+
+-- Show materialized views
+SHOW MATERIALIZED VIEWS IN SCHEMA analytics;
+
+-- Monitor refresh operations
+SELECT *
+FROM TABLE(INFORMATION_SCHEMA.MATERIALIZED_VIEW_REFRESH_HISTORY(
+  'analytics.daily_revenue_summary'
+))
+ORDER BY refresh_start_time DESC
+LIMIT 10;
+
+-- Suspend automatic refresh (manual control)
+ALTER MATERIALIZED VIEW analytics.daily_revenue_summary SUSPEND;
+
+-- Resume automatic refresh
+ALTER MATERIALIZED VIEW analytics.daily_revenue_summary RESUME;
+```
+
+## Consequences
+
+### Benefits
+- **Cost Reduction**: 90-99% reduction for frequently-run queries
+- **Lower Latency**: Sub-second responses vs. minutes for complex queries
+- **Reduced Load**: Less stress on source systems
+- **Predictable Performance**: Consistent query times
+- **Scalability**: Serve unlimited concurrent users from cache
+- **Resource Efficiency**: One computation serves many queries
+
+### Drawbacks
+- **Staleness**: Cached results lag real-time data
+- **Storage Cost**: Materialized views consume storage
+- **Maintenance Overhead**: Refresh jobs require scheduling and monitoring
+- **Complexity**: More components to manage and debug
+- **Invalidation Challenges**: Knowing when cache is stale
+- **Initial Cost**: Building materialized views is expensive
+
+## Applicability
+
+**Use when**:
+- Queries run frequently (10+ times per day) with same or similar patterns
+- Complex aggregations or joins across large tables
+- Dashboard and BI tool queries with repeated access patterns
+- Query latency requirements (< 1 second) exceed raw query performance
+- Compute costs for repeated queries exceed storage + refresh costs
+- Data freshness requirements allow staleness (minutes to hours)
+
+**Avoid when**:
+- Queries are ad-hoc and unpredictable
+- Real-time, up-to-the-second freshness required
+- Source data changes frequently (high churn)
+- Query result cardinality is very high (approaching source size)
+- Storage costs exceed compute savings
+- Low query frequency (< 1 per day)
+
+## Tradeoffs
+
+| Aspect | No Caching | Query Cache | Materialized View | Real-time Cache |
+|--------|-----------|-------------|-------------------|----------------|
+| Cost | High | Low | Medium | High |
+| Latency | Seconds-minutes | Milliseconds | Milliseconds | Milliseconds |
+| Freshness | Real-time | Stale | Stale (controlled) | Real-time |
+| Complexity | Low | Low | Medium | High |
+| Storage | Minimal | Minimal | High | High |
+| Use Case | Ad-hoc | Exact repeats | Aggregates | Live dashboards |
+
+## Required Traits
+- **Refresh Orchestration**: Schedule and monitor refresh jobs
+- **Cache Invalidation**: Detect when cache is stale
+- **Query Rewriting**: Route queries to cached results
+- **Cost Monitoring**: Track savings vs. refresh costs
+- **Metadata Management**: Track view definitions and dependencies
+
+## Must-Have Checks
+```yaml
+checks:
+  - id: chk-mv-refresh-success
+    type: operational
+    description: Materialized view refreshes must succeed
+    severity: error
+    condition: refresh_success_rate >= 0.99
+
+  - id: chk-mv-freshness
+    type: data_quality
+    description: Materialized views within freshness SLA
+    severity: warning
+    condition: current_time - last_refresh_time <= max_staleness
+
+  - id: chk-mv-cost-effective
+    type: cost
+    description: Materialization saves money vs. repeated queries
+    severity: warning
+    formula: |
+      daily_query_cost > (daily_refresh_cost + daily_storage_cost)
+
+  - id: chk-cache-hit-ratio
+    type: performance
+    description: Cache hit ratio meets target
+    severity: warning
+    condition: cache_hit_ratio >= 0.70  # 70% of queries use cache
+
+  - id: chk-mv-dependencies
+    type: governance
+    description: Track dependencies between views and sources
+    severity: error
+    condition: dependency_graph_acyclic == true
+```
+
+## Metrics to Watch
+- `cache_hit_ratio` (gauge) - Percentage of queries served from cache
+- `materialized_view_size_gb` (gauge) - Storage consumed
+- `refresh_duration_seconds` (histogram) - Time to refresh
+- `refresh_success_rate` (gauge) - Successful refreshes
+- `cost_savings_usd` (counter) - Savings vs. repeated queries
+- `query_latency_p95_seconds` (gauge) - Before/after caching
+- `staleness_seconds` (gauge) - Age of cached data
+
+## Known Uses
+- **E-commerce Dashboards**: Product sales summaries (hourly refresh)
+- **Financial Reporting**: Daily revenue rollups (nightly refresh)
+- **Marketing Analytics**: Campaign metrics (real-time aggregates)
+- **Customer 360**: Pre-joined customer profiles (daily refresh)
+- **Log Analytics**: Hourly event summaries (incremental)
+
+## Implementation Examples
+
+### Airflow DAG for Materialized View Refresh
+```python
+from airflow import DAG
+from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
+from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator
+from airflow.sensors.external_task import ExternalTaskSensor
+from datetime import datetime, timedelta
+
+with DAG(
+    'refresh_materialized_views',
+    schedule_interval='0 * * * *',  # Hourly
+    start_date=datetime(2025, 10, 1),
+    catchup=False,
+    max_active_runs=1
+) as dag:
+
+    # Wait for source table to be updated
+    wait_for_source = ExternalTaskSensor(
+        task_id='wait_for_orders_table',
+        external_dag_id='ingest_orders',
+        external_task_id='write_to_gold',
+        timeout=3600,
+        mode='reschedule'
+    )
+
+    # Refresh daily sales summary
+    refresh_daily_sales = SparkSubmitOperator(
+        task_id='refresh_daily_sales_summary',
+        application='/opt/airflow/dags/scripts/refresh_mv.py',
+        application_args=[
+            '--mv-name', 'analytics.daily_sales_summary',
+            '--refresh-type', 'incremental',
+            '--partition-key', 'order_date',
+            '--lookback-days', '2'
+        ],
+        conf={
+            'spark.sql.adaptive.enabled': 'true',
+            'spark.databricks.delta.optimizeWrite.enabled': 'true'
+        }
+    )
+
+    # Optimize after refresh
+    optimize_mv = SQLExecuteQueryOperator(
+        task_id='optimize_materialized_view',
+        conn_id='databricks_default',
+        sql="""
+            OPTIMIZE analytics.daily_sales_summary
+            WHERE order_date >= current_date() - INTERVAL 7 DAYS
+            ZORDER BY (product_category, customer_segment)
+        """
+    )
+
+    # Update metadata
+    update_metadata = SQLExecuteQueryOperator(
+        task_id='update_mv_metadata',
+        conn_id='databricks_default',
+        sql="""
+            UPDATE materialized_view_metadata
+            SET
+                last_refresh_time = current_timestamp(),
+                refresh_duration_seconds = {{ task_instance.xcom_pull(task_ids='refresh_daily_sales_summary')['duration'] }},
+                rows_affected = {{ task_instance.xcom_pull(task_ids='refresh_daily_sales_summary')['rows'] }}
+            WHERE mv_name = 'analytics.daily_sales_summary'
+        """
+    )
+
+    wait_for_source >> refresh_daily_sales >> optimize_mv >> update_metadata
+```
+
+### Intelligent Cache Invalidation
+```python
+from pyspark.sql import SparkSession
+from delta.tables import DeltaTable
+import hashlib
+
+class SmartCacheInvalidator:
+    """
+    Invalidate caches only when source data actually changes
+    """
+    def __init__(self, spark):
+        self.spark = spark
+
+    def should_refresh(self, mv_name, source_tables):
+        """
+        Check if materialized view needs refresh
+        """
+        # Get last refresh metadata
+        mv_metadata = self.spark.sql(f"""
+            SELECT last_refresh_time, source_signature
+            FROM materialized_view_metadata
+            WHERE mv_name = '{mv_name}'
+        """).collect()[0]
+
+        last_refresh = mv_metadata['last_refresh_time']
+        old_signature = mv_metadata['source_signature']
+
+        # Calculate current source data signature
+        current_signature = self.calculate_source_signature(source_tables, last_refresh)
+
+        # Refresh only if signature changed
+        needs_refresh = current_signature != old_signature
+
+        return needs_refresh, current_signature
+
+    def calculate_source_signature(self, source_tables, since_time):
+        """
+        Create fingerprint of source data changes
+        """
+        signatures = []
+
+        for table in source_tables:
+            # Get table version/timestamp
+            delta_table = DeltaTable.forName(self.spark, table)
+            history = delta_table.history(1).select("version", "timestamp").collect()[0]
+
+            # Check if table modified since last refresh
+            if history['timestamp'] > since_time:
+                # Include row counts and checksums of changed data
+                changed_data = self.spark.sql(f"""
+                    SELECT
+                        COUNT(*) as row_count,
+                        SUM(hash(*)) as data_checksum
+                    FROM {table}
+                    WHERE _commit_timestamp > '{since_time}'
+                """).collect()[0]
+
+                signature = f"{table}:{history['version']}:{changed_data['row_count']}:{changed_data['data_checksum']}"
+                signatures.append(signature)
+
+        # Create combined signature
+        combined = "|".join(sorted(signatures))
+        return hashlib.sha256(combined.encode()).hexdigest()
+
+# Usage
+spark = SparkSession.builder.appName("smart-cache").getOrCreate()
+invalidator = SmartCacheInvalidator(spark)
+
+needs_refresh, signature = invalidator.should_refresh(
+    mv_name='analytics.daily_sales_summary',
+    source_tables=['gold.fact_orders', 'gold.dim_products']
+)
+
+if needs_refresh:
+    print("Source data changed, refreshing materialized view")
+    # ... refresh logic ...
+else:
+    print("Source data unchanged, skipping refresh")
+```
+
+### Cost-Benefit Analysis
+```python
+import pandas as pd
+
+def analyze_mv_cost_benefit(
+    query_frequency_per_day,
+    avg_query_cost_usd,
+    refresh_frequency_per_day,
+    refresh_cost_usd,
+    storage_gb,
+    storage_cost_per_gb_month=0.023
+):
+    """
+    Calculate ROI of creating materialized view
+    """
+    # Daily costs without MV
+    daily_query_cost = query_frequency_per_day * avg_query_cost_usd
+
+    # Daily costs with MV
+    daily_refresh_cost = refresh_frequency_per_day * refresh_cost_usd
+    daily_storage_cost = (storage_gb * storage_cost_per_gb_month) / 30
+
+    daily_mv_cost = daily_refresh_cost + daily_storage_cost
+
+    # Calculate savings
+    daily_savings = daily_query_cost - daily_mv_cost
+    monthly_savings = daily_savings * 30
+    annual_savings = daily_savings * 365
+
+    roi = (daily_savings / daily_mv_cost * 100) if daily_mv_cost > 0 else 0
+
+    result = {
+        'query_frequency': query_frequency_per_day,
+        'daily_query_cost_usd': daily_query_cost,
+        'daily_refresh_cost_usd': daily_refresh_cost,
+        'daily_storage_cost_usd': daily_storage_cost,
+        'daily_mv_cost_usd': daily_mv_cost,
+        'daily_savings_usd': daily_savings,
+        'monthly_savings_usd': monthly_savings,
+        'annual_savings_usd': annual_savings,
+        'roi_percent': roi,
+        'break_even_days': 0 if daily_savings > 0 else float('inf'),
+        'recommendation': 'CREATE MV' if daily_savings > 1 else 'SKIP MV'
+    }
+
+    return pd.DataFrame([result])
+
+# Example scenarios
+scenarios = [
+    # High-frequency dashboard query
+    {'name': 'Dashboard Query', 'frequency': 500, 'query_cost': 0.50, 'refresh_freq': 24, 'refresh_cost': 2.00, 'storage_gb': 10},
+
+    # Medium-frequency report
+    {'name': 'Daily Report', 'frequency': 50, 'query_cost': 1.00, 'refresh_freq': 1, 'refresh_cost': 5.00, 'storage_gb': 50},
+
+    # Low-frequency ad-hoc
+    {'name': 'Ad-hoc Query', 'frequency': 5, 'query_cost': 2.00, 'refresh_freq': 1, 'refresh_cost': 10.00, 'storage_gb': 100},
+]
+
+print("Materialized View Cost-Benefit Analysis\n")
+for scenario in scenarios:
+    print(f"\n{scenario['name']}:")
+    result = analyze_mv_cost_benefit(
+        query_frequency_per_day=scenario['frequency'],
+        avg_query_cost_usd=scenario['query_cost'],
+        refresh_frequency_per_day=scenario['refresh_freq'],
+        refresh_cost_usd=scenario['refresh_cost'],
+        storage_gb=scenario['storage_gb']
+    )
+    print(result.to_string(index=False))
+```
+
+## Related Patterns
+- **Complements**: `pat-incremental-processing` (efficient refreshes)
+- **Complements**: `pat-partitioning-strategies` (enable incremental refresh)
+- **Complements**: `pat-compaction` (optimize materialized views)
+- **Alternative**: `pat-query-result-caching` (simpler, less control)
+- **Requires**: `pat-dependency-tracking` (view dependencies)
+
+## References
+- title: "Materialized Views in Data Warehousing"
+  author: "Oracle"
+  year: 2023
+  url: "https://docs.oracle.com/en/database/oracle/oracle-database/23/dwhsg/basic-materialized-views.html"
+  relevance: "Comprehensive guide to materialized view concepts and patterns"
+
+- title: "BigQuery Materialized Views"
+  author: "Google Cloud"
+  year: 2024
+  url: "https://cloud.google.com/bigquery/docs/materialized-views-intro"
+  relevance: "Production implementation with automatic refresh and optimization"
+
+- title: "Snowflake Materialized Views"
+  author: "Snowflake"
+  year: 2024
+  url: "https://docs.snowflake.com/en/user-guide/views-materialized"
+  relevance: "Automatic maintenance and query rewriting examples"
+
+- title: "Delta Lake and Materialized Views"
+  author: "Databricks"
+  year: 2023
+  url: "https://www.databricks.com/blog/2023/04/14/how-we-performed-etl-one-billion-records-under-1-delta-live-tables.html"
+  relevance: "Delta Live Tables for maintaining materialized views at scale"

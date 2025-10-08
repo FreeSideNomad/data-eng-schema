@@ -1,0 +1,540 @@
+---
+version: 0.1.0
+status: draft
+owners: [data-platform-team]
+last_updated: 2025-10-08
+source_of_truth: /taxonomy/02-taxonomy-index.yaml
+---
+
+# Data Engineering Taxonomy Index
+# Comprehensive catalog of patterns and anti-patterns with metadata, tags, and cross-references
+
+metadata:
+  total_patterns: 45  # target
+  total_anti_patterns: 8  # target
+  categories:
+    - core
+    - ingestion
+    - transformation
+    - storage
+    - serving
+    - governance
+    - observability
+    - reliability
+    - cost
+
+patterns:
+  core:
+    - uid: pat-idempotent
+      name: Idempotent Operations
+      status: draft
+      maturity: foundational
+      tags: [reliability, exactly-once, retry-safe]
+      file: patterns/core/idempotent.yaml
+
+    - uid: pat-retryable
+      name: Retryable Operations
+      status: draft
+      maturity: foundational
+      tags: [reliability, fault-tolerance]
+      file: patterns/core/retryable.yaml
+
+    - uid: pat-watermarking
+      name: Watermarking
+      status: draft
+      maturity: advanced
+      tags: [streaming, windowing, late-data]
+      file: patterns/core/watermarking.yaml
+
+    - uid: pat-contract-testing
+      name: Contract Testing
+      status: draft
+      maturity: intermediate
+      tags: [governance, validation, schema]
+      file: patterns/core/contract-testing.yaml
+
+    - uid: pat-batch-microbatch-continuum
+      name: Batch-Microbatch Continuum
+      status: draft
+      maturity: foundational
+      tags: [architecture, tradeoffs]
+      file: patterns/core/batch-microbatch-continuum.yaml
+
+    - uid: pat-late-arrival-handling
+      name: Late Arrival Handling
+      status: draft
+      maturity: advanced
+      tags: [streaming, windowing, completeness]
+      file: patterns/core/late-arrival-handling.yaml
+
+    - uid: pat-outbox-cdc
+      name: Outbox Pattern for CDC
+      status: draft
+      maturity: advanced
+      tags: [cdc, exactly-once, transactional]
+      file: patterns/core/outbox-cdc.yaml
+
+    - uid: pat-replay-backfill
+      name: Replay and Backfill
+      status: draft
+      maturity: intermediate
+      tags: [recovery, reprocessing, orchestration]
+      file: patterns/core/replay-backfill.yaml
+
+    - uid: pat-deduplication
+      name: Deduplication
+      status: draft
+      maturity: foundational
+      tags: [data-quality, exactly-once]
+      file: patterns/core/deduplication.yaml
+
+    - uid: pat-merge-upsert
+      name: Merge/Upsert
+      status: draft
+      maturity: foundational
+      tags: [incremental, scd, lakehouse]
+      file: patterns/core/merge-upsert.yaml
+
+    - uid: pat-schema-enforcement
+      name: Schema Enforcement
+      status: draft
+      maturity: foundational
+      tags: [governance, validation, schema-on-write]
+      file: patterns/core/schema-enforcement.yaml
+
+    - uid: pat-contract-evolution
+      name: Contract Evolution
+      status: draft
+      maturity: intermediate
+      tags: [governance, versioning, compatibility]
+      file: patterns/core/contract-evolution.yaml
+
+    - uid: pat-lineage-capture
+      name: Lineage Capture
+      status: draft
+      maturity: intermediate
+      tags: [observability, governance, metadata]
+      file: patterns/core/lineage-capture.yaml
+
+    - uid: pat-compaction
+      name: Compaction
+      status: draft
+      maturity: foundational
+      tags: [storage, optimization, small-files]
+      file: patterns/core/compaction.yaml
+
+    - uid: pat-partitioning-strategies
+      name: Partitioning Strategies
+      status: draft
+      maturity: foundational
+      tags: [storage, performance, pruning]
+      file: patterns/core/partitioning-strategies.yaml
+
+    - uid: pat-medallion-lakehouse
+      name: Medallion Lakehouse Architecture
+      status: draft
+      maturity: foundational
+      tags: [architecture, bronze-silver-gold, layering]
+      file: patterns/core/medallion-lakehouse.yaml
+
+    - uid: pat-dimensional-modeling
+      name: Dimensional Modeling
+      status: draft
+      maturity: foundational
+      tags: [serving, analytics, star-schema]
+      file: patterns/core/dimensional-modeling.yaml
+
+    - uid: pat-quality-checks-defaults
+      name: Quality Checks Defaults
+      status: draft
+      maturity: foundational
+      tags: [observability, validation, data-quality]
+      file: patterns/core/quality-checks-defaults.yaml
+
+  ingestion:
+    - uid: pat-file-drop-microbatch
+      name: File Drop Micro-Batch
+      status: draft
+      maturity: foundational
+      tags: [batch, file-based, polling]
+      file: patterns/ingestion/file-drop-microbatch.yaml
+
+    - uid: pat-streaming-ingest
+      name: Streaming Ingest
+      status: draft
+      maturity: intermediate
+      tags: [streaming, kafka, kinesis, pubsub]
+      file: patterns/ingestion/streaming-ingest.yaml
+
+    - uid: pat-api-pull
+      name: API Pull
+      status: draft
+      maturity: foundational
+      tags: [rest, pagination, polling]
+      file: patterns/ingestion/api-pull.yaml
+
+    - uid: pat-webhook-sink
+      name: Webhook Sink
+      status: draft
+      maturity: intermediate
+      tags: [push, event-driven, http]
+      file: patterns/ingestion/webhook-sink.yaml
+
+    - uid: pat-cdc-log-based
+      name: Log-Based CDC
+      status: draft
+      maturity: advanced
+      tags: [cdc, debezium, transaction-log]
+      file: patterns/ingestion/cdc-log-based.yaml
+
+    - uid: pat-cdc-change-tables
+      name: Change Tables CDC
+      status: draft
+      maturity: intermediate
+      tags: [cdc, trigger-based, change-tracking]
+      file: patterns/ingestion/cdc-change-tables.yaml
+
+  transformation:
+    - uid: pat-map-filter
+      name: Map and Filter
+      status: draft
+      maturity: foundational
+      tags: [projection, selection, basic]
+      file: patterns/transformation/map-filter.yaml
+
+    - uid: pat-join-broadcast
+      name: Broadcast Join
+      status: draft
+      maturity: intermediate
+      tags: [join, optimization, small-dimension]
+      file: patterns/transformation/join-broadcast.yaml
+
+    - uid: pat-join-bucketed
+      name: Bucketed Join
+      status: draft
+      maturity: advanced
+      tags: [join, optimization, partitioning]
+      file: patterns/transformation/join-bucketed.yaml
+
+    - uid: pat-windowed-aggregation
+      name: Windowed Aggregation
+      status: draft
+      maturity: intermediate
+      tags: [streaming, aggregation, time-windows]
+      file: patterns/transformation/windowed-aggregation.yaml
+
+    - uid: pat-scd-type1
+      name: SCD Type 1
+      status: draft
+      maturity: foundational
+      tags: [dimension, overwrite, no-history]
+      file: patterns/transformation/scd-type1.yaml
+
+    - uid: pat-scd-type2
+      name: SCD Type 2
+      status: draft
+      maturity: intermediate
+      tags: [dimension, versioning, history]
+      file: patterns/transformation/scd-type2.yaml
+
+    - uid: pat-scd-type6
+      name: SCD Type 6
+      status: draft
+      maturity: advanced
+      tags: [dimension, hybrid, current-flag]
+      file: patterns/transformation/scd-type6.yaml
+
+    - uid: pat-gdpr-erase
+      name: GDPR Erasure (Right to be Forgotten)
+      status: draft
+      maturity: advanced
+      tags: [compliance, deletion, privacy]
+      file: patterns/transformation/gdpr-erase.yaml
+
+  storage:
+    - uid: pat-delta-lake-maintenance
+      name: Delta Lake Maintenance
+      status: draft
+      maturity: intermediate
+      tags: [delta, optimize, vacuum]
+      file: patterns/storage/delta-lake-maintenance.yaml
+
+    - uid: pat-iceberg-maintenance
+      name: Iceberg Maintenance
+      status: draft
+      maturity: intermediate
+      tags: [iceberg, expire-snapshots, metadata]
+      file: patterns/storage/iceberg-maintenance.yaml
+
+    - uid: pat-hudi-maintenance
+      name: Hudi Maintenance
+      status: draft
+      maturity: intermediate
+      tags: [hudi, clustering, cleaner]
+      file: patterns/storage/hudi-maintenance.yaml
+
+    - uid: pat-zorder-clustering
+      name: Z-Order and Clustering
+      status: draft
+      maturity: intermediate
+      tags: [optimization, layout, query-performance]
+      file: patterns/storage/zorder-clustering.yaml
+
+    - uid: pat-time-travel
+      name: Time-Travel Queries
+      status: draft
+      maturity: intermediate
+      tags: [versioning, snapshot, audit]
+      file: patterns/storage/time-travel.yaml
+
+  serving:
+    - uid: pat-dimensional-mart
+      name: Dimensional Data Mart
+      status: draft
+      maturity: foundational
+      tags: [analytics, star-schema, bi]
+      file: patterns/serving/dimensional-mart.yaml
+
+    - uid: pat-feature-store-materialization
+      name: Feature Store Materialization
+      status: draft
+      maturity: advanced
+      tags: [ml, feature-engineering, low-latency]
+      file: patterns/serving/feature-store-materialization.yaml
+
+    - uid: pat-search-index-sync
+      name: Search Index Sync
+      status: draft
+      maturity: intermediate
+      tags: [elasticsearch, opensearch, search]
+      file: patterns/serving/search-index-sync.yaml
+
+    - uid: pat-cqrs-read-model
+      name: CQRS Read Model
+      status: draft
+      maturity: advanced
+      tags: [read-optimization, denormalization, eventual-consistency]
+      file: patterns/serving/cqrs-read-model.yaml
+
+  governance:
+    - uid: pat-data-contract
+      name: Data Contract
+      status: draft
+      maturity: foundational
+      tags: [contract, sla, schema, ownership]
+      file: patterns/governance/data-contract.yaml
+
+    - uid: pat-schema-evolution-policy
+      name: Schema Evolution Policy
+      status: draft
+      maturity: intermediate
+      tags: [versioning, compatibility, breaking-changes]
+      file: patterns/governance/schema-evolution-policy.yaml
+
+    - uid: pat-catalog-registration
+      name: Catalog Registration
+      status: draft
+      maturity: foundational
+      tags: [discovery, metadata, documentation]
+      file: patterns/governance/catalog-registration.yaml
+
+    - uid: pat-access-tiers
+      name: Access Tiers and Row-Level Security
+      status: draft
+      maturity: advanced
+      tags: [security, rbac, classification]
+      file: patterns/governance/access-tiers.yaml
+
+    - uid: pat-retention-policy
+      name: Retention Policy
+      status: draft
+      maturity: foundational
+      tags: [lifecycle, ttl, compliance]
+      file: patterns/governance/retention-policy.yaml
+
+  observability:
+    - uid: pat-freshness-check
+      name: Freshness Check
+      status: draft
+      maturity: foundational
+      tags: [sla, staleness, monitoring]
+      file: patterns/observability/freshness-check.yaml
+
+    - uid: pat-completeness-check
+      name: Completeness Check
+      status: draft
+      maturity: foundational
+      tags: [row-count, null-rate, validation]
+      file: patterns/observability/completeness-check.yaml
+
+    - uid: pat-drift-detection
+      name: Drift Detection
+      status: draft
+      maturity: intermediate
+      tags: [schema-drift, distribution-drift, monitoring]
+      file: patterns/observability/drift-detection.yaml
+
+    - uid: pat-anomaly-detection
+      name: Anomaly Detection
+      status: draft
+      maturity: advanced
+      tags: [outliers, volume-spikes, alerting]
+      file: patterns/observability/anomaly-detection.yaml
+
+    - uid: pat-lineage-visualization
+      name: Lineage Visualization
+      status: draft
+      maturity: intermediate
+      tags: [lineage, graph, impact-analysis]
+      file: patterns/observability/lineage-visualization.yaml
+
+  reliability:
+    - uid: pat-exactly-once
+      name: Exactly-Once Semantics
+      status: draft
+      maturity: advanced
+      tags: [guarantee, transactional, deduplication]
+      file: patterns/reliability/exactly-once.yaml
+
+    - uid: pat-dlq
+      name: Dead-Letter Queue
+      status: draft
+      maturity: foundational
+      tags: [error-handling, poison-pill, retry]
+      file: patterns/reliability/dlq.yaml
+
+    - uid: pat-poison-pill-handling
+      name: Poison Pill Handling
+      status: draft
+      maturity: intermediate
+      tags: [error-handling, isolation, debugging]
+      file: patterns/reliability/poison-pill-handling.yaml
+
+    - uid: pat-circuit-breaker
+      name: Circuit Breaker
+      status: draft
+      maturity: intermediate
+      tags: [fault-tolerance, backpressure, cascading-failure]
+      file: patterns/reliability/circuit-breaker.yaml
+
+  cost:
+    - uid: pat-storage-tiering
+      name: Storage Tiering
+      status: draft
+      maturity: foundational
+      tags: [lifecycle, hot-warm-cold, archival]
+      file: patterns/cost/storage-tiering.yaml
+
+    - uid: pat-sampling
+      name: Sampling
+      status: draft
+      maturity: foundational
+      tags: [data-reduction, debugging, dev-test]
+      file: patterns/cost/sampling.yaml
+
+    - uid: pat-cache-before-compute
+      name: Cache-Before-Compute
+      status: draft
+      maturity: intermediate
+      tags: [caching, materialized-views, reuse]
+      file: patterns/cost/cache-before-compute.yaml
+
+    - uid: pat-spot-fleet
+      name: Spot/Fleet Strategies
+      status: draft
+      maturity: advanced
+      tags: [compute, cloud, cost-optimization]
+      file: patterns/cost/spot-fleet.yaml
+
+anti_patterns:
+  - uid: apn-dual-write
+    name: Dual Write Without Coordination
+    status: draft
+    severity: high
+    tags: [consistency, distributed-systems, race-condition]
+    file: anti-patterns/dual-write.yaml
+
+  - uid: apn-schema-on-read-abuse
+    name: Schema-on-Read Abuse
+    status: draft
+    severity: medium
+    tags: [data-quality, schema, fragility]
+    file: anti-patterns/schema-on-read-abuse.yaml
+
+  - uid: apn-global-mutable-table
+    name: Global Mutable Table
+    status: draft
+    severity: high
+    tags: [concurrency, corruption, locking]
+    file: anti-patterns/global-mutable-table.yaml
+
+  - uid: apn-no-dlq
+    name: No Dead-Letter Queue
+    status: draft
+    severity: medium
+    tags: [error-handling, data-loss, recovery]
+    file: anti-patterns/no-dlq.yaml
+
+  - uid: apn-silent-drift
+    name: Silent Drift
+    status: draft
+    severity: medium
+    tags: [monitoring, schema, alerting]
+    file: anti-patterns/silent-drift.yaml
+
+  - uid: apn-schema-on-write-everywhere
+    name: Schema-on-Write Everywhere
+    status: draft
+    severity: low
+    tags: [rigidity, agility, exploration]
+    file: anti-patterns/schema-on-write-everywhere.yaml
+
+  - uid: apn-single-giant-silver
+    name: Single Giant Silver Table
+    status: draft
+    severity: medium
+    tags: [performance, denormalization, maintainability]
+    file: anti-patterns/single-giant-silver.yaml
+
+  - uid: apn-missing-compaction
+    name: Missing Compaction
+    status: draft
+    severity: medium
+    tags: [small-files, performance, metadata]
+    file: anti-patterns/missing-compaction.yaml
+
+# Cross-cutting concerns mapping (patterns that span multiple categories)
+cross_cutting:
+  exactly_once:
+    - pat-idempotent
+    - pat-exactly-once
+    - pat-outbox-cdc
+    - pat-deduplication
+
+  data_quality:
+    - pat-schema-enforcement
+    - pat-quality-checks-defaults
+    - pat-freshness-check
+    - pat-completeness-check
+    - pat-drift-detection
+
+  lakehouse_foundation:
+    - pat-medallion-lakehouse
+    - pat-merge-upsert
+    - pat-compaction
+    - pat-partitioning-strategies
+    - pat-delta-lake-maintenance
+    - pat-iceberg-maintenance
+
+  streaming_essentials:
+    - pat-streaming-ingest
+    - pat-watermarking
+    - pat-late-arrival-handling
+    - pat-windowed-aggregation
+
+  governance_core:
+    - pat-data-contract
+    - pat-schema-evolution-policy
+    - pat-retention-policy
+    - pat-catalog-registration
+    - pat-lineage-capture

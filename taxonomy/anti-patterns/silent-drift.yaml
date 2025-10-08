@@ -1,0 +1,285 @@
+---
+uid: apn-silent-drift
+name: Silent Schema and Data Drift
+severity: medium
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Warns against not monitoring or alerting on schema and data drift, allowing gradual degradation that breaks pipelines and corrupts analytics without visibility.
+
+context: |
+  Data sources evolve over time: schemas change, data distributions shift, upstream systems get upgraded. Teams focus on building pipelines but neglect monitoring for drift. Changes accumulate silently until pipelines break or analytics become incorrect.
+
+problem: |
+  Without drift monitoring, schema changes go undetected until downstream pipelines fail. Data quality degradation happens gradually, making it impossible to identify when or why data became unreliable. Root cause analysis becomes guesswork. By the time issues are noticed, data corruption has propagated through multiple layers.
+
+forces:
+  - Drift monitoring seems like "nice to have" rather than core functionality.
+  - Teams focus on building features, not maintaining data health.
+  - Detecting drift requires baseline metrics and continuous comparison.
+  - Alert fatigue concerns discourage adding more monitoring.
+  - Belief that schema changes are rare or will be communicated.
+
+typical_implementation: |
+  **Anti-Pattern: No Schema Monitoring**
+  ```python
+  # ANTI-PATTERN: Assume schema is stable
+  def ingest_events(source_path):
+      df = spark.read.json(source_path)
+      # No check if schema matches expected structure
+      # No validation of field types, names, or nullability
+      df.write.mode("append").parquet(target_path)
+      # Silent failure if schema evolved incompatibly
+  ```
+
+  **Anti-Pattern: No Data Distribution Monitoring**
+  ```python
+  # ANTI-PATTERN: No baseline or drift detection
+  def aggregate_metrics(df):
+      metrics = df.groupBy("country").agg(
+          count("*").alias("event_count"),
+          avg("revenue").alias("avg_revenue")
+      )
+      # No check if country distribution changed dramatically
+      # No check if average revenue dropped to zero
+      metrics.write.mode("overwrite").saveAsTable("daily_metrics")
+      # Corrupt metrics written without validation
+  ```
+
+  **Failure Modes**:
+  - **Schema Drift Undetected**: Upstream adds/removes fields, downstream assumes old schema, queries break.
+  - **Type Changes Missed**: Field changes from integer to string, casting fails silently or returns NULL.
+  - **Data Quality Degradation**: Sudden spike in NULLs, drop in distinct values, or shift in distributions goes unnoticed.
+  - **Cardinality Changes**: New values appear (e.g., new country codes), breaking downstream assumptions.
+  - **Semantic Drift**: Field meaning changes (e.g., "revenue" becomes "gross" instead of "net") without detection.
+  - **Volume Anomalies**: Data volume drops 90% due to upstream issue, pipeline continues processing silently.
+
+consequences:
+  symptoms:
+    - Pipelines break weeks after schema change occurred, making root cause hard to find.
+    - Dashboard metrics suddenly change dramatically with no clear explanation.
+    - NULL values appear in previously non-nullable fields, breaking downstream logic.
+    - Data type mismatches cause silent casting to NULL or failed transformations.
+    - Analytics reports show impossible values (negative revenue, future dates).
+    - Column renames cause downstream queries to return empty results.
+    - New enum values break case statements that don't have default clauses.
+    - Cardinality explosions cause performance degradation in joins and aggregations.
+
+  impacts:
+    - Business decisions made on silently corrupted data.
+    - Debugging takes days to trace drift back to source change.
+    - Data trust eroded when metrics mysteriously change.
+    - SLA breaches when pipelines fail on undetected schema changes.
+    - Costly re-computation of historical data after drift detected.
+    - Compliance violations when data definitions change without audit trail.
+    - Engineering time wasted investigating "phantom" issues caused by drift.
+    - Cannot answer "when did this data start looking wrong?"
+
+alternatives:
+  - uid: pat-drift-detection
+    why: "Monitor schema and data distributions, alert on unexpected changes before downstream breakage."
+
+  - uid: pat-data-contract
+    why: "Establish explicit contracts with upstream systems requiring change notifications and compatibility."
+
+  - uid: pat-schema-enforcement
+    why: "Enforce expected schema at ingestion, reject data that doesn't match contract."
+
+  - uid: pat-freshness-check
+    why: "Monitor data arrival patterns and volumes to detect upstream issues early."
+
+  - uid: pat-anomaly-detection
+    why: "Detect statistical anomalies in data distributions that indicate drift or quality issues."
+
+  - uid: pat-completeness-check
+    why: "Validate expected fields, cardinality, and value ranges to catch drift early."
+
+detection:
+  indicators:
+    - No schema versioning or changelog for data sources.
+    - No baseline metrics for data distributions (cardinality, NULL rates, value ranges).
+    - No automated alerts for schema changes or data anomalies.
+    - Data quality issues discovered ad-hoc during manual review.
+    - Frequent "when did this change?" questions with no answer.
+    - Pipeline failures attributed to "upstream changes" without specifics.
+    - No monitoring dashboards showing schema evolution over time.
+    - Data catalog entries are outdated or manually maintained.
+
+  queries:
+    - description: "Detect schema drift by comparing current to historical schema"
+      example: |
+        -- Compare today's schema to 7 days ago
+        WITH current_schema AS (
+          SELECT column_name, data_type, is_nullable
+          FROM information_schema.columns
+          WHERE table_name = 'raw_events' AND table_schema = 'bronze'
+        ),
+        historical_schema AS (
+          SELECT column_name, data_type, is_nullable
+          FROM schema_history
+          WHERE table_name = 'raw_events' AND snapshot_date = CURRENT_DATE - 7
+        )
+        SELECT
+          COALESCE(c.column_name, h.column_name) as column_name,
+          h.data_type as old_type,
+          c.data_type as new_type,
+          CASE
+            WHEN c.column_name IS NULL THEN 'REMOVED'
+            WHEN h.column_name IS NULL THEN 'ADDED'
+            WHEN c.data_type != h.data_type THEN 'TYPE_CHANGED'
+            WHEN c.is_nullable != h.is_nullable THEN 'NULLABILITY_CHANGED'
+          END as drift_type
+        FROM current_schema c
+        FULL OUTER JOIN historical_schema h ON c.column_name = h.column_name
+        WHERE c.column_name IS NULL OR h.column_name IS NULL
+           OR c.data_type != h.data_type OR c.is_nullable != h.is_nullable
+
+    - description: "Detect cardinality drift in categorical columns"
+      example: |
+        -- Compare distinct value count to historical baseline
+        WITH current_cardinality AS (
+          SELECT
+            'country' as column_name,
+            COUNT(DISTINCT country) as distinct_count,
+            CURRENT_DATE as check_date
+          FROM events
+          WHERE event_date = CURRENT_DATE
+        ),
+        baseline AS (
+          SELECT AVG(distinct_count) as avg_count, STDDEV(distinct_count) as stddev
+          FROM cardinality_history
+          WHERE column_name = 'country' AND check_date >= CURRENT_DATE - 30
+        )
+        SELECT
+          c.column_name,
+          c.distinct_count,
+          b.avg_count as baseline_avg,
+          (c.distinct_count - b.avg_count) / b.stddev as z_score,
+          CASE WHEN ABS((c.distinct_count - b.avg_count) / b.stddev) > 3
+               THEN 'ANOMALY' ELSE 'OK' END as status
+        FROM current_cardinality c, baseline b
+
+    - description: "Detect NULL rate drift"
+      example: |
+        -- Monitor NULL rate changes
+        SELECT
+          column_name,
+          SUM(CASE WHEN column_value IS NULL THEN 1 ELSE 0 END)::float / COUNT(*) as null_rate,
+          LAG(SUM(CASE WHEN column_value IS NULL THEN 1 ELSE 0 END)::float / COUNT(*))
+              OVER (PARTITION BY column_name ORDER BY date) as prev_null_rate
+        FROM column_stats
+        WHERE date >= CURRENT_DATE - 7
+        HAVING ABS(null_rate - prev_null_rate) > 0.1  -- 10% change threshold
+
+remediation:
+  steps:
+    - step: 1
+      action: "Implement schema versioning and changelog for all data sources."
+      note: "Capture schema snapshot daily, track changes in schema_history table."
+
+    - step: 2
+      action: "Establish baseline metrics for data distributions."
+      note: "For key columns: distinct count, NULL rate, min/max, value distribution, row counts."
+
+    - step: 3
+      action: "Deploy drift detection jobs to compare current data to baseline."
+      note: "Run daily for critical tables, weekly for less critical. Check schema, cardinality, distributions."
+
+    - step: 4
+      action: "Create alerts for significant drift beyond thresholds."
+      note: "Schema changes: immediate alert. Data drift: alert if >3 standard deviations from baseline."
+
+    - step: 5
+      action: "Build drift monitoring dashboard showing trends over time."
+      note: "Visualize: schema changes, cardinality evolution, NULL rate trends, row count patterns."
+
+    - step: 6
+      action: "Integrate drift detection with data contracts and catalog."
+      note: "Drift alerts trigger contract validation. Catalog updated with detected schema changes."
+
+    - step: 7
+      action: "Implement automatic schema snapshots at ingestion time."
+      note: "Capture inferred schema from each batch, compare to expected, log differences."
+
+    - step: 8
+      action: "Add drift metrics to data quality dashboards and SLAs."
+      note: "Track: % of tables with schema changes, % with data drift, time to detection, time to resolution."
+
+  effort: medium
+  risk: low
+
+known_incidents:
+  - context: "Retail analytics platform ingested daily sales data from POS systems. No schema monitoring in place. Upstream vendor upgraded POS software, changing 'transaction_time' from string to timestamp."
+    outcome: "Ingestion pipeline continued running, but type coercion silently failed, writing NULLs for all transaction times. Revenue attribution by time-of-day became completely incorrect. Discovered 3 weeks later when analyst questioned why hourly sales patterns changed. Required re-ingestion of 21 days of data after vendor provided fixed extracts."
+    lesson: "Implemented schema drift detection comparing daily schema to baseline. Type changes now trigger immediate alerts. Time to detection reduced from 3 weeks to 15 minutes."
+
+  - context: "AdTech platform ingested impression events with 'country' field. No cardinality monitoring. Upstream system bug started sending random strings instead of ISO country codes."
+    outcome: "'country' cardinality exploded from 200 to 50,000+ unique values in one day. Geo-targeted campaign optimization queries became 100x slower, causing platform timeouts. Advertiser reporting broke. Issue discovered when customers complained about missing reports. Investigation took 2 days to trace to schema drift."
+    lesson: "Added cardinality monitoring with alerts for >10% change. Similar issues now detected within 1 hour via automated alerts."
+
+  - context: "Healthcare data warehouse ingested patient records from multiple hospital systems. NULL rate not monitored. Upstream ETL bug caused critical 'patient_id' field to be NULL for 40% of records."
+    outcome: "Patient linkage across systems failed, causing duplicate patient records and broken care coordination. Clinical decision support system flagged impossible conditions. Discovered during quality audit 2 months later. Data remediation required manual review of 500K patient records."
+    lesson: "Implemented NULL rate monitoring with strict thresholds for PII and key identifiers. NULL rate >1% triggers critical alert and pipeline halt."
+
+  - context: "E-commerce recommendation engine consumed product catalog updates. No volume anomaly detection. Upstream catalog sync failed, delivering only 5% of products."
+    outcome: "Recommendation engine retrained on incomplete catalog, showing only 500 products instead of 10,000. Customer conversion dropped 15% due to poor recommendations. Revenue impact $2M over 1 week before discovered. Retraining and recovery took 3 days."
+    lesson: "Added row count drift detection. Daily product catalog volume expected within ±5% of 30-day average. Alert triggers if outside range, blocking model retraining."
+
+  - context: "Financial services platform ingested transaction data with 'amount' field. No distribution monitoring. Currency conversion bug caused all amounts to be divided by 100."
+    outcome: "All transactions showed 1/100th of actual value. Account balances incorrect, fraud detection thresholds broken. Average transaction value dropped from $500 to $5, but no automated detection. Customer complaints about incorrect balances alerted team after 12 hours. Reconciliation required 2 weeks."
+    lesson: "Implemented distribution drift detection for monetary fields. Alert if mean/median shifts >20% day-over-day. Similar issues now caught within 1 hour."
+
+  - context: "SaaS analytics platform ingested user behavior events. Semantic drift occurred when upstream changed 'active_users' definition from 'daily active' to 'monthly active' without notification."
+    outcome: "Metric value jumped 10x overnight (from ~100K DAU to ~1M MAU). Marketing team celebrated 'explosive growth' and increased ad spend by $500K. Realized 2 weeks later that definition changed, not actual growth. Wasted ad spend, damaged credibility with leadership."
+    lesson: "Established data contracts requiring 30-day notice for metric definition changes. Added statistical anomaly detection for business KPIs with >2x change alerting."
+
+related:
+  - uid: pat-drift-detection
+    relationship: solves
+
+  - uid: pat-data-contract
+    relationship: solves
+
+  - uid: pat-schema-enforcement
+    relationship: mitigates
+
+  - uid: pat-anomaly-detection
+    relationship: solves
+
+  - uid: pat-freshness-check
+    relationship: complements
+
+  - uid: apn-schema-on-read-abuse
+    relationship: compounding
+
+  - uid: apn-no-dlq
+    relationship: compounding
+
+references:
+  - title: "The ML Test Score: A Rubric for ML Production Readiness"
+    author: "Google"
+    year: 2017
+    url: "https://research.google/pubs/pub46555/"
+    relevance: "Includes tests for training-serving skew and data drift detection in ML systems."
+
+  - title: "Data Quality Fundamentals"
+    author: "Barr Moses, Lior Gavish, Molly Vorwerck"
+    year: 2022
+    url: "https://www.oreilly.com/library/view/data-quality-fundamentals/9781098112035/"
+    relevance: "Comprehensive coverage of drift detection, schema evolution monitoring, and data observability."
+
+  - title: "Monitoring Data Quality at Scale with Statistical Modeling"
+    author: "Amazon"
+    url: "https://www.amazon.science/blog/monitoring-data-quality-at-scale-with-statistical-modeling"
+    relevance: "Describes statistical approaches to detecting data drift and anomalies in production data pipelines."
+
+tags:
+  - drift
+  - schema-evolution
+  - monitoring
+  - data-quality
+  - observability
+  - alerting
+  - anomaly

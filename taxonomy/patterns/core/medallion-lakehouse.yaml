@@ -1,0 +1,116 @@
+---
+uid: pat-medallion-lakehouse
+name: Medallion Lakehouse Architecture
+category: core
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Organize data into progressive layers of refinement (bronze, silver, gold) to balance raw data preservation, quality improvement, and consumption optimization.
+
+context: |
+  Data platforms must serve multiple personas with different needs: data engineers need raw data for debugging, analysts need clean conformed data, business users need aggregated metrics. A single layer cannot satisfy all requirements efficiently.
+
+problem: |
+  Storing only cleaned data loses debugging capability. Storing only raw data forces every consumer to re-implement cleaning logic. Mixing raw and aggregated data in one layer creates confusion and performance issues.
+
+forces:
+  - Raw data must be preserved for auditability and re-processing.
+  - Cleaned data must be validated and conformed for reliable analytics.
+  - Aggregated data must be optimized for fast query performance.
+  - Storage costs increase with data duplication across layers.
+
+solution: |
+  Implement a three-tier architecture:
+
+  **Bronze (Raw/Landing)**:
+  - Ingested data in original format (JSON, CSV, Avro, etc.).
+  - Minimal transformation (append-only, add ingestion metadata).
+  - Purpose: Audit trail, re-processing, debugging.
+  - Retention: Short to medium (90 days to 1 year).
+
+  **Silver (Cleaned/Conformed)**:
+  - Deduplicated, validated, schema-enforced data.
+  - Type conversions, standardized naming, PII handling.
+  - Purpose: Foundation for analytics, ML features, downstream pipelines.
+  - Retention: Medium to long (1-7 years).
+
+  **Gold (Curated/Aggregated)**:
+  - Business-level aggregates, dimensional models, feature sets.
+  - Optimized for query performance (partitioned, indexed, pre-joined).
+  - Purpose: BI dashboards, ML serving, APIs.
+  - Retention: Long to indefinite (depends on business requirements).
+
+structure:
+  - Bronze ← Ingestion (CDC, API, files, streams)
+  - Silver ← Bronze (dedupe, clean, validate, conform)
+  - Gold ← Silver (aggregate, join, denormalize, optimize)
+
+consequences:
+  benefits:
+    - Clear separation of concerns (raw vs. clean vs. curated).
+    - Raw data preserved for auditing and re-processing.
+    - Multiple consumption patterns supported (exploration, analytics, ML).
+    - Each layer optimized for its purpose.
+    - Incremental refinement simplifies pipeline logic.
+  drawbacks:
+    - Data duplication increases storage costs.
+    - More layers = more orchestration complexity.
+    - Lineage tracking across layers required.
+    - Bronze-to-gold latency accumulates.
+
+applicability:
+  use_when:
+    - Building general-purpose data platforms.
+    - Supporting multiple consumer personas (engineers, analysts, business users).
+    - Need to preserve raw data for compliance or re-processing.
+    - Data quality issues require iterative cleaning.
+  avoid_when:
+    - Simple single-purpose pipelines.
+    - Ultra-low latency required (layers add latency).
+    - Storage costs prohibitive.
+
+tradeoffs:
+  - storage_cost: High (data duplicated across layers)
+  - flexibility: High (supports diverse use cases)
+  - latency: Medium (multi-stage processing)
+  - maintainability: High (clear layer boundaries)
+
+required_traits: []
+
+must_have_checks:
+  - chk-schema-validation-silver
+  - chk-freshness-gold
+
+metrics_to_watch:
+  - bronze_to_silver_latency
+  - silver_to_gold_latency
+  - layer_storage_size_gb
+
+known_uses:
+  - context: Enterprise data lake serving 500+ analysts and data scientists.
+    outcome: Medallion architecture enabled self-service while maintaining data quality; bronze for debugging, silver for ML, gold for BI.
+  - context: E-commerce platform with real-time and batch workloads.
+    outcome: Bronze captured raw Kafka events; silver provided 10-min fresh clean data; gold served hourly KPIs to dashboards.
+
+related_patterns:
+  - uid: pat-deduplication
+    relationship: required_in_silver
+  - uid: pat-schema-enforcement
+    relationship: required_in_silver
+  - uid: pat-dimensional-modeling
+    relationship: implements_gold
+  - uid: pat-compaction
+    relationship: required_all_layers
+
+references:
+  - title: "Databricks - Medallion Architecture"
+    url: "https://www.databricks.com/glossary/medallion-architecture"
+    relevance: "Official description of bronze/silver/gold layering pattern."
+
+  - title: "Fundamentals of Data Engineering"
+    author: "Joe Reis & Matt Housley"
+    year: 2022
+    url: "https://www.oreilly.com/library/view/fundamentals-of-data/9781098108298/"
+    relevance: "Chapter on data architecture patterns including layered approaches."

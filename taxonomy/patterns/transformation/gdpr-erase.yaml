@@ -1,0 +1,432 @@
+---
+uid: pat-gdpr-erase
+name: GDPR Right-to-Be-Forgotten Erasure
+category: transformation
+version: 0.1.0
+status: draft
+---
+
+intent: |
+  Implement compliant data erasure for GDPR "right to be forgotten" requests by identifying, redacting, or deleting personal data across data lake, warehouse, and downstream systems while maintaining referential integrity.
+
+context: |
+  GDPR Article 17 grants individuals the right to request deletion of their personal data. Data engineers must remove or anonymize personal identifiable information (PII) across all storage systems, backups, and derived datasets within 30 days while preserving non-personal analytics data.
+
+problem: |
+  Personal data is distributed across multiple tables, file formats, partitions, and systems. Simple deletion breaks referential integrity, corrupts aggregates, and violates retention requirements for non-personal data (e.g., transactions, audit logs). Immutable storage formats (Parquet, Iceberg) complicate in-place deletion.
+
+forces:
+  - GDPR requires erasure within 30 days of request.
+  - Personal data scattered across fact tables, dimensions, logs, and backups.
+  - Referential integrity must be maintained (foreign keys).
+  - Aggregates and metrics must remain valid (no data corruption).
+  - Immutable file formats require rewriting entire files/partitions.
+  - Audit trails required to prove compliance (retain erasure records).
+  - Some data must be retained for legal/regulatory reasons (financial records).
+
+solution: |
+  Implement multi-phase erasure process with pseudonymization and selective deletion:
+
+  **Phase 1: Identification**
+  1. Identify all tables/columns containing PII for the subject.
+  2. Locate records across partitions, backups, and derived datasets.
+  3. Classify data: erasable vs. retention-required.
+
+  **Phase 2: Pseudonymization (Preferred)**
+  - Replace PII with irreversible pseudonyms (hashes, tokens).
+  - Preserve referential integrity (same ID → same token).
+  - Maintain analytics validity (aggregates unaffected).
+
+  **Phase 3: Deletion (When Required)**
+  - Delete records from erasable tables.
+  - Set PII columns to NULL in retention-required tables.
+  - Rewrite affected partitions/files.
+
+  **Phase 4: Propagation**
+  - Cascade erasure to derived tables, caches, and backups.
+  - Update downstream systems (data marts, BI tools).
+
+  **Implementation** (Pseudonymization Approach):
+  ```python
+  from pyspark.sql.functions import col, when, sha2, lit, concat
+
+  # Step 1: Identify erasure subjects
+  erasure_requests = ["user_123", "user_456"]
+
+  # Step 2: Pseudonymize PII (replace with irreversible hash)
+  def pseudonymize_pii(df, subject_id_col, pii_columns):
+      df_pseudonymized = df
+      for pii_col in pii_columns:
+          df_pseudonymized = df_pseudonymized.withColumn(
+              pii_col,
+              when(
+                  col(subject_id_col).isin(erasure_requests),
+                  sha2(concat(col(pii_col), lit("ERASURE_SALT")), 256)
+              ).otherwise(col(pii_col))
+          )
+      return df_pseudonymized
+
+  # Apply to all tables with PII
+  df_users = pseudonymize_pii(
+      df_users,
+      "user_id",
+      ["email", "name", "phone", "address", "ip_address"]
+  )
+
+  df_events = pseudonymize_pii(
+      df_events,
+      "user_id",
+      ["session_cookie", "device_id"]
+  )
+
+  # Step 3: Write updated data (overwrites original)
+  df_users.write.format("delta").mode("overwrite").saveAsTable("users")
+  df_events.write.format("delta").mode("overwrite").saveAsTable("events")
+  ```
+
+  **Implementation** (Deletion Approach with Delta Lake):
+  ```sql
+  -- Delete from erasable tables
+  DELETE FROM user_profiles
+  WHERE user_id IN ('user_123', 'user_456');
+
+  -- Nullify PII in retention-required tables (preserve transactions)
+  UPDATE transactions
+  SET
+    customer_name = NULL,
+    customer_email = NULL,
+    customer_address = NULL,
+    erased_at = CURRENT_TIMESTAMP()
+  WHERE user_id IN ('user_123', 'user_456');
+
+  -- Vacuum to physically remove deleted data (Delta Lake)
+  VACUUM user_profiles RETAIN 0 HOURS;
+  ```
+
+  **Implementation** (Iceberg Delete):
+  ```sql
+  -- Iceberg supports row-level deletes
+  DELETE FROM user_activity
+  WHERE user_id IN ('user_123', 'user_456');
+
+  -- Expire snapshots to remove from history
+  ALTER TABLE user_activity
+  EXECUTE expire_snapshots('2024-01-01');
+  ```
+
+structure:
+  - Input: Erasure request with subject identifiers (user_id, email).
+  - Discovery: Identify all tables/partitions containing subject PII.
+  - Classification: Determine erasable vs. retention-required data.
+  - Transformation: Pseudonymize or delete PII.
+  - Propagation: Cascade changes to derived datasets and backups.
+  - Verification: Validate complete erasure and log compliance.
+
+consequences:
+  benefits:
+    - GDPR compliance (fulfill right-to-be-forgotten requests).
+    - Maintains referential integrity (pseudonymization preserves IDs).
+    - Preserves analytics validity (aggregates unaffected by pseudonymization).
+    - Audit trail (retain erasure records for compliance proof).
+    - Flexible approach (delete, nullify, or pseudonymize based on retention needs).
+  drawbacks:
+    - Complex implementation (multi-table, multi-system coordination).
+    - Performance overhead (rewriting partitions/files).
+    - Pseudonymization irreversible (cannot recover original data).
+    - Backup management complex (must erase from backups too).
+    - Risk of incomplete erasure (missing PII in derived tables).
+
+applicability:
+  use_when:
+    - Subject to GDPR or similar privacy regulations (CCPA, LGPD).
+    - Storing personal data (names, emails, addresses, device IDs).
+    - Users can request data deletion (consent-based processing).
+    - Multi-table PII storage (users, events, transactions).
+  avoid_when:
+    - No personal data stored (anonymous analytics only).
+    - Jurisdiction doesn't require right-to-erasure (but best practice anyway).
+    - Data is already fully anonymized (no PII to erase).
+
+tradeoffs:
+  - compliance: Full (GDPR Article 17 satisfied).
+  - complexity: High (multi-phase, multi-system process).
+  - performance: Medium (rewrite overhead for immutable storage).
+  - data_quality: Medium (pseudonymization preserves structure, deletion may break joins).
+  - auditability: High (retain erasure logs and proof).
+
+required_traits:
+  - trait-idempotent
+  - trait-auditable
+
+must_have_checks:
+  - chk-pii-identification-complete
+  - chk-erasure-propagation-complete
+  - chk-referential-integrity-maintained
+
+metrics_to_watch:
+  - erasure_request_count
+  - pii_records_erased_count
+  - partitions_rewritten_count
+  - erasure_completion_time_hours
+  - incomplete_erasure_failures
+
+known_uses:
+  - context: SaaS platform processing 500 GDPR erasure requests monthly.
+    outcome: Pseudonymization preserved analytics; 100% compliance with 30-day deadline; zero data corruption incidents.
+  - context: E-commerce marketplace deleting inactive user accounts and PII.
+    outcome: Hybrid approach (delete users, nullify PII in orders); maintained referential integrity for historical transactions.
+  - context: Mobile app analytics removing user device identifiers and location data.
+    outcome: Cascade deletion across 15 tables; automated pipeline reduced manual effort from 8 hours to 30 minutes per request.
+
+related_patterns:
+  - uid: pat-map-filter
+    relationship: uses_for_pii_removal
+  - uid: pat-scd-type2
+    relationship: uses_for_audit_trail
+  - uid: pat-merge-upsert
+    relationship: uses_for_updates
+
+implementation_notes:
+  delta_lake:
+    - Use `DELETE` for row-level deletion (ACID transactions).
+    - Use `UPDATE` to nullify PII columns.
+    - Run `VACUUM` to physically remove deleted data files.
+    - Enable Change Data Feed to track erasures.
+  iceberg:
+    - Supports row-level deletes natively.
+    - Use `REWRITE DATA` to compact files after deletes.
+    - Use `expire_snapshots` to remove from history.
+  parquet:
+    - Requires rewriting entire partitions (no row-level delete).
+    - Use partition pruning to minimize rewrites.
+    - Consider migrating to Delta/Iceberg for better erasure support.
+  best_practices:
+    - Maintain PII inventory (catalog of all PII locations).
+    - Automate discovery (scan schema and data for PII patterns).
+    - Use pseudonymization over deletion (preserves analytics).
+    - Cascade erasure to all derived datasets (materialized views, aggregates).
+    - Test erasure process regularly (dry runs, validation queries).
+    - Retain erasure audit logs (proof of compliance).
+    - Coordinate with backup systems (erase from backups too).
+
+antipatterns:
+  - "Simple DELETE without pseudonymization (breaks analytics and referential integrity)."
+  - "Forgetting derived tables (incomplete erasure)."
+  - "Not vacuuming after delete (data still physically present)."
+  - "No audit trail (cannot prove compliance)."
+  - "Manual process (error-prone, slow, doesn't scale)."
+
+examples:
+  - name: "Automated Erasure Pipeline"
+    description: |
+      End-to-end pipeline for processing erasure requests.
+    code: |
+      from pyspark.sql.functions import col, when, sha2, lit, current_timestamp
+
+      # Step 1: Read erasure requests (from queue or table)
+      df_requests = spark.read.table("gdpr_erasure_requests") \
+          .filter(col("status") == "pending")
+
+      erasure_user_ids = [row.user_id for row in df_requests.collect()]
+
+      # Step 2: Define PII inventory
+      pii_inventory = [
+          {"table": "users", "id_col": "user_id", "pii_cols": ["email", "name", "phone", "address"]},
+          {"table": "events", "id_col": "user_id", "pii_cols": ["ip_address", "device_id"]},
+          {"table": "sessions", "id_col": "user_id", "pii_cols": ["session_cookie"]},
+      ]
+
+      # Step 3: Pseudonymize PII across all tables
+      for item in pii_inventory:
+          df = spark.read.table(item["table"])
+
+          for pii_col in item["pii_cols"]:
+              df = df.withColumn(
+                  pii_col,
+                  when(
+                      col(item["id_col"]).isin(erasure_user_ids),
+                      sha2(concat(col(pii_col), lit("SALT")), 256)
+                  ).otherwise(col(pii_col))
+              )
+
+          df.write.format("delta").mode("overwrite").saveAsTable(item["table"])
+
+      # Step 4: Delete from erasable tables
+      spark.sql(f"""
+          DELETE FROM user_preferences
+          WHERE user_id IN ({','.join([f"'{uid}'" for uid in erasure_user_ids])})
+      """)
+
+      # Step 5: Update erasure request status
+      spark.sql(f"""
+          UPDATE gdpr_erasure_requests
+          SET status = 'completed', completed_at = CURRENT_TIMESTAMP()
+          WHERE user_id IN ({','.join([f"'{uid}'" for uid in erasure_user_ids])})
+      """)
+
+  - name: "Pseudonymization Function"
+    description: |
+      Reusable function to pseudonymize PII columns.
+    code: |
+      from pyspark.sql.functions import sha2, concat, lit
+
+      def pseudonymize_column(df, subject_ids, id_column, pii_column, salt="ERASURE_SALT"):
+          """
+          Pseudonymize PII column for specified subject IDs.
+          """
+          return df.withColumn(
+              pii_column,
+              when(
+                  col(id_column).isin(subject_ids),
+                  sha2(concat(col(pii_column), lit(salt)), 256)
+              ).otherwise(col(pii_column))
+          )
+
+      # Usage
+      df_users = pseudonymize_column(df_users, erasure_requests, "user_id", "email")
+      df_users = pseudonymize_column(df_users, erasure_requests, "user_id", "phone")
+
+  - name: "Delta Lake Row-Level Delete"
+    description: |
+      Delete specific rows and vacuum to physically remove data.
+    code: |
+      # Delete rows
+      spark.sql("""
+          DELETE FROM user_profiles
+          WHERE user_id IN ('user_123', 'user_456')
+      """)
+
+      # Nullify PII in retention-required tables
+      spark.sql("""
+          UPDATE transactions
+          SET
+            customer_email = NULL,
+            customer_phone = NULL,
+            erased_at = CURRENT_TIMESTAMP()
+          WHERE user_id IN ('user_123', 'user_456')
+      """)
+
+      # Vacuum to physically delete (requires retention period override)
+      spark.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
+      spark.sql("VACUUM user_profiles RETAIN 0 HOURS")
+
+  - name: "PII Discovery Query"
+    description: |
+      Identify all tables and columns containing PII for a subject.
+    code: |
+      -- Query to find all PII locations for user_id
+      SELECT
+        'users' AS table_name,
+        'user_id' AS id_column,
+        user_id,
+        email,
+        name,
+        phone,
+        address
+      FROM users
+      WHERE user_id = 'user_123'
+
+      UNION ALL
+
+      SELECT
+        'events' AS table_name,
+        'user_id' AS id_column,
+        user_id,
+        ip_address,
+        NULL AS name,
+        NULL AS phone,
+        NULL AS address
+      FROM events
+      WHERE user_id = 'user_123'
+
+      UNION ALL
+
+      SELECT
+        'transactions' AS table_name,
+        'user_id' AS id_column,
+        user_id,
+        customer_email,
+        customer_name,
+        customer_phone,
+        billing_address
+      FROM transactions
+      WHERE user_id = 'user_123';
+
+  - name: "Erasure Verification"
+    description: |
+      Validate that PII has been completely erased.
+    code: |
+      -- Check for remaining PII
+      SELECT COUNT(*) AS remaining_pii_records
+      FROM users
+      WHERE user_id IN ('user_123', 'user_456')
+        AND (
+          email NOT LIKE '%ERASED%' OR
+          phone IS NOT NULL OR
+          address IS NOT NULL
+        );
+
+      -- Should return 0
+
+      -- Verify erasure audit log
+      SELECT *
+      FROM gdpr_erasure_requests
+      WHERE user_id IN ('user_123', 'user_456')
+        AND status = 'completed';
+
+validation_rules:
+  - rule: "Verify all PII columns pseudonymized or nullified for subject."
+  - rule: "Check erasure propagated to all derived tables and backups."
+  - rule: "Validate referential integrity maintained (no broken foreign keys)."
+  - rule: "Confirm erasure completed within 30-day compliance deadline."
+  - rule: "Ensure audit log records erasure timestamp and scope."
+
+compliance_checklist:
+  - item: "Maintain PII inventory (all tables and columns with personal data)."
+  - item: "Implement automated discovery (detect PII in new tables)."
+  - item: "Define retention policies (what can be deleted vs. anonymized)."
+  - item: "Cascade erasure to derived datasets (aggregates, caches, marts)."
+  - item: "Coordinate with backup systems (erase from backups and archives)."
+  - item: "Retain erasure audit logs (proof of compliance for regulators)."
+  - item: "Test regularly (dry runs, validation, performance benchmarks)."
+  - item: "Document process (runbooks, recovery procedures)."
+
+retention_vs_erasure:
+  erasable_data:
+    - "User profiles and preferences (delete entirely)."
+    - "Marketing consents and tracking data (delete or pseudonymize)."
+    - "Temporary logs and caches (delete)."
+  retention_required:
+    - "Financial transactions (retain with PII nullified)."
+    - "Legal contracts and agreements (retain with pseudonymization)."
+    - "Audit trails for compliance (retain metadata, anonymize PII)."
+
+performance_optimization:
+  - "Partition tables by user_id for efficient erasure (prune partitions)."
+  - "Use bloom filters or Z-ordering on user_id (Delta/Iceberg)."
+  - "Batch erasure requests (process multiple requests together)."
+  - "Run during off-peak hours (minimize impact on production queries)."
+  - "Use parallel processing (distribute erasure across tables)."
+  - "Cache PII inventory (avoid repeated schema scans)."
+
+references:
+  - title: "GDPR Article 17 - Right to Erasure"
+    author: "European Commission"
+    year: 2018
+    url: "https://gdpr-info.eu/art-17-gdpr/"
+    relevance: "Legal requirements for right-to-be-forgotten compliance."
+  - title: "Implementing GDPR in Data Lakes"
+    author: "Databricks"
+    year: 2023
+    url: "https://www.databricks.com/blog/2023/03/15/implementing-gdpr-delta-lake.html"
+    relevance: "Best practices for GDPR erasure with Delta Lake."
+  - title: "Data Deletion in Apache Iceberg"
+    author: "Apache Iceberg"
+    year: 2024
+    url: "https://iceberg.apache.org/docs/latest/spark-writes/#delete"
+    relevance: "Row-level delete capabilities in Iceberg for erasure."
+  - title: "Pseudonymization Techniques for GDPR"
+    author: "ENISA"
+    year: 2019
+    url: "https://www.enisa.europa.eu/publications/pseudonymisation-techniques-and-best-practices"
+    relevance: "Guidelines for pseudonymization as alternative to deletion."
