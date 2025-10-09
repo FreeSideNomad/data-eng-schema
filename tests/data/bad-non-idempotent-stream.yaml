@@ -2,9 +2,9 @@
 # BAD: Streaming Pipeline Without Idempotency
 # This model should FAIL validation because streaming pipelines must be idempotent
 # Reliability rule: All streaming pipelines must use idempotent patterns
-version: 0.1.0
+version: 0.2.0
 status: draft
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 ---
 
 system:

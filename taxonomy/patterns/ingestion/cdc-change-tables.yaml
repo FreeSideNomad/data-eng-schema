@@ -2,7 +2,7 @@
 uid: pat-cdc-change-tables
 name: Trigger-Based CDC with Change Tables
 category: ingestion
-version: 0.1.0
+version: 0.2.0
 status: draft
 ---
 

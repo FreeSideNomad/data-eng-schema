@@ -315,7 +315,7 @@ Rules evolve over time:
 
 ```yaml
 # Rule metadata
-version: 1.2.0
+version: 0.2.0
 changelog:
   - version: 1.2.0
     date: 2025-10-08

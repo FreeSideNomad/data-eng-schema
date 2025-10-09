@@ -2,7 +2,7 @@
 version: 0.2.0
 status: final
 owners: [data-platform-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 ---
 
 # Executive Summary — Data Engineering Taxonomy & Logical Model

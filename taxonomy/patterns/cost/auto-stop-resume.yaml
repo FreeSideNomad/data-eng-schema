@@ -2,11 +2,11 @@
 uid: pat-auto-stop-resume
 name: Auto-Stop and Resume for Idle Clusters
 category: cost
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: foundational
 owners: [data-platform-team, finops-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [cost, optimization, auto-stop, idle-detection, resource-management]
 ---
 

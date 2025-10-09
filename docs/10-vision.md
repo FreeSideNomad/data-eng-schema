@@ -1,8 +1,8 @@
 ---
-version: 0.1.1
+version: 0.2.0
 status: draft
 owners: [data-platform-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 source_of_truth: /docs/10-vision.md
 ---
 

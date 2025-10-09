@@ -2,7 +2,7 @@
 uid: pat-scd-type1
 name: SCD Type 1 (Slowly Changing Dimension - Overwrite)
 category: transformation
-version: 0.1.0
+version: 0.2.0
 status: draft
 ---
 

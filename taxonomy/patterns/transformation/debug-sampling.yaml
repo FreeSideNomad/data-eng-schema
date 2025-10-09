@@ -4,7 +4,7 @@ name: Debug Sampling
 category: transformation
 maturity: intermediate
 status: stable
-version: 1.0.0
+version: 0.2.0
 ---
 
 intent: |

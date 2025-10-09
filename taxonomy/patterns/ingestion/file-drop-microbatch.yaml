@@ -2,7 +2,7 @@
 uid: pat-file-drop-microbatch
 name: File Drop Micro-Batch Ingestion
 category: ingestion
-version: 0.1.0
+version: 0.2.0
 status: draft
 ---
 

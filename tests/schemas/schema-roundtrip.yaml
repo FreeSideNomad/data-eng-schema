@@ -2,9 +2,9 @@
 # Test Schema Roundtrip
 # This file tests that schema references and definitions work correctly
 # Tests JSON-Schema $ref resolution, pattern references, and ID uniqueness
-version: 0.1.0
+version: 0.2.0
 status: draft
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 ---
 
 system:

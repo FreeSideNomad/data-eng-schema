@@ -2,11 +2,11 @@
 uid: pat-hudi-maintenance
 name: Hudi Maintenance Operations
 category: storage
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: foundational
 owners: [data-platform-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [hudi, clustering, compaction, cleaning, maintenance, storage-optimization]
 ---
 

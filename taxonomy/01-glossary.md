@@ -2,7 +2,7 @@
 version: 0.2.0
 status: draft
 owners: [data-platform-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 source_of_truth: /taxonomy/01-glossary.md
 ---
 

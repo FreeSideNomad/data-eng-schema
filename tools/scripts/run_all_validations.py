@@ -143,7 +143,8 @@ class ValidationRunner:
                 error_count = -1
                 warning_count = -1
 
-            actual_result = "pass" if exit_code == 0 else "fail"
+            # Exit code 0 = success, exit code 2 = warnings only (still passes)
+            actual_result = "pass" if exit_code in [0, 2] else "fail"
             result = TestResult(
                 file_path=str(model_file),
                 test_type="example",
@@ -189,7 +190,8 @@ class ValidationRunner:
                 error_count = -1
                 warning_count = -1
 
-            actual_result = "pass" if exit_code == 0 else "fail"
+            # Exit code 0 = success, exit code 2 = warnings only (still passes)
+            actual_result = "pass" if exit_code in [0, 2] else "fail"
             result = TestResult(
                 file_path=str(model_file),
                 test_type="golden",

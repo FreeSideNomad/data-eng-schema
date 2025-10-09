@@ -2,7 +2,7 @@
 uid: pat-scd-type2
 name: SCD Type 2 (Slowly Changing Dimension)
 category: transformation
-version: 0.1.0
+version: 0.2.0
 status: draft
 ---
 

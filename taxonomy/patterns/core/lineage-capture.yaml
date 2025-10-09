@@ -1,10 +1,10 @@
 ---
 uid: pat-lineage-capture
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: foundational
 owners: [data-platform-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [observability, governance, metadata, traceability]
 ---
 
@@ -373,7 +373,7 @@ with DAG('enrich_orders', schedule_interval='@hourly') as dag:
 ### dbt with Column Lineage
 ```yaml
 # models/silver/orders_enriched.yml
-version: 2
+version: 0.2.0
 
 models:
   - name: orders_enriched

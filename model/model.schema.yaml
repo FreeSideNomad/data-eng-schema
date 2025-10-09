@@ -2,7 +2,7 @@ $schema: "https://json-schema.org/draft/2020-12/schema"
 $id: "https://example.com/schemas/data-eng-model.schema.json"
 title: Data Engineering Logical Model Schema
 description: JSON-Schema for modeling data engineering systems holistically
-version: 0.1.0
+version: 0.2.0
 
 type: object
 required: [system]
@@ -191,16 +191,20 @@ $defs:
       schema:
         oneOf:
           - type: object
+            required: [$ref]
             properties:
               $ref:
                 type: string
                 description: "Reference to external schema file"
+            additionalProperties: false
           - type: object
+            required: [fields]
             properties:
               fields:
                 type: array
                 items:
                   $ref: "#/$defs/field"
+            additionalProperties: false
       partitioning:
         type: object
         properties:

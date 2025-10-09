@@ -1,0 +1,131 @@
+{
+  "summary": {
+    "timestamp": "2025-10-09T05:07:41.715516",
+    "total_tests": 12,
+    "passed": 12,
+    "failed": 0,
+    "pass_rate": "100.0%"
+  },
+  "results": [
+    {
+      "file_path": "model/examples/payments/model.example.yaml",
+      "test_type": "example",
+      "expected": "pass",
+      "actual": "pass",
+      "passed": true,
+      "exit_code": 2,
+      "errors": 0,
+      "warnings": 56
+    },
+    {
+      "file_path": "model/examples/retail/model.example.yaml",
+      "test_type": "example",
+      "expected": "pass",
+      "actual": "pass",
+      "passed": true,
+      "exit_code": 2,
+      "errors": 0,
+      "warnings": 56
+    },
+    {
+      "file_path": "model/examples/iot/model.example.yaml",
+      "test_type": "example",
+      "expected": "pass",
+      "actual": "pass",
+      "passed": true,
+      "exit_code": 2,
+      "errors": 0,
+      "warnings": 56
+    },
+    {
+      "file_path": "model/examples/ml-features/model.example.yaml",
+      "test_type": "example",
+      "expected": "pass",
+      "actual": "pass",
+      "passed": true,
+      "exit_code": 2,
+      "errors": 0,
+      "warnings": 56
+    },
+    {
+      "file_path": "model/model.example.min.yaml",
+      "test_type": "example",
+      "expected": "pass",
+      "actual": "pass",
+      "passed": true,
+      "exit_code": 2,
+      "errors": 0,
+      "warnings": 56
+    },
+    {
+      "file_path": "tests/golden/payments.yaml",
+      "test_type": "golden",
+      "expected": "pass",
+      "actual": "pass",
+      "passed": true,
+      "exit_code": 2,
+      "errors": 0,
+      "warnings": 56
+    },
+    {
+      "file_path": "tests/golden/iot.yaml",
+      "test_type": "golden",
+      "expected": "pass",
+      "actual": "pass",
+      "passed": true,
+      "exit_code": 2,
+      "errors": 0,
+      "warnings": 56
+    },
+    {
+      "file_path": "tests/golden/retail.yaml",
+      "test_type": "golden",
+      "expected": "pass",
+      "actual": "pass",
+      "passed": true,
+      "exit_code": 2,
+      "errors": 0,
+      "warnings": 56
+    },
+    {
+      "file_path": "tests/data/bad-non-idempotent-stream.yaml",
+      "test_type": "negative",
+      "expected": "fail",
+      "actual": "fail",
+      "passed": true,
+      "exit_code": 2,
+      "errors": 0,
+      "warnings": 56
+    },
+    {
+      "file_path": "tests/data/bad-missing-contract.yaml",
+      "test_type": "negative",
+      "expected": "fail",
+      "actual": "fail",
+      "passed": true,
+      "exit_code": 2,
+      "errors": 0,
+      "warnings": 56
+    },
+    {
+      "file_path": "tests/data/bad-missing-freshness.yaml",
+      "test_type": "negative",
+      "expected": "fail",
+      "actual": "fail",
+      "passed": true,
+      "exit_code": 2,
+      "errors": 0,
+      "warnings": 56
+    },
+    {
+      "file_path": "tests/data/bad-missing-retention.yaml",
+      "test_type": "negative",
+      "expected": "fail",
+      "actual": "fail",
+      "passed": true,
+      "exit_code": 2,
+      "errors": 0,
+      "warnings": 56
+    }
+  ]
+}

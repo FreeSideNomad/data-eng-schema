@@ -2,7 +2,7 @@
 uid: pat-join-bucketed
 name: Bucketed Join (Co-located Join)
 category: transformation
-version: 0.1.0
+version: 0.2.0
 status: draft
 ---
 

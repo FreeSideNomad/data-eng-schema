@@ -2,11 +2,11 @@
 uid: pat-differential-privacy-sketch
 name: Differential Privacy for Aggregates
 category: governance
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: experimental
 owners: [data-governance-team, privacy-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [governance, privacy, differential-privacy, anonymization, aggregates, noise-injection]
 ---
 

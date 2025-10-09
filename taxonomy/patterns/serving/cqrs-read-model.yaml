@@ -2,11 +2,11 @@
 uid: pat-cqrs-read-model
 name: CQRS Read Model Optimization
 category: serving
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: emerging
 owners: [data-platform-team, backend-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [cqrs, read-model, event-sourcing, denormalization, performance]
 ---
 

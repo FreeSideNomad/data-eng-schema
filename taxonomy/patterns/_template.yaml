@@ -5,7 +5,7 @@
 uid: pat-{kebab-case-name}
 name: Human-Readable Pattern Name
 category: core|ingestion|transformation|storage|serving|governance|observability|reliability|cost
-version: 0.1.0
+version: 0.2.0
 status: draft
 ---
 

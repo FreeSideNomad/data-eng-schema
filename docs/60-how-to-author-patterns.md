@@ -1,8 +1,8 @@
 ---
-version: 0.1.0
+version: 0.2.0
 status: draft
 owners: [data-platform-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 source_of_truth: /docs/60-how-to-author-patterns.md
 ---
 
@@ -66,7 +66,7 @@ cp /taxonomy/patterns/_template.yaml /taxonomy/patterns/{category}/{your-pattern
 uid: pat-your-pattern
 name: Human-Readable Pattern Name
 category: core|ingestion|transformation|storage|serving|governance|observability|reliability|cost
-version: 0.1.0
+version: 0.2.0
 status: draft
 ```
 
@@ -325,7 +325,7 @@ Assign a maturity level to help users understand the pattern's complexity:
 uid: pat-example
 name: Example Pattern
 category: core
-version: 0.1.0
+version: 0.2.0
 status: draft
 ---
 

@@ -2,7 +2,7 @@
 uid: apn-silent-drift
 name: Silent Schema and Data Drift
 severity: medium
-version: 0.1.0
+version: 0.2.0
 status: draft
 ---
 

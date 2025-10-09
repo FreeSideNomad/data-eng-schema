@@ -2,11 +2,11 @@
 uid: pat-feature-store-materialization
 name: Feature Store Materialization
 category: serving
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: emerging
 owners: [ml-platform-team, data-platform-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [ml, feature-engineering, serving, real-time, batch]
 ---
 

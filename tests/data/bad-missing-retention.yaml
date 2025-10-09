@@ -2,9 +2,9 @@
 # BAD: Missing Retention Policy
 # This model should FAIL validation because datasets with PII lack retention policies
 # Governance rule: All datasets with PII must have retention policies
-version: 0.1.0
+version: 0.2.0
 status: draft
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 ---
 
 system:

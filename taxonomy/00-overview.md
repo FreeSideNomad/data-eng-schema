@@ -1,8 +1,8 @@
 ---
-version: 0.1.0
+version: 0.2.0
 status: draft
 owners: [data-platform-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 source_of_truth: /taxonomy/00-overview.md
 ---
 
@@ -128,7 +128,7 @@ Each pattern is defined in a YAML file with the following fields:
 uid: pat-{kebab-name}
 name: Human-Readable Name
 category: [ingestion|transformation|storage|serving|governance|observability|reliability|cost]
-version: 0.1.0
+version: 0.2.0
 status: draft|review|final
 
 intent: One-sentence summary of what the pattern achieves.

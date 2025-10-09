@@ -2,11 +2,11 @@
 uid: pat-snapshot-export
 name: Snapshot Export for Archival and Compliance
 category: storage
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: advanced
 owners: [data-platform-team, compliance-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [storage, snapshot, archival, compliance, point-in-time, export, backup]
 ---
 

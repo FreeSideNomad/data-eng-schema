@@ -1,8 +1,8 @@
 ---
-version: 0.1.0
+version: 0.2.0
 status: draft
 owners: [data-platform-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 source_of_truth: /docs/40-governance-and-rfc.md
 ---
 
@@ -81,9 +81,9 @@ MAJOR.MINOR.PATCH
 
 Every file includes front-matter with:
 ```yaml
-version: 0.1.0
+version: 0.2.0
 status: draft|review|final
-last_updated: YYYY-MM-DD
+last_updated: 2025-10-09
 ```
 
 ### Version Bumps

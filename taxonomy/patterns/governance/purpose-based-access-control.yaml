@@ -2,11 +2,11 @@
 uid: pat-purpose-based-access-control
 name: Purpose-Based Access Control
 category: governance
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: advanced
 owners: [data-governance-team, security-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [governance, access-control, pbac, gdpr, privacy, purpose-limitation, consent]
 ---
 

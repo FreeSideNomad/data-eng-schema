@@ -2,11 +2,11 @@
 uid: ant-single-giant-silver-table
 name: Single Giant Silver Table (Anti-Pattern)
 category: anti-patterns
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: foundational
 owners: [data-platform-team, architecture-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [anti-pattern, modeling, schema-design, domain-boundaries, data-mesh]
 ---
 

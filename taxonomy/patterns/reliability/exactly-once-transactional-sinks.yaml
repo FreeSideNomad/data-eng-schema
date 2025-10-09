@@ -2,11 +2,11 @@
 uid: pat-exactly-once-transactional-sinks
 name: Exactly-Once Delivery via Transactional Sinks
 category: reliability
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: foundational
 owners: [data-platform-team, streaming-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [reliability, exactly-once, transactions, streaming, idempotency, acid]
 ---
 

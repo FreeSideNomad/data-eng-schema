@@ -2,7 +2,7 @@
 version: 0.2.0
 status: review
 owners: [data-platform-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 source_of_truth: /docs/30-architecture.md
 ---
 

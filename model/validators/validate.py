@@ -335,7 +335,17 @@ class ModelValidator:
             # Load model with line number tracking
             with open(filepath, 'r') as f:
                 model_content = f.read()
-                model = yaml.safe_load(model_content)
+                # Handle multi-document YAML (e.g., frontmatter + model)
+                documents = list(yaml.safe_load_all(model_content))
+
+                if len(documents) == 0:
+                    self.report.add_error("Empty or invalid YAML file", file_path=filepath)
+                    return self.report
+                elif len(documents) == 1:
+                    model = documents[0]
+                else:
+                    # Multiple documents: assume first is frontmatter, second is model
+                    model = documents[1]
 
             if model is None:
                 self.report.add_error("Empty or invalid YAML file", file_path=filepath)

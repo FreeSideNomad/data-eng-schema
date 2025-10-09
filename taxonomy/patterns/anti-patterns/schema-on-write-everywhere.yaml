@@ -2,11 +2,11 @@
 uid: ant-schema-on-write-everywhere
 name: Schema-on-Write Everywhere (Anti-Pattern)
 category: anti-patterns
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: foundational
 owners: [data-platform-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [anti-pattern, schema, flexibility, agility, over-engineering]
 ---
 

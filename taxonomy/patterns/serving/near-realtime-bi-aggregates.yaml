@@ -2,11 +2,11 @@
 uid: pat-near-realtime-bi-aggregates
 name: Near Real-Time BI Aggregates
 category: serving
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: advanced
 owners: [data-platform-team, analytics-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [serving, bi, aggregates, real-time, materialized-views, dashboard, olap]
 ---
 

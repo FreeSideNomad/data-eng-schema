@@ -2,7 +2,7 @@
 uid: pat-scd-type6
 name: SCD Type 6 (Hybrid - Current and Historical)
 category: transformation
-version: 0.1.0
+version: 0.2.0
 status: draft
 ---
 

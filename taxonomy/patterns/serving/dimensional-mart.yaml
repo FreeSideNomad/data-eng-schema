@@ -2,11 +2,11 @@
 uid: pat-dimensional-mart
 name: Dimensional Data Mart
 category: serving
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: foundational
 owners: [data-platform-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [analytics, serving, star-schema, data-mart, olap]
 ---
 

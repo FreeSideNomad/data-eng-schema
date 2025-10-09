@@ -1,8 +1,8 @@
 ---
-version: 0.1.0
+version: 0.2.0
 status: draft
 owners: [data-platform-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 source_of_truth: /docs/70-how-to-model-systems.md
 ---
 
@@ -108,9 +108,9 @@ Use `/model/model.schema.yaml` as the contract.
 
 ```yaml
 ---
-version: 0.1.0
+version: 0.2.0
 status: draft
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 ---
 
 system:

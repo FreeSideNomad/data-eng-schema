@@ -2,9 +2,9 @@
 # BAD: Published Dataset Without Contract
 # This model should FAIL validation because datasets consumed by multiple teams need contracts
 # Contract rule: Datasets with external consumers must have contracts with SLAs
-version: 0.1.0
+version: 0.2.0
 status: draft
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 ---
 
 system:

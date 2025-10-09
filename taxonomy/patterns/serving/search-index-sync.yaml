@@ -2,11 +2,11 @@
 uid: pat-search-index-sync
 name: Search Index Synchronization
 category: serving
-version: 0.1.0
+version: 0.2.0
 status: draft
 maturity: foundational
 owners: [data-platform-team, search-team]
-last_updated: 2025-10-08
+last_updated: 2025-10-09
 tags: [search, elasticsearch, opensearch, indexing, real-time, serving]
 ---
 

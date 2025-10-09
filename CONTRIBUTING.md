@@ -488,9 +488,9 @@ All files include version front-matter:
 
 ```yaml
 ---
-version: 0.1.0
+version: 0.2.0
 status: draft|review|final
-last_updated: YYYY-MM-DD
+last_updated: 2025-10-09
 ---
 ```
 
