@@ -186,8 +186,6 @@ pandoc \
     --from=markdown \
     --to=latex \
     --standalone \
-    --toc \
-    --toc-depth=2 \
     --number-sections \
     --highlight-style=tango \
     --include-in-header="$LATEX_HEADER" \
@@ -206,8 +204,6 @@ pandoc \
     --from=markdown \
     --to=latex \
     --standalone \
-    --toc \
-    --toc-depth=2 \
     --number-sections \
     --highlight-style=tango \
     --include-in-header="$LATEX_HEADER" \

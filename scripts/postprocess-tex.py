@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 def add_index_to_end(content):
-    """Add index generation command before \end{document}."""
+    r"""Add index generation command before \end{document}."""
 
     # Find the last \end{document}
     if r'\end{document}' in content:
@@ -26,21 +26,50 @@ def add_index_to_end(content):
 
 
 def improve_toc(content):
-    """Improve table of contents formatting."""
+    """Improve table of contents formatting - ensure title page comes before TOC."""
 
-    # Add TOC after title page if not already present
-    if r'\tableofcontents' not in content:
-        # Find end of title page
-        titlepage_end = content.find(r'\end{titlepage}')
-        if titlepage_end != -1:
-            toc_commands = r"""
+    # Check if TOC already exists
+    toc_pos = content.find(r'\tableofcontents')
+    titlepage_start = content.find(r'\begin{titlepage}')
+    titlepage_end = content.find(r'\end{titlepage}')
+
+    if toc_pos != -1 and titlepage_start != -1:
+        # If TOC appears before title page, move TOC after title page
+        if toc_pos < titlepage_start:
+            # Extract and remove TOC from its current position
+            toc_pattern = r'\\tableofcontents\s*'
+            toc_match = re.search(toc_pattern, content)
+            if toc_match:
+                content = content[:toc_match.start()] + content[toc_match.end():]
+
+                # Recalculate titlepage_end after content change
+                titlepage_end = content.find(r'\end{titlepage}')
+
+                # Add TOC after title page with proper depth
+                toc_commands = r"""
 \newpage
+\setcounter{tocdepth}{2}
 \tableofcontents
 \newpage
 
 """
-            insert_pos = content.find('\n', titlepage_end) + 1
-            content = content[:insert_pos] + toc_commands + content[insert_pos:]
+                insert_pos = content.find('\n', titlepage_end) + 1
+                content = content[:insert_pos] + toc_commands + content[insert_pos:]
+        # If TOC is already after title page, ensure proper spacing
+        elif toc_pos > titlepage_end:
+            # TOC is in correct position, just ensure spacing
+            pass
+    elif toc_pos == -1 and titlepage_end != -1:
+        # No TOC exists, add it after title page with proper depth
+        toc_commands = r"""
+\newpage
+\setcounter{tocdepth}{2}
+\tableofcontents
+\newpage
+
+"""
+        insert_pos = content.find('\n', titlepage_end) + 1
+        content = content[:insert_pos] + toc_commands + content[insert_pos:]
 
     return content
 

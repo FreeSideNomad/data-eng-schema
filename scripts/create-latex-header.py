@@ -103,6 +103,18 @@ LATEX_HEADER = r"""
     xrightmargin=5pt
 }
 
+% Keep code blocks together - avoid breaking across pages
+% If less than 5 lines fit on current page, move whole block to next page
+\usepackage{needspace}
+\let\oldShaded\Shaded
+\let\oldendShaded\endShaded
+\renewenvironment{Shaded}{%
+    \needspace{5\baselineskip}%
+    \oldShaded
+}{%
+    \oldendShaded
+}
+
 % Language definitions for code
 \lstdefinelanguage{yaml}{
     keywords={true,false,null,yes,no},
@@ -165,6 +177,20 @@ LATEX_HEADER = r"""
 \emergencystretch=1em
 \tolerance=5000
 \hbadness=5000
+
+% Table formatting - left-align columns and improve header alignment
+\usepackage{tabularx}
+\renewcommand{\arraystretch}{1.3}  % Increase row spacing
+% Override longtable defaults for better alignment
+\setlength{\LTleft}{0pt}
+\setlength{\LTright}{0pt}
+% Make table headers bold and ensure left alignment
+\usepackage{etoolbox}
+\AtBeginEnvironment{longtable}{%
+    \renewcommand{\toprule}{\hline\hline}%
+    \renewcommand{\midrule}{\hline}%
+    \renewcommand{\bottomrule}{\hline\hline}%
+}
 """
 
 
