@@ -62,6 +62,16 @@ LATEX_HEADER = r"""
     \usepackage[libertine]{newtxmath}
 }{}
 
+% Modern monospace font for code (like VS Code)
+\IfFileExists{DejaVuSansMono.sty}{
+    \usepackage[scaled=0.9]{DejaVuSansMono}
+}{
+    % Fallback to Inconsolata if DejaVu not available
+    \IfFileExists{inconsolata.sty}{
+        \usepackage[scaled=0.9]{inconsolata}
+    }{}
+}
+
 % Colors for code and links (safe to define)
 \usepackage{xcolor}
 \definecolor{codegray}{rgb}{0.95,0.95,0.95}
@@ -169,7 +179,8 @@ def main():
     output_file.write_text(LATEX_HEADER, encoding='utf-8')
 
     print(f"✓ Created {output_file}")
-    print("  - Professional fonts (Libertine, DejaVu Sans Mono)")
+    print("  - Professional fonts (Libertine body, DejaVu Sans Mono code)")
+    print("  - Modern monospace font for code (VS Code style)")
     print("  - Syntax-highlighted code blocks")
     print("  - Clickable TOC and index")
     print("  - Custom formatting for technical content")
