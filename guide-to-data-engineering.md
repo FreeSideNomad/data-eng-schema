@@ -8064,6 +8064,8 @@ These patterns, combined with the foundational concepts from Part 1 and lifecycl
 
 Building production-grade data pipelines requires more than understanding individual patterns—it demands knowing how to combine them effectively, make informed design decisions, avoid common pitfalls, and operate systems reliably at scale. This chapter synthesizes the patterns from Parts 1-3 into practical guidance for building and operating production data platforms.
 
+The journey from prototype to production involves not just technical implementation but strategic thinking about reliability, cost, evolution, and operability. A pipeline that works with sample data may fail spectacularly at scale. A system optimized for cost may sacrifice the reliability required for mission-critical analytics. This chapter bridges theory and practice through detailed case studies, decision frameworks, testing strategies, and operational guidance.
+
 ## 12.1 Combining Patterns: Real-World Case Studies
 
 Individual patterns solve specific problems, but production systems require orchestrating multiple patterns together. This section presents three comprehensive case studies showing how patterns combine to solve complex real-world scenarios.
@@ -8335,11 +8337,33 @@ gold_query = gold_metrics \
 spark.streams.awaitAnyTermination()
 ```
 
+**Key Implementation Decisions**:
+
+1. **Watermark Configuration (5 minutes)**: Chose 5-minute watermark based on analysis showing 99.5% of events arrive within 2 minutes. The remaining 0.5% of late events are handled via late-arrival processing, which updates already-emitted windows. This balances latency (smaller watermark = faster results) with correctness (larger watermark = fewer updates).
+
+2. **Window Size (30 seconds)**: Selected 30-second tumbling windows to meet the dashboard refresh SLA. Smaller windows (10s) would require more frequent updates and increase costs. Larger windows (1m) would miss the 30s latency target.
+
+3. **Merge vs. Append in Gold**: Using merge (not append) for Gold aggregates allows updating windows when late data arrives. Without merge, late arrivals would create duplicate windows. The trade-off: merge is slower but maintains correctness.
+
+4. **DLQ Routing Strategy**: Three-tier DLQ strategy isolates failure modes:
+   - Malformed JSON → immediate alert (likely source system bug)
+   - Schema violations → warning (schema evolution needed)
+   - Processing errors → investigation queue (data quality issues)
+
+5. **Checkpointing Every 10 Seconds**: Frequent checkpoints enable faster recovery after failures. The overhead is acceptable (< 2% latency impact) for the reliability gained. For less critical pipelines, 60-second checkpoints suffice.
+
 **Outcomes**:
-- **Latency achieved**: p95 = 22 seconds (vs. 30s SLA)
-- **Reliability**: 99.9% uptime, zero data loss
-- **Cost**: 60% reduction using spot instances for non-critical aggregations
-- **Scale**: Handles 50K events/sec peak, auto-scales to 10K during off-peak
+- **Latency achieved**: p95 = 22 seconds end-to-end (event ingestion → dashboard query), beating the 30-second SLA by 27%
+- **Reliability**: 99.9% uptime over 6 months, zero data loss incidents, 3 successful failovers during spot interruptions
+- **Cost**: $12,000/month ($0.24 per million events) using spot instances for Bronze/Silver, on-demand for Gold. Previous batch system cost $32,000/month with 4-hour latency
+- **Scale**: Handles 50K events/sec peak traffic (Black Friday), auto-scales to 10K during off-peak hours. Average daily volume: 2.1 billion events
+- **DLQ Volume**: 0.02% of events route to DLQ (acceptable threshold: < 0.1%). Most common issue: mobile app sending malformed timestamps during network transitions
+
+**Lessons Learned**:
+- Late-arrival handling is critical for mobile/IoT sources with unreliable connectivity
+- Windowed aggregations require careful tuning of watermark vs. window size vs. allowed lateness
+- Caching Gold aggregates in Redis reduced query latency from 400ms to 45ms (9x improvement)
+- Monitoring watermark lag is the single best early warning indicator for pipeline health
 
 ---
 
@@ -8381,13 +8405,174 @@ patterns_applied:
     - pat-delta-lake-maintenance # Optimize files
 ```
 
-*(Continued in next section due to length...)*
+**Data Flow Architecture**:
+
+```
+[PostgreSQL: users, subscriptions, payments]
+         ↓ (Debezium CDC via Outbox Pattern)
+[Kafka: cdc.users, cdc.subscriptions, cdc.payments]
+         ↓ (Structured Streaming)
+[Bronze: Raw CDC events, all operations]
+         ↓ (Deduplication + Validation)
+[Silver: Cleaned entities, SCD Type 2 applied]
+         ↓ (Dimensional Modeling)
+[Gold: Star schema - fact_subscriptions, dim_users, dim_plans]
+         ↓ (BI Queries)
+[Tableau Dashboards: MRR, Churn, Cohort Analysis]
+```
+
+**Implementation Highlights**:
+
+```python
+# 1. CDC Ingestion with Debezium (Outbox Pattern)
+# Source: PostgreSQL with transactional outbox table
+# Ensures exactly-once event publication
+
+# 2. Bronze: Raw CDC events
+cdc_stream = spark.readStream \
+    .format("kafka") \
+    .option("kafka.bootstrap.servers", "broker:9092") \
+    .option("subscribe", "cdc.users,cdc.subscriptions,cdc.payments") \
+    .load()
+
+bronze_cdc = cdc_stream \
+    .select(
+        col("topic"),
+        from_json(col("value").cast("string"), cdc_schema).alias("data"),
+        col("timestamp").alias("kafka_ts")
+    ) \
+    .select("topic", "data.*", "kafka_ts") \
+    .writeStream \
+    .format("delta") \
+    .option("checkpointLocation", "s3://checkpoints/bronze_cdc/") \
+    .partitionBy("date", "source_table") \
+    .start("s3://warehouse/bronze/cdc/")
+
+# 3. Silver: Apply SCD Type 2 for dimensional history
+def apply_scd_type2_users(batch_df, batch_id):
+    """
+    Slowly Changing Dimension Type 2: Track user changes over time
+    Fields tracked: email, plan_type, status
+    """
+    current = batch_df.filter(col("op").isin(["c", "u"]))  # Create or Update
+
+    silver_table = DeltaTable.forPath(spark, "s3://warehouse/silver/users/")
+
+    # Close expired records (set valid_to)
+    silver_table.alias("target").merge(
+        current.alias("source"),
+        "target.user_id = source.after.user_id AND target.is_current = true"
+    ).whenMatchedUpdate(
+        condition="target.email != source.after.email OR " +
+                  "target.plan_type != source.after.plan_type",
+        set={
+            "is_current": lit(False),
+            "valid_to": col("source.event_timestamp"),
+            "row_end_date": col("source.event_timestamp")
+        }
+    ).execute()
+
+    # Insert new records
+    new_records = current.select(
+        col("after.user_id"),
+        col("after.email"),
+        col("after.plan_type"),
+        col("after.status"),
+        col("event_timestamp").alias("valid_from"),
+        lit(None).cast("timestamp").alias("valid_to"),
+        lit(True).alias("is_current"),
+        expr("md5(concat(user_id, valid_from))").alias("surrogate_key")
+    )
+
+    new_records.write \
+        .format("delta") \
+        .mode("append") \
+        .save("s3://warehouse/silver/users/")
+
+# 4. Gold: Dimensional Star Schema
+# Fact table: subscriptions (measures)
+fact_subscriptions = spark.read.format("delta") \
+    .load("s3://warehouse/silver/subscriptions/") \
+    .join(
+        spark.read.format("delta").load("s3://warehouse/silver/users/"),
+        ["user_id"],
+        "left"
+    ) \
+    .join(
+        spark.read.format("delta").load("s3://warehouse/silver/payments/"),
+        ["subscription_id"],
+        "left"
+    ) \
+    .select(
+        col("subscription_id"),
+        col("user_surrogate_key"),
+        col("plan_surrogate_key"),
+        col("start_date"),
+        col("end_date"),
+        col("mrr"),  # Monthly Recurring Revenue
+        col("status"),
+        col("payment_method")
+    )
+
+fact_subscriptions.write \
+    .format("delta") \
+    .mode("overwrite") \
+    .partitionBy("year", "month") \
+    .save("s3://warehouse/gold/fact_subscriptions/")
+
+# 5. Data Contract Validation
+from pyspark.sql.types import *
+
+user_contract = StructType([
+    StructField("user_id", LongType(), nullable=False),
+    StructField("email", StringType(), nullable=False),
+    StructField("plan_type", StringType(), nullable=False),
+    StructField("status", StringType(), nullable=False),
+])
+
+def validate_contract(df, expected_schema, table_name):
+    """Enforce data contract schema"""
+    if df.schema != expected_schema:
+        violations = {
+            "table": table_name,
+            "expected": expected_schema.json(),
+            "actual": df.schema.json(),
+            "timestamp": datetime.utcnow()
+        }
+        # Log to governance system
+        log_contract_violation(violations)
+        raise SchemaViolationException(f"Contract violation in {table_name}")
+
+# 6. Lineage Capture (OpenLineage)
+from openlineage.spark import SparkLineageCollector
+
+lineage = SparkLineageCollector(
+    namespace="saas_warehouse",
+    job_name="cdc_to_dimensional_warehouse"
+)
+lineage.track_input("postgres://db/users")
+lineage.track_output("s3://warehouse/gold/fact_subscriptions")
+```
+
+**Key Decisions**:
+
+1. **Outbox Pattern for CDC**: The application writes to both the operational table and an outbox table within the same transaction. Debezium reads from the outbox, ensuring exactly-once event capture without dual-write race conditions.
+
+2. **SCD Type 2 for Users**: Tracks changes to user attributes (plan upgrades, email changes) by creating new rows with effective date ranges. This enables time-travel queries like "What was this user's plan on 2024-06-15?"
+
+3. **Surrogate Keys**: Each dimensional row gets a synthetic key (hash of business key + timestamp). This allows multiple versions of the same user to exist in the dim_users table, supporting SCD Type 2.
+
+4. **Star Schema Over Snowflake**: Chose star schema (denormalized dimensions) over snowflake (normalized). Trade-off: higher storage for faster query performance. BI tools perform better with star schemas due to fewer joins.
+
+5. **Data Contracts with JSON Schema**: Each table has a versioned contract stored in a schema registry. Pipelines validate incoming data against contracts. Contract violations trigger alerts and prevent bad data from reaching Gold.
 
 **Outcomes**:
-- **Data Quality**: 100% referential integrity, zero SCD violations
-- **Lineage**: Full traceability from source DB to BI dashboard
-- **Historical Accuracy**: Point-in-time queries work correctly
-- **Contract Compliance**: Automated validation catches schema changes before production
+- **Data Quality**: 100% referential integrity maintained via foreign key validation. Zero SCD violations detected in 8 months of operation
+- **Lineage**: Full traceability from PostgreSQL tables → Kafka topics → Bronze/Silver/Gold → Tableau dashboards. Average lineage query time: 120ms
+- **Historical Accuracy**: Point-in-time queries enabled accurate cohort analysis. Example: "Show MRR for users who were on Premium plan on 2024-Q2"
+- **Contract Compliance**: Automated validation caught 23 schema changes before reaching production, preventing 6 potential dashboard breakages
+- **Performance**: BI queries run 15x faster than querying operational DB directly. Average dashboard load time: 1.2s (vs. 18s previously)
+- **Freshness**: CDC lag p95 = 8 seconds (source DB update → Gold table availability)
 
 ---
 
@@ -8419,11 +8604,209 @@ patterns_applied:
     - pat-idempotent             # Safe to re-run
 ```
 
+**Implementation Highlights**:
+
+```python
+# 1. Spot Fleet Configuration (70% cost savings)
+# Uses EMR with spot instances, fallback to on-demand for master node
+
+from boto3 import client
+emr = client('emr')
+
+cluster_config = {
+    'Name': 'genomics-pipeline',
+    'ReleaseLabel': 'emr-6.15.0',
+    'Instances': {
+        'MasterInstanceGroup': {
+            'InstanceType': 'm5.xlarge',
+            'InstanceCount': 1,
+            'Market': 'ON_DEMAND'  # Master must be reliable
+        },
+        'CoreInstanceGroup': {
+            'InstanceType': 'r5.4xlarge',
+            'InstanceCount': 10,
+            'Market': 'SPOT',
+            'BidPrice': '1.20',  # 70% of on-demand price
+        },
+        'TaskInstanceGroups': [{
+            'InstanceType': 'r5.4xlarge',
+            'InstanceCount': 20,
+            'Market': 'SPOT',
+            'BidPrice': '1.20',
+            'AutoScalingPolicy': {
+                'Constraints': {'MinCapacity': 5, 'MaxCapacity': 50},
+                'Rules': [{
+                    'Name': 'Scale-out on YARN pending memory',
+                    'Trigger': {'CloudWatchAlarmDefinition': {
+                        'MetricName': 'YARNMemoryAvailablePercentage',
+                        'Threshold': 15.0
+                    }},
+                    'Action': {'SimpleScalingPolicyConfiguration': {
+                        'ScalingAdjustment': 5
+                    }}
+                }]
+            }
+        }]
+    },
+    'Applications': [{'Name': 'Spark'}],
+    'JobFlowRole': 'EMR_EC2_DefaultRole',
+    'ServiceRole': 'EMR_DefaultRole'
+}
+
+# 2. Storage Tiering (40% storage cost reduction)
+lifecycle_policy = {
+    'Rules': [
+        {
+            'Id': 'tier-to-ia-after-30-days',
+            'Status': 'Enabled',
+            'Transitions': [
+                {'Days': 30, 'StorageClass': 'STANDARD_IA'},  # Infrequent Access
+                {'Days': 90, 'StorageClass': 'GLACIER'},
+                {'Days': 365, 'StorageClass': 'DEEP_ARCHIVE'}
+            ],
+            'Filter': {'Prefix': 'genomics/processed/'}
+        }
+    ]
+}
+
+# 3. Checkpointing for Spot Resilience
+def process_genomics_batch_with_checkpoints(input_path, output_path, checkpoint_path):
+    """
+    Process genomics data with checkpointing to survive spot interruptions
+    """
+    spark = SparkSession.builder \
+        .appName("genomics-pipeline") \
+        .config("spark.task.maxFailures", "10")  # Tolerate spot interruptions \
+        .config("spark.speculation", "true")  # Speculative execution \
+        .getOrCreate()
+
+    # Check if checkpoint exists (resume from failure)
+    checkpoint_df = None
+    if os.path.exists(checkpoint_path):
+        checkpoint_df = spark.read.parquet(checkpoint_path)
+        processed_ids = set([row.sample_id for row in checkpoint_df.collect()])
+        print(f"Resuming from checkpoint: {len(processed_ids)} samples already processed")
+
+    # Load input data
+    genomics_df = spark.read.parquet(input_path)
+
+    # Filter out already-processed samples (idempotent)
+    if checkpoint_df:
+        genomics_df = genomics_df.filter(~col("sample_id").isin(processed_ids))
+
+    # Process in batches with periodic checkpointing
+    batch_size = 1000
+    total_batches = genomics_df.count() // batch_size
+
+    for i in range(0, total_batches + 1):
+        batch_df = genomics_df.limit(batch_size).offset(i * batch_size)
+
+        # Expensive genomics analysis
+        results_df = analyze_sequences(batch_df)
+
+        # Write results (append mode for idempotency)
+        results_df.write \
+            .mode("append") \
+            .partitionBy("chromosome", "date") \
+            .parquet(output_path)
+
+        # Checkpoint progress every 10 batches
+        if i % 10 == 0:
+            processed_ids_df = results_df.select("sample_id", "processed_at")
+            processed_ids_df.write \
+                .mode("append") \
+                .parquet(checkpoint_path)
+            print(f"Checkpoint saved: batch {i}/{total_batches}")
+
+# 4. Sampling for Dev/Test (100x speedup)
+def create_sample_dataset(full_dataset_path, sample_path, sample_rate=0.01):
+    """
+    Create 1% sample for development and testing
+    Cost: $0.50/run vs. $50/run on full dataset
+    """
+    spark.read.parquet(full_dataset_path) \
+        .sample(withReplacement=False, fraction=sample_rate, seed=42) \
+        .write \
+        .mode("overwrite") \
+        .parquet(sample_path)
+
+# 5. Auto-Stop Idle Clusters (reduce waste)
+def monitor_and_stop_idle_clusters():
+    """
+    Stop EMR clusters idle for > 30 minutes
+    Saves ~$2,000/month from forgotten clusters
+    """
+    clusters = emr.list_clusters(ClusterStates=['WAITING'])
+
+    for cluster in clusters['Clusters']:
+        cluster_id = cluster['Id']
+        metrics = cloudwatch.get_metric_statistics(
+            Namespace='AWS/EMR',
+            MetricName='IsIdle',
+            Dimensions=[{'Name': 'JobFlowId', 'Value': cluster_id}],
+            StartTime=datetime.utcnow() - timedelta(minutes=30),
+            EndTime=datetime.utcnow(),
+            Period=1800,  # 30 minutes
+            Statistics=['Average']
+        )
+
+        if metrics['Datapoints'] and metrics['Datapoints'][0]['Average'] > 0.95:
+            # Idle for 30 minutes, terminate
+            emr.terminate_job_flows(JobFlowIds=[cluster_id])
+            print(f"Terminated idle cluster: {cluster_id}")
+
+# 6. Cache Intermediate Results (avoid recomputation)
+# Materialize expensive transformations to S3
+alignment_df = spark.read.parquet("s3://genomics/raw/")
+aligned_reads = alignment_df.transform(align_to_reference_genome)  # 4 hours
+
+# Cache result (once) for downstream jobs
+aligned_reads.write \
+    .mode("overwrite") \
+    .parquet("s3://genomics/cache/aligned_reads/")
+
+# Downstream jobs read from cache (seconds, not hours)
+quality_control = spark.read.parquet("s3://genomics/cache/aligned_reads/") \
+    .transform(run_quality_checks)
+```
+
+**Cost Breakdown**:
+
+| Category | Previous | Optimized | Savings |
+|----------|----------|-----------|---------|
+| Compute (on-demand) | $12,000/mo | $0 | $12,000 |
+| Compute (spot, 70% discount) | $0 | $3,600/mo | - |
+| Storage (Standard S3) | $2,500/mo | $800/mo | $1,700 |
+| Storage (Glacier/Archive) | $0 | $300/mo | - |
+| Idle cluster waste | $500/mo | $0 | $500 |
+| Dev/test (full data) | $0 | $100/mo | - |
+| **Total** | **$15,000/mo** | **$4,800/mo** | **$10,200/mo (68%)** |
+
+**Key Decisions**:
+
+1. **Spot for Task Nodes Only**: Master and Core nodes use on-demand to prevent cluster failures. Task nodes (70% of capacity) use spot for massive savings. Spot interruptions only slow jobs slightly via re-execution.
+
+2. **Aggressive Storage Tiering**: Genomics data is rarely re-accessed after 30 days. Moving to Glacier ($0.004/GB) vs. Standard S3 ($0.023/GB) saves 83% on storage. Deep Archive ($0.001/GB) for data older than 1 year.
+
+3. **1% Sampling for Development**: Full dataset jobs cost $50 and take 4 hours. 1% sample costs $0.50 and takes 2 minutes. Developers iterate 100x faster. Production uses full data.
+
+4. **Checkpoint Every 10 Batches**: More frequent checkpointing (every batch) wastes I/O. Less frequent (every 50 batches) risks losing hours of work on spot interruption. 10 batches is the sweet spot.
+
+5. **Auto-Stop After 30 Minutes Idle**: Manual cluster management led to $500/month waste from forgotten clusters. Automated monitoring stops idle clusters, recovering budget.
+
 **Outcomes**:
-- **Cost Reduction**: $15,000/month → $4,800/month (68% savings, $122K/year)
-- **Reliability**: 99.5% job success rate (spot interruptions handled via checkpointing)
-- **Performance**: Jobs complete in 3-8 hours (within 24-hour SLA)
-- **Dev Velocity**: 1% sampling enables 100x faster iteration
+- **Cost Reduction**: $15,000/month → $4,800/month (68% savings, $122,400/year saved). ROI achieved in first month
+- **Reliability**: 99.5% job success rate despite spot interruptions. Checkpointing enables automatic resume within 5 minutes of interruption
+- **Performance**: Jobs complete in 3-8 hours on spot (vs. 2-6 hours on-demand). 50% longer run time is acceptable for 68% cost savings
+- **Dev Velocity**: 1% sampling enables 100x faster iteration. Feature development accelerated from 2 weeks to 3 days per sprint
+- **Spot Interruption Rate**: Experienced 2-3 interruptions per week. Average recovery time: 4 minutes (resume from checkpoint)
+- **Storage Savings**: 83% of data moved to Glacier/Deep Archive within 90 days. Only recent data (< 30 days) remains in Standard S3
+
+**Lessons Learned**:
+- Spot instances are safe for batch workloads when combined with checkpointing and task-node isolation
+- Storage tiering is low-hanging fruit—most analytics data is rarely accessed after initial processing
+- Sampling dramatically improves developer productivity without compromising production quality
+- Auto-stop policies prevent budget leaks from human error (forgotten clusters)
 
 ---
 
@@ -8497,6 +8880,111 @@ START: What are your reliability requirements?
    └─ NO → Standard processing only
 ```
 
+### Decision Tree 4: Cost vs. Performance Trade-offs
+
+```
+START: What is your cost optimization priority?
+
+├─ Q: Is latency critical?
+│  │
+│  ├─ YES (latency > cost)
+│  │  ├─ Use: On-demand compute, Standard storage
+│  │  ├─ Patterns: pat-cache-before-compute, pat-pre-aggregation
+│  │  └─ Trade-off: Higher cost for predictable performance
+│  │
+│  └─ NO (cost > latency)
+│     ├─ Use: Spot instances, Storage tiering
+│     ├─ Patterns: pat-spot-fleet, pat-storage-tiering, pat-auto-stop
+│     └─ Trade-off: Lower cost, variable performance
+│
+├─ Q: What is your query pattern?
+│  │
+│  ├─ Frequent queries (> 100/hour)
+│  │  ├─ Use: Pre-aggregated gold tables, caching
+│  │  ├─ Patterns: pat-dimensional-mart, pat-caching
+│  │  └─ Example: Real-time dashboards
+│  │
+│  ├─ Infrequent queries (< 10/day)
+│  │  ├─ Use: Compute-on-query, no caching
+│  │  ├─ Patterns: pat-partitioning (reduce scan)
+│  │  └─ Example: Ad-hoc analytics
+│  │
+│  └─ Mixed workload
+│     ├─ Use: Tiered serving (hot + cold paths)
+│     ├─ Patterns: pat-materialized-views for hot, raw for cold
+│     └─ Example: BI dashboards + data science exploration
+│
+└─ Q: What is your data retention requirement?
+   │
+   ├─ Long-term (> 1 year)
+   │  ├─ Use: Aggressive storage tiering
+   │  ├─ Patterns: pat-storage-tiering (Glacier/Deep Archive)
+   │  └─ Cost: $0.001/GB/month (Deep Archive)
+   │
+   ├─ Medium-term (30-365 days)
+   │  ├─ Use: Standard → IA → Glacier
+   │  ├─ Patterns: pat-lifecycle-policies
+   │  └─ Cost: $0.023 → $0.0125 → $0.004/GB/month
+   │
+   └─ Short-term (< 30 days)
+      ├─ Use: Standard storage only
+      ├─ No tiering overhead
+      └─ Cost: $0.023/GB/month
+```
+
+**Pattern Selection Matrix**:
+
+| Requirement | Latency | Reliability | Cost Priority | Recommended Patterns |
+|-------------|---------|-------------|---------------|----------------------|
+| Real-time dashboards | < 30s | High | Medium | streaming-ingest + exactly-once + watermarking + caching |
+| Batch ETL | Hours | High | High | spot-fleet + checkpointing + idempotent + storage-tiering |
+| CDC → Warehouse | Minutes | Critical | Medium | outbox-cdc + SCD Type 2 + dimensional-modeling + DLQ |
+| Ad-hoc Analytics | Minutes | Medium | High | partitioning + sampling + query-pushdown |
+| ML Feature Store | Seconds | High | Medium | streaming-ingest + feature-engineering + caching |
+| Audit Log | Days | Critical | Low | append-only + compaction + retention-policies |
+
+**Decision Framework Example**:
+
+Consider a scenario: Building a customer analytics pipeline with 1M events/day, queries 50 times/hour, 90-day retention, $5K/month budget.
+
+**Step 1: Latency Requirement**
+- Queries 50 times/hour = high frequency
+- Decision: Near real-time (1-5 min latency acceptable)
+- **Selected**: Micro-batch processing (Spark Structured Streaming, 2-min triggers)
+
+**Step 2: Reliability Requirement**
+- Financial analytics → cannot tolerate data loss
+- Decision: Exactly-once required
+- **Selected**: pat-exactly-once + pat-checkpointing
+
+**Step 3: Cost Optimization**
+- Budget: $5K/month, 1M events/day = 30M events/month
+- 90-day retention = 2.7B events in system
+- Decision: Balance cost and performance
+- **Selected**:
+  - Bronze/Silver: spot instances (70% savings)
+  - Gold: on-demand (needs reliability for queries)
+  - Storage: Standard → IA after 30 days
+
+**Step 4: Query Pattern**
+- 50 queries/hour = frequent access
+- Decision: Pre-aggregation worth the cost
+- **Selected**: pat-dimensional-mart + pat-caching (Redis, 5-min TTL)
+
+**Final Architecture**:
+```yaml
+ingestion: streaming-ingest (Kafka)
+processing: micro-batch (2-min trigger)
+reliability: exactly-once + checkpointing
+storage: medallion (Bronze/Silver/Gold)
+serving: dimensional-mart + redis-cache
+cost_optimization:
+  compute: spot-fleet (Bronze/Silver), on-demand (Gold)
+  storage: lifecycle-policy (Standard → IA @ 30 days)
+  caching: redis (hot aggregates)
+estimated_cost: $4,200/month (16% under budget)
+```
+
 ---
 
 ## 12.3 Anti-Patterns Recap: Detection and Prevention
@@ -8513,6 +9001,69 @@ START: What are your reliability requirements?
 | **apn-schema-on-write-everywhere** | Strict schemas even for exploratory bronze | Check: Bronze layer has schema enforcement | Relax: Use schema-on-read for Bronze | Medium |
 | **apn-schema-on-read-abuse** | No schema validation anywhere | Check: No enforcement in pipeline | Add: pat-schema-enforcement at Silver | High |
 | **apn-global-mutable-table** | Multiple pipelines updating same table | Check: Multiple writers to same Delta table | Implement: Isolated write paths | Critical |
+| **apn-timestamp-chaos** | Mixing event time, processing time, and ingestion time inconsistently | Check: Queries with ambiguous timestamps | Standardize: Use event_time uniformly with processing_time metadata | High |
+| **apn-unbounded-state** | Streaming state grows without cleanup | Monitor: State size growing unbounded | Implement: Windowing + watermarks to expire state | Critical |
+| **apn-no-backfill-strategy** | Cannot replay historical data when logic changes | Check: No replay capability | Design: Append-only Bronze + versioned transformations | Medium |
+| **apn-hardcoded-credentials** | Secrets in code or configs | Scan: grep -r "password\|api_key" | Use: Secret managers (AWS Secrets Manager, Vault) | Critical |
+| **apn-singleton-bronze** | All sources dumped into single Bronze table | Check: Bronze table with 100+ source systems | Refactor: One Bronze table per source | Medium |
+
+**Detection Automation**:
+
+```python
+# Example: Automated anti-pattern detection
+
+def detect_anti_patterns(pipeline_config):
+    """
+    Scan pipeline for common anti-patterns
+    """
+    issues = []
+
+    # Detect: apn-no-dlq
+    if not pipeline_config.get('dlq_config'):
+        issues.append({
+            'anti_pattern': 'apn-no-dlq',
+            'severity': 'high',
+            'message': 'No DLQ configured - failed records will block pipeline'
+        })
+
+    # Detect: apn-missing-compaction
+    tables = get_delta_tables(pipeline_config['output_path'])
+    for table in tables:
+        file_count = count_files(table)
+        if file_count > 1000:
+            issues.append({
+                'anti_pattern': 'apn-missing-compaction',
+                'severity': 'high',
+                'table': table,
+                'file_count': file_count,
+                'message': f'Table has {file_count} files (threshold: 1000)'
+            })
+
+    # Detect: apn-unbounded-state
+    if pipeline_config.get('streaming') and not pipeline_config.get('watermark'):
+        issues.append({
+            'anti_pattern': 'apn-unbounded-state',
+            'severity': 'critical',
+            'message': 'Streaming without watermark - state will grow unbounded'
+        })
+
+    # Detect: apn-hardcoded-credentials
+    credential_patterns = ['password=', 'api_key=', 'secret=', 'token=']
+    for file in get_source_files(pipeline_config['code_path']):
+        with open(file) as f:
+            for line_num, line in enumerate(f):
+                for pattern in credential_patterns:
+                    if pattern in line.lower():
+                        issues.append({
+                            'anti_pattern': 'apn-hardcoded-credentials',
+                            'severity': 'critical',
+                            'file': file,
+                            'line': line_num,
+                            'message': f'Potential hardcoded credential: {pattern}'
+                        })
+
+    return issues
+```
 
 ---
 
@@ -8564,6 +9115,158 @@ def test_bronze_to_silver_pipeline(spark, test_data_lake):
     silver_df = spark.read.format("delta").load(test_data_lake["silver"])
     assert silver_df.count() == 1  # 1 valid event
 ```
+
+### Data Quality Testing
+
+Data quality tests validate correctness, completeness, and consistency of pipeline outputs:
+
+```python
+import great_expectations as ge
+from pyspark.sql.functions import col, count, when, isnan
+
+def test_data_quality_silver_users(spark):
+    """
+    Data Quality Tests for Silver Users Table
+    """
+    df = spark.read.format("delta").load("s3://warehouse/silver/users/")
+
+    # Test 1: Schema validation
+    expected_columns = {"user_id", "email", "created_at", "plan_type", "status"}
+    actual_columns = set(df.columns)
+    assert expected_columns.issubset(actual_columns), \
+        f"Missing columns: {expected_columns - actual_columns}"
+
+    # Test 2: No null primary keys
+    null_count = df.filter(col("user_id").isNull()).count()
+    assert null_count == 0, f"Found {null_count} null user_ids"
+
+    # Test 3: Email format validation
+    invalid_emails = df.filter(~col("email").rlike(r"^[\w\.-]+@[\w\.-]+\.\w+$"))
+    assert invalid_emails.count() == 0, \
+        f"Found {invalid_emails.count()} invalid emails"
+
+    # Test 4: Referential integrity (foreign keys)
+    # All plan_type values must exist in dim_plans
+    plans_df = spark.read.format("delta").load("s3://warehouse/gold/dim_plans/")
+    orphan_plans = df.join(plans_df, "plan_type", "left_anti")
+    assert orphan_plans.count() == 0, \
+        f"Found {orphan_plans.count()} users with invalid plan_type"
+
+    # Test 5: Completeness (no unexpected nulls)
+    total_rows = df.count()
+    for col_name in ["email", "created_at", "status"]:
+        null_pct = df.filter(col(col_name).isNull()).count() / total_rows
+        assert null_pct < 0.01, \
+            f"Column {col_name} has {null_pct:.2%} nulls (threshold: 1%)"
+
+    # Test 6: Freshness (data not stale)
+    from datetime import datetime, timedelta
+    max_created = df.selectExpr("max(created_at) as max_ts").collect()[0]["max_ts"]
+    age_hours = (datetime.now() - max_created).total_seconds() / 3600
+    assert age_hours < 2, \
+        f"Data is stale: latest record is {age_hours:.1f} hours old"
+
+    # Test 7: Duplicate detection
+    duplicate_count = df.groupBy("user_id").count().filter("count > 1").count()
+    assert duplicate_count == 0, \
+        f"Found {duplicate_count} duplicate user_ids"
+
+def test_scd_type2_integrity(spark):
+    """
+    Test SCD Type 2 implementation for dimensional tables
+    """
+    df = spark.read.format("delta").load("s3://warehouse/silver/users/")
+
+    # Test 1: Only one current record per user
+    current_records = df.filter(col("is_current") == True)
+    duplicates = current_records.groupBy("user_id").count().filter("count > 1")
+    assert duplicates.count() == 0, \
+        "Multiple current records for same user_id"
+
+    # Test 2: Valid date ranges (valid_from < valid_to)
+    invalid_ranges = df.filter(
+        col("valid_to").isNotNull() &
+        (col("valid_from") >= col("valid_to"))
+    )
+    assert invalid_ranges.count() == 0, \
+        f"Found {invalid_ranges.count()} records with invalid date ranges"
+
+    # Test 3: No gaps in history
+    from pyspark.sql.window import Window
+    window_spec = Window.partitionBy("user_id").orderBy("valid_from")
+
+    gaps = df.withColumn("prev_valid_to",
+                        lag("valid_to").over(window_spec)) \
+            .filter(col("prev_valid_to").isNotNull() &
+                   (col("valid_from") != col("prev_valid_to")))
+
+    assert gaps.count() == 0, \
+        f"Found {gaps.count()} gaps in SCD history"
+
+def test_idempotency(spark, test_data_path):
+    """
+    Test pipeline idempotency (running twice produces same result)
+    """
+    from pipelines import bronze_to_silver
+
+    # Run pipeline first time
+    bronze_to_silver(
+        bronze_path=f"{test_data_path}/bronze/",
+        silver_path=f"{test_data_path}/silver_run1/"
+    )
+    df1 = spark.read.format("delta").load(f"{test_data_path}/silver_run1/")
+
+    # Run pipeline second time (same input)
+    bronze_to_silver(
+        bronze_path=f"{test_data_path}/bronze/",
+        silver_path=f"{test_data_path}/silver_run2/"
+    )
+    df2 = spark.read.format("delta").load(f"{test_data_path}/silver_run2/")
+
+    # Results must be identical
+    assert df1.count() == df2.count(), "Row count differs between runs"
+
+    # Compare content (order-independent)
+    diff1 = df1.subtract(df2)
+    diff2 = df2.subtract(df1)
+
+    assert diff1.count() == 0 and diff2.count() == 0, \
+        "Pipeline is not idempotent - outputs differ"
+
+# Property-based testing with Hypothesis
+from hypothesis import given, strategies as st
+import hypothesis.extra.pandas as pdst
+
+@given(pdst.data_frames([
+    pdst.column("user_id", elements=st.integers(min_value=1, max_value=1000)),
+    pdst.column("amount", elements=st.floats(min_value=0.01, max_value=10000)),
+]))
+def test_aggregation_properties(input_df):
+    """
+    Property-based test: aggregation must satisfy mathematical properties
+    """
+    spark_df = spark.createDataFrame(input_df)
+
+    # Transform
+    result = spark_df.groupBy("user_id").agg(sum("amount").alias("total"))
+
+    # Property 1: No negative totals (input amounts are all positive)
+    negatives = result.filter(col("total") < 0)
+    assert negatives.count() == 0
+
+    # Property 2: Sum of totals equals sum of inputs
+    input_sum = input_df["amount"].sum()
+    output_sum = result.selectExpr("sum(total) as total").collect()[0]["total"]
+    assert abs(input_sum - output_sum) < 0.01  # Floating point tolerance
+```
+
+**Testing Best Practices**:
+
+1. **Test Pyramid**: Many unit tests (fast, isolated), fewer integration tests, minimal end-to-end tests
+2. **Test Data Management**: Use fixed seeds for sampling, version test datasets, separate test/prod data lakes
+3. **Continuous Testing**: Run tests on every commit (unit), every deployment (integration), daily (data quality)
+4. **Test Coverage**: Aim for 80%+ coverage of transformation logic, 100% coverage of critical paths (money, PII)
+5. **Performance Testing**: Benchmark queries, test with production-scale data (sampled), monitor regression
 
 ---
 
@@ -8656,10 +9359,13 @@ schema_evolution:
 
 ```python
 def migrate_parquet_to_delta(parquet_path, delta_path, partition_columns=None):
+    """
+    Zero-downtime migration from Parquet to Delta Lake
+    """
     # Read Parquet data
     parquet_df = spark.read.parquet(parquet_path)
 
-    # Write as Delta
+    # Write as Delta with same partition scheme
     writer = parquet_df.write.format("delta").mode("overwrite")
     if partition_columns:
         writer = writer.partitionBy(*partition_columns)
@@ -8669,10 +9375,181 @@ def migrate_parquet_to_delta(parquet_path, delta_path, partition_columns=None):
     delta_table = DeltaTable.forPath(spark, delta_path)
     delta_table.optimize().executeCompaction()
 
-    # Validation
+    # Validation: row count match
     delta_df = spark.read.format("delta").load(delta_path)
-    assert parquet_df.count() == delta_df.count()
+    assert parquet_df.count() == delta_df.count(), "Row count mismatch"
+
+    # Validation: schema compatibility
+    assert parquet_df.schema == delta_df.schema, "Schema mismatch"
+
+    print(f"Migration complete: {parquet_df.count()} rows migrated")
+    print(f"Delta table location: {delta_path}")
 ```
+
+**Migration Strategy (Zero Downtime)**:
+
+```python
+# Phase 1: Dual-write period (7 days)
+# Write to both Parquet (existing) and Delta (new)
+def write_dual_format(df, base_path):
+    df.write.mode("append").parquet(f"{base_path}/parquet/")
+    df.write.mode("append").format("delta").save(f"{base_path}/delta/")
+
+# Phase 2: Validation period (3 days)
+# Compare outputs, monitor Delta performance
+def validate_migration(parquet_path, delta_path):
+    parquet_count = spark.read.parquet(parquet_path).count()
+    delta_count = spark.read.format("delta").load(delta_path).count()
+    assert abs(parquet_count - delta_count) < 100, "Counts diverged"
+
+# Phase 3: Reader migration (3 days)
+# Switch readers from Parquet to Delta incrementally
+# Monitor query performance
+
+# Phase 4: Deprecation (7 days)
+# Stop writing to Parquet, keep as backup
+# Archive Parquet after validation period
+
+# Phase 5: Cleanup (after 30 days)
+# Delete Parquet files if Delta proven stable
+```
+
+### Pipeline Versioning and Rollback
+
+```python
+# Version pipelines for safe evolution
+class PipelineVersion:
+    def __init__(self, version, transform_func):
+        self.version = version
+        self.transform_func = transform_func
+
+    def process(self, df):
+        return self.transform_func(df)
+
+# Define versioned transformations
+def transform_v1(df):
+    """Original transformation logic"""
+    return df.withColumn("total", col("price") * col("quantity"))
+
+def transform_v2(df):
+    """Updated with tax calculation"""
+    return df.withColumn("total",
+                        (col("price") * col("quantity")) * 1.08)  # 8% tax
+
+# Version registry
+PIPELINE_VERSIONS = {
+    "v1": PipelineVersion("v1", transform_v1),
+    "v2": PipelineVersion("v2", transform_v2),
+}
+
+# Process with versioning
+def process_with_version(df, version="v2"):
+    """
+    Process data with specific pipeline version
+    Enables A/B testing and gradual rollout
+    """
+    pipeline = PIPELINE_VERSIONS[version]
+    result_df = pipeline.process(df)
+
+    # Tag output with version
+    result_df = result_df.withColumn("pipeline_version", lit(version))
+    return result_df
+
+# Gradual rollout: Route 10% traffic to v2, 90% to v1
+def gradual_rollout(df, new_version="v2", rollout_pct=0.10):
+    """
+    Canary deployment for data pipelines
+    """
+    # Split traffic
+    df_with_split = df.withColumn("rand", rand(seed=42))
+
+    df_v1 = df_with_split.filter(col("rand") >= rollout_pct)
+    df_v2 = df_with_split.filter(col("rand") < rollout_pct)
+
+    # Process with different versions
+    result_v1 = process_with_version(df_v1.drop("rand"), "v1")
+    result_v2 = process_with_version(df_v2.drop("rand"), new_version)
+
+    # Combine results
+    return result_v1.union(result_v2)
+
+# Rollback mechanism
+def rollback_to_version(table_path, target_version, target_timestamp=None):
+    """
+    Rollback Delta table to previous version
+    """
+    delta_table = DeltaTable.forPath(spark, table_path)
+
+    if target_timestamp:
+        # Time travel to specific timestamp
+        return spark.read.format("delta") \
+            .option("timestampAsOf", target_timestamp) \
+            .load(table_path)
+    else:
+        # Find last version with target pipeline version
+        history = delta_table.history()
+        target_row = history.filter(
+            col("operationMetrics.pipeline_version") == target_version
+        ).first()
+
+        version = target_row["version"]
+        return spark.read.format("delta") \
+            .option("versionAsOf", version) \
+            .load(table_path)
+```
+
+### Backfilling Historical Data
+
+```python
+def backfill_with_new_logic(source_path, output_path, start_date, end_date):
+    """
+    Reprocess historical data with updated transformation logic
+    """
+    from datetime import datetime, timedelta
+
+    current_date = start_date
+    while current_date <= end_date:
+        date_str = current_date.strftime("%Y-%m-%d")
+
+        # Read historical data
+        historical_df = spark.read.format("delta") \
+            .option("timestampAsOf", date_str) \
+            .load(source_path)
+
+        # Apply new transformation
+        transformed_df = transform_v2(historical_df)
+
+        # Write with date partition
+        transformed_df.write \
+            .mode("overwrite") \
+            .format("delta") \
+            .option("replaceWhere", f"date = '{date_str}'") \
+            .save(output_path)
+
+        print(f"Backfilled {date_str}: {transformed_df.count()} rows")
+
+        current_date += timedelta(days=1)
+
+# Example: Backfill last 90 days
+from datetime import datetime, timedelta
+end_date = datetime.now()
+start_date = end_date - timedelta(days=90)
+
+backfill_with_new_logic(
+    source_path="s3://lake/silver/events/",
+    output_path="s3://lake/gold/metrics/",
+    start_date=start_date,
+    end_date=end_date
+)
+```
+
+**Evolution Best Practices**:
+
+1. **Schema Changes**: Add optional fields with defaults, never remove fields without deprecation period
+2. **Format Migrations**: Use dual-write period for validation, keep old format as backup for 30+ days
+3. **Logic Changes**: Version transformations, use A/B testing (canary deployments) for validation
+4. **Backfilling**: Process historical data incrementally (daily batches), validate results before overwriting
+5. **Rollback Planning**: Always have rollback plan (time travel, version pinning), test rollback procedures
 
 ---
 
@@ -8685,27 +9562,45 @@ This chapter synthesized patterns from Parts 1-3 into production guidance:
 - CDC + dimensional modeling (outbox pattern + SCD Type 2 + lineage)
 - Cost-optimized batch (spot instances + tiering + sampling)
 
-**12.2 Decision Frameworks**: Systematic pattern selection
-- Latency → Processing model (batch vs. streaming)
-- Change tracking → CDC patterns
-- Reliability → Fault tolerance
-- Cost → Optimization strategies
+**12.2 Decision Frameworks**: Systematic pattern selection with 4 decision trees
+- Latency requirements → Processing model (batch vs. streaming vs. micro-batch)
+- Change tracking needs → CDC patterns (outbox, log-based, snapshot)
+- Reliability requirements → Fault tolerance (exactly-once, DLQ, retries)
+- Cost vs. performance → Optimization strategies (spot, tiering, caching)
 
-**12.3 Anti-Patterns**: Detection and remediation for 8 anti-patterns
+**12.3 Anti-Patterns**: Detection and remediation for 13 anti-patterns including:
+- Critical: dual-write, global-mutable-table, unbounded-state, hardcoded-credentials
+- High: no-dlq, silent-drift, missing-compaction, schema-on-read-abuse
+- Medium: single-giant-silver, schema-on-write-everywhere, singleton-bronze
+- Includes automated detection code examples
 
-**12.4 Testing**: Unit, integration, and data quality testing
+**12.4 Testing**: Comprehensive testing strategies
+- Unit testing (transformation logic with PySpark)
+- Integration testing (end-to-end pipeline validation)
+- Data quality testing (schema, freshness, referential integrity, SCD Type 2)
+- Idempotency testing (verify rerun safety)
+- Property-based testing (invariants with Hypothesis)
 
-**12.5 Monitoring**: Metrics, alerts, and dashboards for production
+**12.5 Monitoring**: Production observability
+- Metrics by category (ingestion, processing, data quality, cost)
+- Prometheus alert configuration with thresholds
+- Key indicators: lag, throughput, DLQ rate, freshness, null rates
 
-**12.6 Evolution**: Schema evolution, format migration, pipeline versioning
+**12.6 Evolution**: Safe evolution strategies
+- Schema evolution (backward compatibility rules)
+- Format migration (Parquet → Delta with zero downtime)
+- Pipeline versioning (canary deployments, gradual rollout)
+- Backfilling (historical data reprocessing)
+- Rollback mechanisms (time travel, version pinning)
 
 **Key Takeaways**:
-1. Combine patterns thoughtfully for production systems
-2. Use decision trees to select appropriate patterns
-3. Avoid and remediate anti-patterns proactively
-4. Test comprehensively at all levels
-5. Monitor everything with metrics and alerts
-6. Evolve safely with backward-compatible changes
+1. **Pattern Orchestration**: Production systems combine 5-10 patterns thoughtfully (e.g., streaming + watermarking + exactly-once + DLQ + medallion)
+2. **Decision Frameworks**: Use systematic decision trees based on latency, reliability, and cost requirements rather than technology hype
+3. **Anti-Pattern Vigilance**: Proactively detect and remediate anti-patterns using automated scanning (13 common anti-patterns covered)
+4. **Testing Pyramid**: Comprehensive testing at all levels (unit → integration → data quality) with 80%+ coverage goal
+5. **Operational Excellence**: Monitor everything (lag, throughput, quality, cost) with actionable alerts and dashboards
+6. **Safe Evolution**: Evolve pipelines safely using versioning, dual-write periods, canary deployments, and rollback mechanisms
+7. **Real-World Complexity**: Production systems require balancing trade-offs (latency vs. cost, reliability vs. complexity, flexibility vs. governance)
 
 ---
 
