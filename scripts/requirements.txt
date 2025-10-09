@@ -1,0 +1,15 @@
+# PDF Generation Requirements
+# Install with: pip install -r requirements.txt
+
+# Markdown processing
+markdown>=3.5.1
+pymdown-extensions>=10.5
+
+# YAML processing for frontmatter
+pyyaml>=6.0.1
+
+# Text processing
+regex>=2023.10.3
+
+# LaTeX/PDF utilities
+pypandoc>=1.12
