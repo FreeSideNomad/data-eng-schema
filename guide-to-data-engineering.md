@@ -2240,3 +2240,1809 @@ def create_order(order):
 ## Chapter 5: Transformation Patterns
 
 Transformation is where raw data becomes valuable analytical assets. This stage refines bronze data into clean silver tables and curated gold datasets, implementing business logic, joins, aggregations, and dimensional modeling. The patterns in this chapter enable scalable, maintainable transformations.
+
+### 5.1 Map and Filter: Foundation Transformations
+
+**Intent**: Apply row-level transformations (map) and row-level filtering (filter) to clean, enrich, and reduce datasets before expensive operations like joins or aggregations.
+
+**Problem**: Raw data contains noise, missing values, incorrect formats, and unnecessary records. Downstream processing becomes expensive when operating on unfiltered, uncleaned data. How do we efficiently clean and transform data at scale?
+
+**Solution**: Apply stateless, parallelizable map and filter operations early in the pipeline to reduce data volume and improve quality before complex transformations.
+
+**Map Operations** transform each row independently:
+
+```python
+from pyspark.sql import functions as F
+
+# Bronze to Silver: Data cleansing and enrichment
+bronze_events = spark.read.table("bronze.raw_events")
+
+silver_events = bronze_events \
+    .withColumn("event_timestamp", F.to_timestamp("event_time", "yyyy-MM-dd HH:mm:ss")) \
+    .withColumn("user_id", F.regexp_extract("raw_user", r"user_(\d+)", 1).cast("int")) \
+    .withColumn("amount_usd", F.col("amount") * F.col("exchange_rate")) \
+    .withColumn("is_valid", F.when(
+        (F.col("amount") > 0) & (F.col("user_id").isNotNull()),
+        True
+    ).otherwise(False)) \
+    .withColumn("processed_at", F.current_timestamp())
+
+# Write to Silver
+silver_events.write.mode("append").saveAsTable("silver.events")
+```
+
+**Filter Operations** remove unwanted rows:
+
+```python
+# Filter invalid records early
+valid_events = silver_events \
+    .filter(F.col("is_valid") == True) \
+    .filter(F.col("event_timestamp").isNotNull()) \
+    .filter(F.col("amount_usd") > 0)
+
+# Partition-level filtering (pushdown optimization)
+recent_events = valid_events \
+    .filter(F.col("date") >= "2025-01-01")  # Prune old partitions
+```
+
+**Consequences**:
+- **Benefits**: Reduces data volume by 30-70% before expensive joins/aggregations; improves query performance; validates data quality early; parallelizes trivially across cluster
+- **Drawbacks**: Stateless operations only; no cross-row logic; may require multiple passes for complex transformations
+
+**Known Uses**:
+- E-commerce pipeline filtering bot traffic and invalid transactions: Reduced downstream processing cost by 60% by removing 40% of raw events.
+- IoT sensor data cleaning: Map operations normalized sensor readings and filtered out-of-range values, reducing storage by 50%.
+
+---
+
+### 5.2 Join Patterns: Combining Datasets at Scale
+
+**Intent**: Efficiently combine large datasets using different join strategies optimized for data size, cardinality, and cluster resources.
+
+#### 5.2.1 Broadcast Join
+
+**Problem**: Joining a large table (billions of rows) with a small dimension table (thousands to millions of rows) requires shuffling massive amounts of data across the network, which is slow and expensive.
+
+**Solution**: Broadcast the smaller table to all executor nodes, eliminating shuffle for the large table. Each partition of the large table joins locally with the in-memory copy of the small table.
+
+```python
+from pyspark.sql import functions as F
+
+# Large fact table: 10 billion transactions
+transactions = spark.read.table("silver.transactions")  # 500 GB
+
+# Small dimension table: 10,000 products
+products = spark.read.table("gold.products")  # 5 MB
+
+# Broadcast join (Spark auto-detects if small table < 10 MB)
+enriched_transactions = transactions.join(
+    F.broadcast(products),
+    transactions.product_id == products.product_id,
+    "left"
+).select(
+    transactions["*"],
+    products["product_name"],
+    products["category"],
+    products["brand"]
+)
+```
+
+**When to Use**:
+- Small table < 100 MB (ideally < 10 MB)
+- Large table too big to shuffle (> 100 GB)
+- High join selectivity (most rows match)
+
+**Consequences**:
+- **Benefits**: No shuffle for large table; 10-100x faster than shuffle join; predictable performance
+- **Drawbacks**: Requires small table fit in executor memory; broadcasts to all nodes (network cost for small table); OOM errors if small table misjudged
+
+**Known Uses**: Enriching clickstream events (10B rows) with user profiles (1M rows) reduced join time from 45 minutes to 3 minutes.
+
+#### 5.2.2 Bucketed Join
+
+**Problem**: Joining two large tables (both billions of rows) with shuffle join requires expensive full data redistribution across the network, often causing spills to disk and long execution times.
+
+**Solution**: Pre-bucket both tables on the join key with the same number of buckets and bucketing algorithm. Spark co-locates matching buckets on the same executors, eliminating shuffle at query time.
+
+```python
+# Create bucketed tables (one-time setup)
+transactions.write \
+    .bucketBy(200, "user_id") \
+    .sortBy("transaction_date") \
+    .mode("overwrite") \
+    .saveAsTable("silver.transactions_bucketed")
+
+user_profiles.write \
+    .bucketBy(200, "user_id") \
+    .sortBy("user_id") \
+    .mode("overwrite") \
+    .saveAsTable("silver.user_profiles_bucketed")
+
+# Query with bucket join (NO SHUFFLE!)
+result = spark.read.table("silver.transactions_bucketed") \
+    .join(
+        spark.read.table("silver.user_profiles_bucketed"),
+        "user_id",
+        "inner"
+    )
+
+# Spark recognizes co-located buckets and skips shuffle
+```
+
+**When to Use**:
+- Both tables are large (> 10 GB each)
+- Join performed repeatedly (benefit amortizes bucketing cost)
+- Stable join key (user_id, product_id, etc.)
+- Cluster has sufficient memory to avoid shuffle spills
+
+**Consequences**:
+- **Benefits**: Eliminates shuffle for repeated joins; 3-10x faster than shuffle join; reduces network traffic; predictable performance
+- **Drawbacks**: Upfront cost to bucket tables; requires re-bucketing if join key changes; storage overhead (sorted buckets); number of buckets must match
+
+**Known Uses**: Data warehouse joining daily sales (5B rows) with customer dimensions (500M rows) daily: Bucketing reduced join time from 2 hours to 20 minutes.
+
+#### 5.2.3 Temporal Joins (Point-in-Time Correct Joins)
+
+**Problem**: Joining event data with slowly changing dimensions (SCDs) requires matching each event to the dimension value that was valid at the event's timestamp, not the current value. Naive joins produce incorrect historical analysis.
+
+**Solution**: Implement range-based joins that match events to dimension records valid during the event's time window.
+
+```python
+from pyspark.sql import functions as F
+
+# Events with timestamps
+events = spark.read.table("silver.transactions") \
+    .select("transaction_id", "user_id", "transaction_timestamp", "amount")
+
+# SCD Type 2: User profiles with validity periods
+user_profiles = spark.read.table("gold.user_profiles_scd2") \
+    .select("user_id", "segment", "valid_from", "valid_to")
+
+# Point-in-time correct join
+pit_correct = events.join(
+    user_profiles,
+    (events.user_id == user_profiles.user_id) &
+    (events.transaction_timestamp >= user_profiles.valid_from) &
+    (events.transaction_timestamp < F.coalesce(user_profiles.valid_to, F.lit("2999-12-31"))),
+    "left"
+).select(
+    events["*"],
+    user_profiles["segment"].alias("user_segment_at_transaction_time")
+)
+```
+
+**Optimized Implementation with Window Functions**:
+
+```python
+from pyspark.sql.window import Window
+
+# Alternative: ASOF join using window functions
+windowed_profiles = user_profiles.withColumn(
+    "rank",
+    F.row_number().over(
+        Window.partitionBy("user_id")
+        .orderBy(F.desc("valid_from"))
+    )
+).filter(F.col("rank") == 1)  # Current profile
+
+asof_join = events.join(
+    windowed_profiles,
+    events.user_id == windowed_profiles.user_id,
+    "left"
+)
+```
+
+**Consequences**:
+- **Benefits**: Historically accurate analytics; supports SCD Type 2 analysis; enables audit and compliance reporting
+- **Drawbacks**: Range joins are expensive (no hash-based optimization); requires SCD maintenance; complex query logic; performance degrades with many SCD versions
+
+**Known Uses**: Financial regulatory reporting requiring point-in-time customer risk segments: Temporal joins ensured accurate historical compliance reporting for 5-year audit window.
+
+---
+
+### 5.3 Windowed Aggregation
+
+**Intent**: Compute aggregations over time-based or session-based windows in streaming or batch workloads, enabling real-time analytics and event-driven metrics.
+
+**Problem**: Streaming data arrives continuously, but business metrics require aggregations over fixed time intervals (hourly revenue, 5-minute page views) or sessions (user session duration). How do we compute these aggregations efficiently on unbounded streams?
+
+**Solution**: Apply tumbling, sliding, or session windows to group events into finite windows, then compute aggregations within each window.
+
+**Tumbling Windows** (non-overlapping, fixed-size):
+
+```python
+from pyspark.sql import functions as F
+from pyspark.sql.functions import window
+
+events = spark.readStream \
+    .format("kafka") \
+    .option("kafka.bootstrap.servers", "kafka:9092") \
+    .option("subscribe", "clickstream") \
+    .load() \
+    .selectExpr("CAST(value AS STRING) as json") \
+    .select(F.from_json(F.col("json"), schema).alias("data")) \
+    .select("data.*")
+
+# 5-minute tumbling windows
+tumbling_agg = events \
+    .withWatermark("event_timestamp", "10 minutes") \
+    .groupBy(
+        window(F.col("event_timestamp"), "5 minutes"),
+        F.col("page_url")
+    ) \
+    .agg(
+        F.count("*").alias("page_views"),
+        F.countDistinct("user_id").alias("unique_visitors")
+    ) \
+    .select(
+        F.col("window.start").alias("window_start"),
+        F.col("window.end").alias("window_end"),
+        "page_url",
+        "page_views",
+        "unique_visitors"
+    )
+
+tumbling_agg.writeStream \
+    .format("delta") \
+    .option("checkpointLocation", "s3://checkpoints/page_views/") \
+    .outputMode("append") \
+    .toTable("gold.page_views_5min")
+```
+
+**Sliding Windows** (overlapping windows):
+
+```python
+# 10-minute windows sliding every 5 minutes (overlaps)
+sliding_agg = events \
+    .withWatermark("event_timestamp", "15 minutes") \
+    .groupBy(
+        window(F.col("event_timestamp"), "10 minutes", "5 minutes"),
+        F.col("product_id")
+    ) \
+    .agg(
+        F.sum("amount").alias("revenue"),
+        F.count("*").alias("purchase_count")
+    )
+```
+
+**Session Windows** (gap-based):
+
+```python
+# Session: Events grouped until 30-minute inactivity gap
+from pyspark.sql.functions import session_window
+
+session_agg = events \
+    .withWatermark("event_timestamp", "1 hour") \
+    .groupBy(
+        session_window(F.col("event_timestamp"), "30 minutes"),
+        F.col("user_id")
+    ) \
+    .agg(
+        F.count("*").alias("events_in_session"),
+        F.sum("duration_seconds").alias("total_session_duration")
+    )
+```
+
+**Consequences**:
+- **Benefits**: Real-time metrics on streaming data; handles late-arriving events with watermarks; aggregates unbounded streams into bounded windows; efficient incremental updates
+- **Drawbacks**: Watermark tuning required to balance latency vs. completeness; sliding windows duplicate events (storage/compute overhead); session windows variable-size (harder to optimize)
+
+**Known Uses**:
+- Real-time dashboard aggregating IoT sensor readings into 1-minute windows: Processed 5M events/sec with <10s latency.
+- User session analytics with 30-minute gap windows: Identified user engagement patterns across 100M daily sessions.
+
+---
+
+### 5.4 Slowly Changing Dimensions (SCDs)
+
+**Intent**: Track historical changes to dimension attributes over time, supporting point-in-time analysis, trend tracking, and compliance reporting.
+
+**Problem**: Dimension data changes over time (customer addresses, product prices, employee departments), but we need to query historical state and analyze trends. How do we preserve history without overwriting current values?
+
+#### 5.4.1 SCD Type 1: Overwrite (No History)
+
+**Strategy**: Overwrite old values with new values. No history preserved.
+
+```python
+# Incoming customer updates
+new_customers = spark.read.format("delta").load("s3://bronze/customer_updates/")
+
+# Merge: Update existing, insert new
+from delta.tables import DeltaTable
+
+target = DeltaTable.forPath(spark, "s3://gold/dim_customers/")
+
+target.alias("target").merge(
+    new_customers.alias("source"),
+    "target.customer_id = source.customer_id"
+).whenMatchedUpdate(set={
+    "email": "source.email",
+    "address": "source.address",
+    "phone": "source.phone",
+    "updated_at": "source.updated_at"
+}).whenNotMatchedInsertAll().execute()
+```
+
+**Use When**: History not needed (email corrections, typo fixes); simplest implementation; current state sufficient for analysis.
+
+**Consequences**: Lost historical context; cannot reconstruct past states; smallest storage footprint.
+
+#### 5.4.2 SCD Type 2: Add New Row (Full History)
+
+**Strategy**: Insert a new row for each change, with validity timestamps to track when each version was active. Most common pattern for analytical warehouses.
+
+```python
+from pyspark.sql import functions as F
+
+# Incoming customer changes
+new_customers = spark.read.table("bronze.customer_updates")
+
+# Existing SCD Type 2 table
+existing_customers = spark.read.table("gold.dim_customers_scd2")
+
+# Find changed records
+changes = new_customers.alias("new").join(
+    existing_customers.alias("old").filter(F.col("is_current") == True),
+    "customer_id",
+    "inner"
+).filter(
+    (F.col("new.segment") != F.col("old.segment")) |
+    (F.col("new.tier") != F.col("old.tier"))
+).select("new.*")
+
+# Close out old records
+updates = changes.select(
+    F.col("customer_id"),
+    F.lit(False).alias("is_current"),
+    F.current_timestamp().alias("valid_to")
+)
+
+target = DeltaTable.forPath(spark, "s3://gold/dim_customers_scd2/")
+
+# Update old records to close them
+target.alias("target").merge(
+    updates.alias("updates"),
+    "target.customer_id = updates.customer_id AND target.is_current = true"
+).whenMatchedUpdate(set={
+    "is_current": "updates.is_current",
+    "valid_to": "updates.valid_to"
+}).execute()
+
+# Insert new records
+new_records = changes.select(
+    F.col("customer_id"),
+    F.col("segment"),
+    F.col("tier"),
+    F.current_timestamp().alias("valid_from"),
+    F.lit(None).cast("timestamp").alias("valid_to"),
+    F.lit(True).alias("is_current")
+)
+
+new_records.write.format("delta").mode("append").save("s3://gold/dim_customers_scd2/")
+```
+
+**Use When**: Full history required for compliance, trend analysis, or point-in-time reporting; changes infrequent relative to dimension size.
+
+**Consequences**: Complete history preserved; supports temporal joins; storage grows with change frequency; queries must filter `is_current = true` for latest.
+
+#### 5.4.3 SCD Type 6: Hybrid (Current + Historical)
+
+**Strategy**: Combine Type 1 (current value columns) + Type 2 (historical rows) for fast current-state queries while preserving history.
+
+```python
+# Schema combines current and historical attributes
+scd6_schema = StructType([
+    StructField("customer_id", IntegerType()),
+    StructField("segment_current", StringType()),      # Type 1: Current value
+    StructField("segment_historical", StringType()),   # Type 2: Historical value
+    StructField("tier_current", StringType()),
+    StructField("tier_historical", StringType()),
+    StructField("valid_from", TimestampType()),
+    StructField("valid_to", TimestampType()),
+    StructField("is_current", BooleanType())
+])
+
+# On update: Insert new row with historical values + update all rows with new current values
+target.alias("target").merge(
+    changes.alias("source"),
+    "target.customer_id = source.customer_id"
+).whenMatchedUpdate(set={
+    "segment_current": "source.segment",  # Update current value on ALL rows
+    "tier_current": "source.tier"
+}).execute()
+
+# Insert new historical row
+new_historical = changes.select(
+    "customer_id",
+    F.col("segment").alias("segment_current"),
+    F.col("segment").alias("segment_historical"),
+    F.col("tier").alias("tier_current"),
+    F.col("tier").alias("tier_historical"),
+    F.current_timestamp().alias("valid_from"),
+    F.lit(None).cast("timestamp").alias("valid_to"),
+    F.lit(True).alias("is_current")
+)
+
+new_historical.write.format("delta").mode("append").save("s3://gold/dim_customers_scd6/")
+```
+
+**Use When**: Frequent queries need current values; occasional queries need historical analysis; balance performance and completeness.
+
+**Consequences**: Fast current-state queries (no `is_current` filter needed); full history available; higher storage cost; update complexity.
+
+---
+
+### 5.5 Merge/Upsert Operations
+
+**Intent**: Incrementally update target tables by merging source data, inserting new records, updating changed records, and optionally deleting obsolete records.
+
+**Problem**: Batch rewriting entire tables is inefficient for incremental updates. How do we apply only changed data while maintaining transactional consistency?
+
+**Solution**: Use Delta Lake/Iceberg/Hudi MERGE operations to atomically apply inserts, updates, and deletes in a single transaction.
+
+```python
+from delta.tables import DeltaTable
+from pyspark.sql import functions as F
+
+# Source: Daily customer updates from CRM
+source_updates = spark.read.table("bronze.crm_customer_updates") \
+    .filter(F.col("update_date") == F.current_date())
+
+# Target: Gold customer dimension
+target = DeltaTable.forPath(spark, "s3://gold/dim_customers/")
+
+# Merge: Update matched, insert unmatched, optionally delete
+target.alias("target").merge(
+    source_updates.alias("source"),
+    "target.customer_id = source.customer_id"
+).whenMatchedUpdate(
+    condition="source.is_deleted = false",
+    set={
+        "customer_name": "source.customer_name",
+        "email": "source.email",
+        "segment": "source.segment",
+        "updated_at": "source.updated_at"
+    }
+).whenMatchedDelete(
+    condition="source.is_deleted = true"
+).whenNotMatchedInsert(
+    condition="source.is_deleted = false",
+    values={
+        "customer_id": "source.customer_id",
+        "customer_name": "source.customer_name",
+        "email": "source.email",
+        "segment": "source.segment",
+        "created_at": "source.created_at",
+        "updated_at": "source.updated_at"
+    }
+).execute()
+```
+
+**Idempotent Upserts with Deduplication**:
+
+```python
+# Deduplicate source before merge
+deduplicated_source = source_updates \
+    .withColumn("row_num", F.row_number().over(
+        Window.partitionBy("customer_id").orderBy(F.desc("updated_at"))
+    )) \
+    .filter(F.col("row_num") == 1) \
+    .drop("row_num")
+
+# Merge deduplicated source
+target.alias("target").merge(
+    deduplicated_source.alias("source"),
+    "target.customer_id = source.customer_id"
+).whenMatchedUpdate(
+    condition="source.updated_at > target.updated_at",  # Only if newer
+    set={"email": "source.email", "updated_at": "source.updated_at"}
+).whenNotMatchedInsertAll().execute()
+```
+
+**Consequences**:
+- **Benefits**: Efficient incremental updates (only changed data); ACID transactions; supports deletes; idempotent (safe to retry)
+- **Drawbacks**: Requires lakehouse format (Delta, Iceberg, Hudi); merge performance degrades with large updates; requires merge key (no upsert on unkeyed data)
+
+**Known Uses**: E-commerce product catalog upserts: Merging 100K daily product updates into 10M catalog took 3 minutes vs. 45 minutes full rewrite.
+
+---
+
+### 5.6 Change Data Joins
+
+**Intent**: Join streaming CDC events with current dimension snapshots or historical states, enriching change events with contextual attributes.
+
+**Problem**: CDC events contain only changed columns (before/after), but downstream analytics needs full context from related dimensions. How do we enrich CDC streams efficiently?
+
+**Solution**: Join CDC events with materialized dimension tables, handling insert/update/delete events differently.
+
+```python
+# CDC stream from Debezium
+cdc_stream = spark.readStream \
+    .format("kafka") \
+    .option("kafka.bootstrap.servers", "kafka:9092") \
+    .option("subscribe", "postgres.public.orders") \
+    .load() \
+    .selectExpr("CAST(value AS STRING) as json") \
+    .select(F.from_json(F.col("json"), cdc_schema).alias("data")) \
+    .select("data.*")
+
+# Dimensions: Customers (batch)
+customers = spark.read.table("gold.dim_customers")
+
+# Enrich CDC events
+enriched_cdc = cdc_stream.join(
+    F.broadcast(customers),
+    cdc_stream.after.customer_id == customers.customer_id,
+    "left"
+).select(
+    F.col("after.*"),  # Changed order data
+    F.col("op").alias("cdc_operation"),  # c=create, u=update, d=delete
+    customers.customer_name,
+    customers.customer_segment,
+    customers.customer_tier
+)
+
+# Write enriched CDC to Gold
+enriched_cdc.writeStream \
+    .format("delta") \
+    .option("checkpointLocation", "s3://checkpoints/enriched_orders/") \
+    .outputMode("append") \
+    .toTable("gold.orders_enriched")
+```
+
+**Handling Deletes**:
+
+```python
+# For delete events, join on "before" state
+enriched_with_deletes = cdc_stream.join(
+    F.broadcast(customers),
+    F.when(F.col("op") == "d", F.col("before.customer_id"))
+     .otherwise(F.col("after.customer_id")) == customers.customer_id,
+    "left"
+)
+```
+
+**Consequences**:
+- **Benefits**: Enriched CDC events enable dimensional analysis; decouples CDC from dimension lookup overhead; supports real-time analytics
+- **Drawbacks**: Dimension staleness (batch refresh lag); delete events need special handling; broadcast join limited to small dimensions
+
+---
+
+### 5.7 GDPR Erasure and Debug Sampling
+
+#### 5.7.1 GDPR Right-to-Erasure
+
+**Intent**: Permanently remove or anonymize personal data in compliance with GDPR/CCPA right-to-be-forgotten requests, while maintaining data integrity and auditability.
+
+**Problem**: Lakehouse data is immutable (append-only). How do we delete specific user data across billions of rows in Parquet files without rewriting entire tables?
+
+**Solution**: Use Delta Lake MERGE with DELETE or UPDATE to tombstone/anonymize records, leveraging file-level pruning and data skipping.
+
+```python
+from delta.tables import DeltaTable
+
+# GDPR erasure request
+user_to_erase = "user_12345"
+
+# Delete from transactional tables
+transactions = DeltaTable.forPath(spark, "s3://gold/transactions/")
+transactions.delete(f"user_id = '{user_to_erase}'")
+
+# Anonymize in dimensional tables
+customers = DeltaTable.forPath(spark, "s3://gold/dim_customers/")
+customers.update(
+    condition=f"customer_id = '{user_to_erase}'",
+    set={
+        "email": "'redacted@example.com'",
+        "name": "'[REDACTED]'",
+        "phone": "NULL",
+        "address": "NULL",
+        "gdpr_erased_at": "current_timestamp()"
+    }
+)
+
+# Vacuum to physically delete files (after retention period)
+spark.sql(f"""
+    VACUUM gold.transactions RETAIN 0 HOURS
+""")
+```
+
+**Audit Trail**:
+
+```python
+# Log erasure event
+erasure_log = spark.createDataFrame([{
+    "user_id": user_to_erase,
+    "erased_at": datetime.utcnow(),
+    "tables_affected": ["transactions", "dim_customers", "events"],
+    "records_deleted": 15234,
+    "request_id": "gdpr-2025-10-09-001"
+}])
+
+erasure_log.write.format("delta").mode("append").save("s3://audit/gdpr_erasures/")
+```
+
+**Consequences**:
+- **Benefits**: GDPR/CCPA compliant; Delta Lake optimizes deletes (file pruning); vacuum reclaims storage
+- **Drawbacks**: Vacuum requires retention period (default 7 days); large-scale deletions trigger file rewrites; downstream cached views may retain stale data
+
+#### 5.7.2 Debug Sampling
+
+**Intent**: Sample production data for development/debugging environments with reduced volume, preserved data distributions, and privacy protection.
+
+**Problem**: Testing transformations on full production data is slow and expensive. Random sampling may miss edge cases. How do we create representative, privacy-safe debug datasets?
+
+**Solution**: Apply stratified sampling to preserve data distributions while reducing volume by 100-1000x.
+
+```python
+# Stratified sampling: Preserve distribution across key dimensions
+debug_sample = spark.read.table("gold.transactions") \
+    .filter(F.col("date") >= "2025-09-01") \
+    .sampleBy("country", fractions={
+        "US": 0.01,      # 1% of US transactions
+        "UK": 0.05,      # 5% of UK transactions (smaller volume)
+        "DE": 0.05,
+        "FR": 0.05
+    }, seed=42)
+
+# Anonymize PII
+debug_anonymized = debug_sample \
+    .withColumn("user_id", F.expr("md5(user_id)")) \
+    .withColumn("email", F.lit("debug@example.com")) \
+    .drop("credit_card", "ssn")
+
+# Write to dev environment
+debug_anonymized.write.mode("overwrite").saveAsTable("dev.transactions_sample")
+```
+
+**Deterministic Sampling for Reproducibility**:
+
+```python
+# Use hash-based sampling for reproducibility
+reproducible_sample = spark.read.table("gold.transactions") \
+    .filter("abs(hash(transaction_id)) % 100 < 1")  # Exactly 1%
+```
+
+**Consequences**:
+- **Benefits**: Fast development iterations; reduced compute costs; privacy-safe (PII removed); reproducible with seed
+- **Drawbacks**: May miss rare edge cases; sampling bias if stratification wrong; anonymization may break referential integrity
+
+---
+
+### 5.8 Summary: Transformation Best Practices
+
+1. **Apply map/filter early** to reduce data volume before expensive operations
+2. **Choose join strategy based on table sizes**: Broadcast (<100 MB), bucketed (both large), shuffle (fallback)
+3. **Use temporal joins for SCD analysis** to ensure point-in-time correctness
+4. **Window aggregations require watermarks** to handle late data and bound state
+5. **Select SCD type based on history needs**: Type 1 (no history), Type 2 (full history), Type 6 (hybrid)
+6. **Merge/upsert incrementally** instead of full rewrites for efficiency
+7. **Enrich CDC streams with dimension joins** for contextual analytics
+8. **GDPR erasure requires vacuum** to physically delete data
+9. **Stratified sampling preserves distributions** for representative debug datasets
+
+These transformation patterns form the core of the Silver→Gold refinement process, turning cleaned data into curated, analytics-ready datasets.
+
+---
+
+## Chapter 6: Storage Patterns
+
+Storage optimization ensures query performance, cost efficiency, and operational excellence in lakehouse architectures. Modern table formats (Delta Lake, Apache Iceberg, Apache Hudi) provide ACID transactions, time travel, and schema evolution, but require active maintenance to sustain performance. This chapter covers essential storage patterns that maintain table health at scale.
+
+### 6.1 Lakehouse Format Maintenance
+
+**Intent**: Maintain optimal performance and storage efficiency through periodic OPTIMIZE, VACUUM, and compaction operations on lakehouse tables.
+
+**Problem**: Delta Lake, Iceberg, and Hudi tables accumulate small files from streaming writes and transaction logs from updates. Without maintenance, query performance degrades (10-100x slower), storage costs explode, and metadata overhead increases dramatically. How do we automate maintenance operations to sustain production-grade performance?
+
+**Solution**: Implement scheduled maintenance jobs that consolidate small files (OPTIMIZE/compaction), remove obsolete data file versions (VACUUM), and clean up metadata.
+
+**Delta Lake Maintenance**:
+
+```python
+from pyspark.sql import SparkSession
+from delta.tables import DeltaTable
+
+spark = SparkSession.builder \
+    .appName("delta-maintenance") \
+    .config("spark.databricks.delta.optimizeWrite.enabled", "true") \
+    .config("spark.databricks.delta.autoCompact.enabled", "true") \
+    .getOrCreate()
+
+# OPTIMIZE: Consolidate small files
+spark.sql("""
+    OPTIMIZE events
+    WHERE dt >= current_date() - interval 7 days
+""").show()
+
+# VACUUM: Remove old data file versions
+delta_table = DeltaTable.forPath(spark, "s3://lakehouse/silver/events")
+delta_table.vacuum(168)  # 7 days retention
+
+# Check table health
+detail = spark.sql("DESCRIBE DETAIL events").collect()[0]
+print(f"Files: {detail['numFiles']}, Avg size: {detail['sizeInBytes'] / detail['numFiles'] / (1024**2):.2f} MB")
+```
+
+**Iceberg Maintenance**:
+
+```python
+# Expire old snapshots
+spark.sql("""
+    CALL glue_catalog.system.expire_snapshots(
+        table => 'production.events',
+        older_than => TIMESTAMP '2025-09-01',
+        retain_last => 100
+    )
+""")
+
+# Rewrite small files
+spark.sql("""
+    CALL glue_catalog.system.rewrite_data_files(
+        table => 'production.events',
+        strategy => 'binpack',
+        where => 'event_date >= current_date() - interval 30 days',
+        options => map('target-file-size-bytes', '536870912')
+    )
+""")
+```
+
+**Hudi Compaction**:
+
+```python
+# Hudi clustering with sort columns
+hudi_options = {
+    'hoodie.clustering.async.enabled': 'true',
+    'hoodie.clustering.plan.strategy.sort.columns': 'user_id,timestamp',
+    'hoodie.clustering.plan.strategy.target.file.max.bytes': '1073741824',
+}
+
+df.write.format("hudi") \
+    .options(**hudi_options) \
+    .mode("append") \
+    .save("s3://lakehouse/hudi/user_activity/")
+```
+
+**Consequences**:
+- **Benefits**: 10-100x query speedup; 30-50% storage reduction; fewer files reduce metadata overhead and S3 listing costs; concurrent-safe ACID operations
+- **Drawbacks**: Compute cost for rewriting data; temporary storage spike (2x) during optimization; aggressive vacuum limits time-travel window
+
+**Known Uses**: Real-time analytics platform (1M events/sec) running OPTIMIZE every 4 hours achieved 50x query speedup and 40% storage reduction.
+
+---
+
+### 6.2 Z-Order and Data Clustering
+
+**Intent**: Optimize data layout through multi-dimensional clustering (Z-ordering, Hilbert curves, sort-based clustering) to dramatically improve query performance by colocating related data.
+
+**Problem**: Queries often filter on multiple columns simultaneously (e.g., `WHERE user_id = X AND event_type = Y`). Traditional row-based or column-based layouts don't optimize for multi-dimensional access. How do we organize data layout to enable efficient data skipping for multi-dimensional queries?
+
+**Solution**: Apply Z-ordering (space-filling curves) or sort-based clustering to organize data so that records likely to be queried together are physically colocated, enabling efficient file-level pruning.
+
+**Delta Lake Z-ORDER**:
+
+```python
+# Z-ORDER on high-cardinality columns
+spark.sql("""
+    OPTIMIZE events
+    WHERE dt >= current_date() - interval 7 days
+    ZORDER BY (user_id, event_type, session_id)
+""")
+
+# Verify data skipping effectiveness
+spark.conf.set("spark.databricks.delta.stats.collect", "true")
+
+# Query with explain to see file pruning
+spark.sql("""
+    EXPLAIN COST
+    SELECT COUNT(*)
+    FROM events
+    WHERE user_id = 'user_12345'
+      AND event_type = 'page_view'
+      AND dt >= '2025-10-01'
+""").show(truncate=False)
+```
+
+**When to Use Z-ORDER**:
+- High-cardinality columns (millions of distinct values like `user_id`, `customer_id`)
+- Queries filter on 2-4 columns simultaneously
+- Column appears frequently in WHERE clauses (high selectivity)
+
+**Column Selection Best Practices**:
+
+```yaml
+z_order_columns:
+  ideal_candidates:
+    - user_id: cardinality=10M, selectivity=high
+    - event_type: cardinality=500, selectivity=high
+    - session_id: cardinality=50M, selectivity=medium
+
+  avoid:
+    - timestamp: low cardinality in Z-ORDER (use partitioning instead)
+    - boolean_flags: only 2 values, no benefit
+    - low_selectivity_columns: rarely in WHERE clauses
+```
+
+**Iceberg Sort Order**:
+
+```python
+# Create table with sort order
+spark.sql("""
+    CREATE TABLE glue_catalog.production.orders (
+        order_id STRING,
+        customer_id STRING,
+        order_date DATE,
+        total_amount DECIMAL(10,2)
+    )
+    USING iceberg
+    PARTITIONED BY (days(order_date))
+""")
+
+# Set sort order (applies to future writes)
+spark.sql("""
+    ALTER TABLE glue_catalog.production.orders
+    WRITE ORDERED BY customer_id, order_date DESC
+""")
+
+# Rewrite existing data with sorting
+spark.sql("""
+    CALL glue_catalog.system.rewrite_data_files(
+        table => 'production.orders',
+        strategy => 'sort',
+        sort_order => 'customer_id ASC, order_date DESC',
+        where => 'order_date >= current_date() - interval 30 days'
+    )
+""")
+```
+
+**Consequences**:
+- **Benefits**: 10-100x faster multi-dimensional queries; 80-95% reduction in data scanned; no separate index overhead; works at petabyte scale
+- **Drawbacks**: Write amplification (data rewritten); limited to 2-4 columns (diminishing returns); clustering degrades as new unordered data arrives; wrong column selection provides little benefit
+
+**Known Uses**: Advertising analytics (100B impressions) with Z-ORDER on (user_id, campaign_id, timestamp) achieved 95% data scan reduction and query time improvement from 5 minutes to 15 seconds.
+
+---
+
+### 6.3 Automated Vacuum and Optimize Policies
+
+**Intent**: Establish policy-driven, automated maintenance schedules for hundreds to thousands of lakehouse tables based on workload patterns.
+
+**Problem**: Manual maintenance doesn't scale. Tables have diverse requirements (streaming vs. batch, hot vs. archive, high vs. low query frequency). How do we automatically maintain optimal performance across a diverse table portfolio without manual intervention?
+
+**Solution**: Implement a policy engine that classifies tables by workload characteristics and automatically schedules appropriate maintenance operations.
+
+**Policy Framework**:
+
+```yaml
+table_policies:
+  streaming_hot:
+    classification:
+      write_pattern: streaming
+      update_frequency: high
+      query_frequency: high
+
+    maintenance:
+      optimize:
+        schedule: "0 */6 * * *"  # Every 6 hours
+        strategy: incremental
+        target_partitions: "dt >= current_date() - interval 3 days"
+        z_order_enabled: true
+        z_order_columns: [user_id, event_type]
+
+      vacuum:
+        schedule: "0 3 * * SUN"  # Weekly
+        retention_hours: 168
+
+  batch_regular:
+    classification:
+      write_pattern: batch
+      update_frequency: daily
+
+    maintenance:
+      optimize:
+        schedule: "0 2 * * *"  # Daily at 2 AM
+        trigger_after_writes: true
+
+      vacuum:
+        schedule: "0 4 * * *"
+        retention_hours: 720  # 30 days
+
+  historical_archive:
+    classification:
+      write_pattern: append_only
+      query_frequency: low
+
+    maintenance:
+      optimize:
+        schedule: "0 2 1 * *"  # Monthly
+        strategy: full_table
+
+      vacuum:
+        schedule: "0 3 1 */3 *"  # Quarterly
+        retention_hours: 2160  # 90 days
+```
+
+**Policy Engine Implementation**:
+
+```python
+from dataclasses import dataclass
+from typing import Dict
+
+@dataclass
+class TableMetadata:
+    name: str
+    avg_writes_per_hour: float
+    avg_queries_per_day: float
+    avg_file_size_mb: float
+    days_since_last_write: int
+
+class PolicyEngine:
+    def classify_table(self, table: TableMetadata) -> str:
+        """Auto-classify table based on characteristics"""
+
+        # Streaming hot pattern
+        if table.avg_writes_per_hour > 10 and table.avg_file_size_mb < 64:
+            return 'streaming_hot'
+
+        # Batch regular pattern
+        if table.avg_writes_per_hour >= 1:
+            return 'batch_regular'
+
+        # Archive pattern
+        if table.days_since_last_write > 30 and table.avg_queries_per_day < 1:
+            return 'historical_archive'
+
+        return 'batch_regular'  # Default
+
+# Usage
+table = TableMetadata(
+    name='events.clickstream',
+    avg_writes_per_hour=120,
+    avg_queries_per_day=500,
+    avg_file_size_mb=32,
+    days_since_last_write=0
+)
+
+policy = engine.classify_table(table)  # Returns 'streaming_hot'
+```
+
+**Intelligent Scheduling**:
+
+```yaml
+scheduling:
+  resource_management:
+    max_concurrent_optimizations: 3
+    max_concurrent_vacuums: 2
+
+  conflict_avoidance:
+    avoid_peak_hours: [8-18]  # 8 AM - 6 PM
+    check_cluster_load:
+      max_cpu_percent: 70
+      max_memory_percent: 80
+
+  priority_queue:
+    - priority: critical
+      tables_pattern: "gold.*"
+    - priority: medium
+      tables_pattern: "silver.*"
+    - priority: low
+      tables_pattern: "bronze.*"
+```
+
+**Consequences**:
+- **Benefits**: Automated operations at scale (1000+ tables); consistent performance; cost efficiency (optimized compute spend); compliance (automated retention)
+- **Drawbacks**: Initial setup complexity; over-automation risk (wasted resources); policy drift as table characteristics change
+
+**Known Uses**: E-commerce platform (200+ tables) with 4 policy tiers achieved 90% reduction in manual maintenance effort and 35% storage cost reduction.
+
+---
+
+### 6.4 Time Travel and Versioning
+
+**Intent**: Query historical versions of data, enable point-in-time analysis, audit trails, rollback capabilities, and reproducible analytics through table format versioning.
+
+**Problem**: Compliance requires audit trails (SOX, GDPR). Data quality issues need historical investigation. Machine learning requires reproducible training data. Accidental corruption needs recovery. How do we enable these capabilities without explicit backups?
+
+**Solution**: Leverage Delta Lake/Iceberg/Hudi versioning to maintain snapshot history, expose time-travel interfaces, and provide rollback mechanisms.
+
+**Delta Lake Time Travel**:
+
+```python
+# Query as of version
+df_version = spark.read.format("delta") \
+    .option("versionAsOf", 10) \
+    .load("s3://lakehouse/gold/transactions")
+
+# Query as of timestamp
+df_timestamp = spark.read.format("delta") \
+    .option("timestampAsOf", "2025-10-01 00:00:00") \
+    .load("s3://lakehouse/gold/transactions")
+
+# SQL syntax
+spark.sql("""
+    SELECT COUNT(*), SUM(amount)
+    FROM delta.`s3://lakehouse/gold/transactions`
+    VERSION AS OF 10
+""")
+
+spark.sql("""
+    SELECT COUNT(*), SUM(amount)
+    FROM delta.`s3://lakehouse/gold/transactions`
+    TIMESTAMP AS OF '2025-10-01'
+""")
+
+# View table history
+history = spark.sql("""
+    DESCRIBE HISTORY delta.`s3://lakehouse/gold/transactions`
+""")
+history.select("version", "timestamp", "operation", "operationMetrics").show(20, truncate=False)
+
+# Rollback to previous version
+spark.sql("""
+    RESTORE TABLE delta.`s3://lakehouse/gold/transactions`
+    TO VERSION AS OF 10
+""")
+```
+
+**Change Data Feed (Incremental Queries)**:
+
+```python
+# Enable Change Data Feed
+spark.sql("""
+    ALTER TABLE delta.`s3://lakehouse/gold/transactions`
+    SET TBLPROPERTIES (delta.enableChangeDataFeed = true)
+""")
+
+# Read changes between versions
+changes = spark.read.format("delta") \
+    .option("readChangeData", True) \
+    .option("startingVersion", 5) \
+    .option("endingVersion", 10) \
+    .load("s3://lakehouse/gold/transactions")
+
+changes.groupBy("_change_type").count().show()
+# _change_type: insert, update_preimage, update_postimage, delete
+```
+
+**Iceberg Time Travel**:
+
+```python
+# Query specific snapshot
+df_snapshot = spark.read \
+    .option("snapshot-id", 1234567890) \
+    .table("glue_catalog.production.events")
+
+# Query as of timestamp
+df_timestamp = spark.read \
+    .option("as-of-timestamp", "2025-10-01 00:00:00") \
+    .table("glue_catalog.production.events")
+
+# SQL syntax
+spark.sql("""
+    SELECT COUNT(*)
+    FROM glue_catalog.production.events
+    FOR SYSTEM_VERSION AS OF 1234567890
+""")
+
+# View snapshot history
+spark.sql("""
+    SELECT snapshot_id, committed_at, summary
+    FROM glue_catalog.production.events.snapshots
+    ORDER BY committed_at DESC
+""").show(20, truncate=False)
+
+# Create named snapshot (tag) for ML reproducibility
+spark.sql("""
+    ALTER TABLE glue_catalog.production.events
+    CREATE TAG `model_v1_training` AS OF VERSION 1234567890
+    RETAIN 365 DAYS
+""")
+
+# Query using tag
+df_tag = spark.read \
+    .option("snapshot-id", "model_v1_training") \
+    .table("glue_catalog.production.events")
+
+# Rollback to snapshot
+spark.sql("""
+    CALL glue_catalog.system.set_current_snapshot(
+        table => 'production.events',
+        snapshot_id => 1234567890
+    )
+""")
+```
+
+**Retention Configuration**:
+
+```yaml
+delta_lake:
+  properties:
+    delta.logRetentionDuration: "interval 365 days"  # Transaction log
+    delta.deletedFileRetentionDuration: "interval 30 days"  # Data files
+    delta.enableChangeDataFeed: "true"
+
+iceberg:
+  retention_policy:
+    max_snapshot_age_ms: 31536000000  # 365 days
+    min_snapshots_to_keep: 100
+    max_ref_age_ms: 7776000000  # 90 days for branches/tags
+
+hudi:
+  timeline:
+    hoodie.keep.min.commits: 20
+    hoodie.keep.max.commits: 30
+    hoodie.cleaner.commits.retained: 10
+```
+
+**Consequences**:
+- **Benefits**: Complete audit trail; easy rollback from corruption; reproducible analytics; incremental processing (CDC); zero-copy snapshots (no data duplication)
+- **Drawbacks**: Storage overhead until vacuum; metadata growth with many versions; retention policy complexity; once vacuumed, time travel to that version is impossible
+
+**Known Uses**:
+- **Financial services**: SOX compliance with 7-year retention, full audit trail maintained with <5% storage overhead
+- **ML platform**: Reproducible model training with Iceberg named snapshots per model version, indefinite tag retention
+- **Data quality debugging**: Hourly snapshots with 30-day retention enabled root cause identification by comparing before/after versions
+
+---
+
+### 6.5 Storage Best Practices Summary
+
+1. **Schedule regular OPTIMIZE** for streaming and frequently updated tables (every 4-6 hours for hot data)
+2. **Z-ORDER on high-cardinality columns** that appear frequently in WHERE clauses (2-4 columns max)
+3. **Automate maintenance with policies** based on workload classification (streaming, batch, archive)
+4. **Balance vacuum retention with time travel needs**: Minimum 7 days, longer for compliance
+5. **Use time travel for audit trails** and reproducible analytics, not as a backup replacement
+6. **Monitor file count and size**: Alert when avg file size < 64 MB or file count > 1000 per partition
+7. **Enable Change Data Feed** for incremental processing patterns
+8. **Create named snapshots** for critical milestones (model training, quarterly close, pre-migration)
+
+These storage patterns ensure production-grade performance, cost efficiency, and operational resilience for lakehouse architectures at scale.
+
+---
+
+## Chapter 7: Serving Patterns
+
+Serving patterns bridge the gap between lakehouse storage and diverse consumption workloads—BI dashboards, operational applications, machine learning models, and search engines. Gold-layer data is curated for analytics, but different use cases require specialized serving strategies optimized for latency, freshness, and access patterns. This chapter covers patterns that deliver data products to end users with production SLAs.
+
+### 7.1 Dimensional Marts for BI
+
+**Intent**: Build star/snowflake schema data marts optimized for BI tools (Tableau, Looker, PowerBI) with denormalized fact tables joined to conformed dimensions, enabling fast OLAP queries.
+
+**Problem**: BI tools perform poorly on normalized operational schemas or raw lakehouse tables. Analysts need simple, intuitive models with pre-joined datasets and pre-aggregated metrics. How do we design BI-optimized data models?
+
+**Solution**: Implement dimensional modeling (star or snowflake schemas) with fact tables (events, transactions) surrounded by dimension tables (customers, products, dates), materialized as Delta/Iceberg tables or views.
+
+**Star Schema Example**:
+
+```python
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+
+spark = SparkSession.builder.appName("dimensional-mart").getOrCreate()
+
+# Fact table: Sales transactions
+fact_sales = spark.sql("""
+    CREATE TABLE gold.fact_sales (
+        sale_id BIGINT,
+        sale_date DATE,
+        customer_id INT,
+        product_id INT,
+        store_id INT,
+        quantity INT,
+        unit_price DECIMAL(10,2),
+        discount_amount DECIMAL(10,2),
+        total_amount DECIMAL(10,2),
+        cost_amount DECIMAL(10,2)
+    )
+    USING delta
+    PARTITIONED BY (sale_date)
+""")
+
+# Dimension: Customers
+dim_customers = spark.sql("""
+    CREATE TABLE gold.dim_customers (
+        customer_id INT,
+        customer_name STRING,
+        customer_segment STRING,
+        customer_tier STRING,
+        signup_date DATE,
+        lifetime_value DECIMAL(12,2)
+    )
+    USING delta
+""")
+
+# Dimension: Products
+dim_products = spark.sql("""
+    CREATE TABLE gold.dim_products (
+        product_id INT,
+        product_name STRING,
+        category STRING,
+        subcategory STRING,
+        brand STRING,
+        unit_cost DECIMAL(10,2)
+    )
+    USING delta
+""")
+
+# Dimension: Date (pre-populated dimension)
+dim_date = spark.sql("""
+    CREATE TABLE gold.dim_date (
+        date_key DATE,
+        day_of_week STRING,
+        day_of_month INT,
+        week_of_year INT,
+        month_name STRING,
+        quarter INT,
+        year INT,
+        is_weekend BOOLEAN,
+        is_holiday BOOLEAN
+    )
+    USING delta
+""")
+
+# BI-optimized view with pre-joins
+spark.sql("""
+    CREATE VIEW gold.vw_sales_analysis AS
+    SELECT
+        f.sale_id,
+        f.sale_date,
+        d.year, d.quarter, d.month_name,
+        c.customer_name, c.customer_segment,
+        p.product_name, p.category, p.brand,
+        f.quantity,
+        f.total_amount,
+        f.cost_amount,
+        f.total_amount - f.cost_amount AS profit
+    FROM gold.fact_sales f
+    JOIN gold.dim_customers c ON f.customer_id = c.customer_id
+    JOIN gold.dim_products p ON f.product_id = p.product_id
+    JOIN gold.dim_date d ON f.sale_date = d.date_key
+""")
+```
+
+**Pre-Aggregated Summary Tables**:
+
+```python
+# Aggregate: Daily sales by product category
+spark.sql("""
+    CREATE TABLE gold.agg_daily_sales_by_category (
+        sale_date DATE,
+        category STRING,
+        total_revenue DECIMAL(15,2),
+        total_profit DECIMAL(15,2),
+        transaction_count BIGINT,
+        avg_transaction_value DECIMAL(10,2)
+    )
+    USING delta
+    PARTITIONED BY (sale_date)
+""")
+
+# Populate aggregate (run daily)
+daily_agg = spark.sql("""
+    INSERT INTO gold.agg_daily_sales_by_category
+    SELECT
+        f.sale_date,
+        p.category,
+        SUM(f.total_amount) AS total_revenue,
+        SUM(f.total_amount - f.cost_amount) AS total_profit,
+        COUNT(*) AS transaction_count,
+        AVG(f.total_amount) AS avg_transaction_value
+    FROM gold.fact_sales f
+    JOIN gold.dim_products p ON f.product_id = p.product_id
+    WHERE f.sale_date = current_date() - interval 1 day
+    GROUP BY f.sale_date, p.category
+""")
+```
+
+**Consequences**:
+- **Benefits**: 10-100x faster BI queries; intuitive star schema for analysts; pre-joins eliminate complex query logic; pre-aggregates reduce compute costs
+- **Drawbacks**: Storage overhead (denormalized data); slower writes (multiple table updates); aggregates need refresh; limited flexibility (schema changes costly)
+
+**Known Uses**: Enterprise data warehouse with 50+ BI dashboards: Pre-aggregated star schema reduced dashboard load time from 45 seconds to <3 seconds, supporting 500+ concurrent users.
+
+---
+
+### 7.2 Feature Stores for Machine Learning
+
+**Intent**: Centralize feature engineering, enable feature reuse across models, ensure training/serving consistency, and provide point-in-time correct features for ML pipelines.
+
+**Problem**: ML teams reimplement features, training data differs from serving data (skew), feature pipelines are scattered across notebooks, and reproducibility is impossible. How do we operationalize feature engineering?
+
+**Solution**: Implement a feature store with offline storage (Delta/Iceberg for training) and online storage (Redis/DynamoDB for low-latency serving), ensuring point-in-time correctness and versioning.
+
+**Feature Store Architecture**:
+
+```yaml
+feature_store:
+  offline_store:
+    format: delta_lake
+    location: s3://feature-store/offline/
+    use_case: model training, batch inference
+    latency: seconds to minutes
+
+  online_store:
+    format: redis
+    use_case: real-time inference (<10ms)
+    sync_frequency: continuous (CDC)
+
+  feature_registry:
+    catalog: Unity Catalog / Feast
+    versioning: semantic versioning
+    lineage: track transformations
+```
+
+**Feature Definition and Materialization**:
+
+```python
+from feast import FeatureView, Field, Entity
+from feast.types import Float32, Int64, String
+from datetime import timedelta
+
+# Define entity
+user_entity = Entity(
+    name="user",
+    join_keys=["user_id"]
+)
+
+# Define feature view
+user_features = FeatureView(
+    name="user_engagement_features",
+    entities=[user_entity],
+    ttl=timedelta(days=90),
+    schema=[
+        Field(name="pageviews_7d", dtype=Int64),
+        Field(name="sessions_30d", dtype=Int64),
+        Field(name="avg_session_duration_30d", dtype=Float32),
+        Field(name="last_purchase_days_ago", dtype=Int64),
+        Field(name="total_purchases_90d", dtype=Int64)
+    ],
+    source="delta_source_user_features"
+)
+
+# Materialize features to offline store (Delta)
+spark.sql("""
+    CREATE OR REPLACE TABLE feature_store.offline.user_engagement_features AS
+    SELECT
+        user_id,
+        timestamp,
+        COUNT(CASE WHEN event_timestamp >= timestamp - interval 7 days THEN 1 END) AS pageviews_7d,
+        COUNT(DISTINCT CASE WHEN event_timestamp >= timestamp - interval 30 days THEN session_id END) AS sessions_30d,
+        AVG(CASE WHEN event_timestamp >= timestamp - interval 30 days THEN session_duration_seconds END) AS avg_session_duration_30d,
+        DATEDIFF(current_date(), MAX(purchase_date)) AS last_purchase_days_ago,
+        COUNT(CASE WHEN purchase_date >= timestamp - interval 90 days THEN 1 END) AS total_purchases_90d
+    FROM gold.events
+    GROUP BY user_id, timestamp
+""")
+
+# Sync to online store (Redis) for real-time serving
+from feast import FeatureStore
+
+fs = FeatureStore(repo_path="/path/to/feature_repo")
+fs.materialize_incremental(end_date=datetime.now())
+```
+
+**Point-in-Time Correct Joins**:
+
+```python
+# Training: Join features as they existed at prediction time
+from feast import FeatureStore
+
+fs = FeatureStore(repo_path="/path/to/feature_repo")
+
+# Training labels with timestamps
+training_data = spark.sql("""
+    SELECT
+        user_id,
+        event_timestamp AS timestamp,
+        converted AS label
+    FROM gold.conversions
+    WHERE event_date BETWEEN '2025-01-01' AND '2025-09-01'
+""")
+
+# Point-in-time join: Features as they existed at each event_timestamp
+training_df = fs.get_historical_features(
+    entity_df=training_data.toPandas(),
+    features=[
+        "user_engagement_features:pageviews_7d",
+        "user_engagement_features:sessions_30d",
+        "user_engagement_features:avg_session_duration_30d"
+    ]
+).to_df()
+
+# Inference: Get latest features from online store (<10ms)
+online_features = fs.get_online_features(
+    features=[
+        "user_engagement_features:pageviews_7d",
+        "user_engagement_features:sessions_30d"
+    ],
+    entity_rows=[{"user_id": "user_12345"}]
+).to_dict()
+```
+
+**Consequences**:
+- **Benefits**: Feature reuse across teams; training/serving consistency (no skew); point-in-time correctness; feature versioning and lineage; <10ms online serving
+- **Drawbacks**: Infrastructure complexity (offline + online stores); CDC sync overhead; feature backfilling expensive; requires cultural shift to centralized features
+
+**Known Uses**: Recommendation system with 500+ features: Feature store reduced feature engineering time from weeks to days, eliminated training/serving skew, and achieved <5ms inference latency.
+
+---
+
+### 7.3 Search Index Synchronization
+
+**Intent**: Synchronize lakehouse data to search engines (Elasticsearch, OpenSearch) for full-text search, faceted search, and real-time search-driven applications.
+
+**Problem**: Lakehouse tables are optimized for analytical queries, not full-text search. Applications need millisecond search latency, fuzzy matching, and relevance ranking. How do we keep search indexes in sync with lakehouse data?
+
+**Solution**: Implement CDC-based sync pipelines or incremental batch indexing that propagate lakehouse changes to search indexes with minimal latency.
+
+**CDC-Based Sync (Near Real-Time)**:
+
+```python
+from pyspark.sql import functions as F
+
+# Read CDC stream from Delta (Change Data Feed enabled)
+cdc_stream = spark.readStream \
+    .format("delta") \
+    .option("readChangeData", True) \
+    .option("startingVersion", last_indexed_version) \
+    .table("gold.products")
+
+# Transform to Elasticsearch format
+es_docs = cdc_stream.select(
+    F.col("product_id").alias("_id"),
+    F.struct(
+        "product_id",
+        "product_name",
+        "description",
+        "category",
+        "price",
+        "tags",
+        "updated_at"
+    ).alias("doc")
+).select(
+    "_id",
+    F.to_json("doc").alias("json")
+)
+
+# Write to Elasticsearch
+es_docs.writeStream \
+    .format("org.elasticsearch.spark.sql") \
+    .option("es.resource", "products/_doc") \
+    .option("es.nodes", "elasticsearch.example.com") \
+    .option("es.mapping.id", "_id") \
+    .option("checkpointLocation", "s3://checkpoints/es_sync/") \
+    .start()
+```
+
+**Incremental Batch Indexing**:
+
+```python
+# Track last indexed timestamp
+last_indexed_timestamp = get_last_indexed_timestamp()
+
+# Read updated records
+updated_products = spark.read.table("gold.products") \
+    .filter(F.col("updated_at") > last_indexed_timestamp)
+
+# Transform and bulk index to Elasticsearch
+from elasticsearch import Elasticsearch, helpers
+
+es_client = Elasticsearch(["https://elasticsearch.example.com"])
+
+docs = updated_products.collect()
+actions = [
+    {
+        "_index": "products",
+        "_id": row["product_id"],
+        "_source": {
+            "product_name": row["product_name"],
+            "description": row["description"],
+            "category": row["category"],
+            "price": row["price"],
+            "tags": row["tags"]
+        }
+    }
+    for row in docs
+]
+
+helpers.bulk(es_client, actions)
+
+# Update checkpoint
+update_last_indexed_timestamp(updated_products.agg(F.max("updated_at")).collect()[0][0])
+```
+
+**Full Reindex with Alias Swap**:
+
+```python
+# Create new index with timestamp
+new_index = f"products_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+
+# Index all data to new index
+all_products = spark.read.table("gold.products")
+
+# Bulk index (implementation as above)
+bulk_index_to_elasticsearch(all_products, index_name=new_index)
+
+# Swap alias to new index (zero-downtime)
+es_client.indices.update_aliases(body={
+    "actions": [
+        {"remove": {"index": "products_*", "alias": "products"}},
+        {"add": {"index": new_index, "alias": "products"}}
+    ]
+})
+
+# Delete old indices (keep last 2)
+cleanup_old_indices(prefix="products_", keep_count=2)
+```
+
+**Consequences**:
+- **Benefits**: Full-text search on lakehouse data; <100ms search latency; near real-time updates with CDC; supports fuzzy matching, facets, highlighting
+- **Drawbacks**: Dual storage (lakehouse + search index); eventual consistency (lag); index maintenance overhead; requires Elasticsearch expertise
+
+**Known Uses**: E-commerce product search: CDC-based sync maintained <30s freshness, supporting 10K searches/sec with <50ms p95 latency.
+
+---
+
+### 7.4 Near Real-Time BI Aggregates
+
+**Intent**: Pre-compute and continuously update aggregate tables optimized for BI dashboards, providing sub-second query performance on near real-time data.
+
+**Problem**: Business users demand real-time dashboards with <1 second response times. Raw event data (billions of rows) is too large to query directly in BI tools. How do we serve low-latency analytical queries on large datasets with near real-time freshness?
+
+**Solution**: Implement streaming aggregation pipelines that continuously materialize and update aggregate tables at multiple granularities (minute, hour, day).
+
+**Multi-Granularity Aggregates**:
+
+```python
+from pyspark.sql import functions as F
+from pyspark.sql.functions import window
+
+# Read streaming transactions
+transactions = spark.readStream \
+    .format("delta") \
+    .table("gold.transactions") \
+    .withWatermark("event_timestamp", "1 minute")
+
+# 1-minute granularity aggregates
+revenue_by_minute = transactions \
+    .groupBy(
+        window(F.col("event_timestamp"), "1 minute"),
+        "product_category",
+        "region"
+    ) \
+    .agg(
+        F.sum("amount").alias("revenue"),
+        F.count("*").alias("transaction_count"),
+        F.avg("amount").alias("avg_transaction_value")
+    ) \
+    .select(
+        F.col("window.start").alias("minute"),
+        "product_category",
+        "region",
+        "revenue",
+        "transaction_count",
+        "avg_transaction_value"
+    )
+
+# Write to serving table
+revenue_by_minute.writeStream \
+    .format("delta") \
+    .outputMode("update") \
+    .option("checkpointLocation", "s3://checkpoints/revenue_minute/") \
+    .toTable("serving.revenue_by_minute")
+```
+
+**Incremental Aggregate Refresh (Hourly from Minute)**:
+
+```python
+from delta.tables import DeltaTable
+
+# Read new minute-level aggregates since last refresh
+watermark = get_last_watermark('serving.revenue_by_hour')
+
+new_data = spark.read.table("serving.revenue_by_minute") \
+    .filter(F.col("minute") > watermark) \
+    .groupBy(
+        F.date_trunc("hour", "minute").alias("hour"),
+        "product_category",
+        "region"
+    ) \
+    .agg(
+        F.sum("revenue").alias("revenue"),
+        F.sum("transaction_count").alias("transaction_count"),
+        F.avg("avg_transaction_value").alias("avg_transaction_value")
+    )
+
+# Merge into hourly table
+target = DeltaTable.forName(spark, "serving.revenue_by_hour")
+
+target.alias("target").merge(
+    new_data.alias("source"),
+    "target.hour = source.hour AND " +
+    "target.product_category = source.product_category AND " +
+    "target.region = source.region"
+).whenMatchedUpdate(set={
+    "revenue": F.col("target.revenue") + F.col("source.revenue"),
+    "transaction_count": F.col("target.transaction_count") + F.col("source.transaction_count")
+}).whenNotMatchedInsertAll().execute()
+
+update_watermark("serving.revenue_by_hour", new_data.agg(F.max("hour")).collect()[0][0])
+```
+
+**Consequences**:
+- **Benefits**: Sub-second query response (<500ms); 10-100x cost reduction vs. scanning raw data; near real-time freshness (seconds to minutes); predictable performance
+- **Drawbacks**: Storage overhead (2-10x duplication); update complexity (incremental merge logic); cardinality explosion with high-cardinality dimensions; staleness (lag by update interval)
+
+**Known Uses**: CEO dashboard showing revenue by product/region updated every 30 seconds: Streaming aggregates achieved <500ms query latency and 95% cost reduction vs. scanning raw transactions.
+
+---
+
+### 7.5 API Facades over Lakehouse Data
+
+**Intent**: Expose lakehouse data through REST/GraphQL APIs with authentication, rate limiting, caching, and SLAs for application-friendly access.
+
+**Problem**: Applications need programmatic access to lakehouse data. BI tools and SQL are not suitable for mobile apps, web services, or microservices. Direct lakehouse access violates security boundaries. How do we provide fast, secure API access?
+
+**Solution**: Implement multi-tier API architecture with caching, query optimization, and async patterns, exposing lakehouse data through well-designed REST/GraphQL endpoints.
+
+**Synchronous API with Caching**:
+
+```python
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+import redis
+import json
+from trino.dbapi import connect
+
+app = FastAPI()
+cache = redis.Redis(host='localhost', port=6379, decode_responses=True)
+
+class Product(BaseModel):
+    product_id: str
+    name: str
+    category: str
+    price: float
+
+@app.get("/api/v1/products/{product_id}", response_model=Product)
+async def get_product(product_id: str):
+    """Get product by ID with caching"""
+
+    # Check cache (5 min TTL)
+    cache_key = f"product:{product_id}"
+    cached = cache.get(cache_key)
+    if cached:
+        return json.loads(cached)
+
+    # Query lakehouse via Trino
+    conn = connect(host='trino.example.com', port=8080, catalog='lakehouse', schema='gold')
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT product_id, name, category, price FROM products WHERE product_id = ?",
+        (product_id,)
+    )
+    row = cursor.fetchone()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    product = Product(product_id=row[0], name=row[1], category=row[2], price=row[3])
+
+    # Cache result
+    cache.setex(cache_key, 300, product.json())
+
+    return product
+```
+
+**Async Query API for Large Results**:
+
+```python
+from fastapi import BackgroundTasks
+from uuid import uuid4
+import boto3
+
+class QueryJob(BaseModel):
+    job_id: str
+    status: str  # pending, running, completed, failed
+    created_at: str
+    result_url: Optional[str] = None
+
+jobs_db = {}  # In production: Redis or DynamoDB
+
+@app.post("/api/v1/reports/sales", response_model=QueryJob)
+async def create_sales_report(
+    start_date: str,
+    end_date: str,
+    background_tasks: BackgroundTasks
+):
+    """Submit async sales report query"""
+
+    job_id = str(uuid4())
+    job = QueryJob(
+        job_id=job_id,
+        status="pending",
+        created_at=datetime.utcnow().isoformat()
+    )
+    jobs_db[job_id] = job
+
+    # Submit background task
+    background_tasks.add_task(execute_sales_report, job_id, start_date, end_date)
+
+    return job
+
+def execute_sales_report(job_id: str, start_date: str, end_date: str):
+    """Execute query and store results in S3"""
+    try:
+        jobs_db[job_id].status = "running"
+
+        # Execute query on lakehouse
+        conn = connect(host='trino.example.com', port=8080, catalog='lakehouse', schema='gold')
+        cursor = conn.cursor()
+
+        query = """
+            SELECT region, product_category,
+                   SUM(revenue) as total_revenue,
+                   COUNT(*) as transaction_count
+            FROM transactions
+            WHERE date BETWEEN ? AND ?
+            GROUP BY region, product_category
+        """
+        cursor.execute(query, (start_date, end_date))
+
+        # Store results in S3
+        s3 = boto3.client('s3')
+        results = [
+            {'region': row[0], 'category': row[1], 'revenue': row[2], 'count': row[3]}
+            for row in cursor.fetchall()
+        ]
+
+        s3.put_object(
+            Bucket='api-results',
+            Key=f"api-results/{job_id}/results.json",
+            Body=json.dumps(results)
+        )
+
+        jobs_db[job_id].status = "completed"
+        jobs_db[job_id].result_url = f"/api/v1/jobs/{job_id}/results"
+
+    except Exception as e:
+        jobs_db[job_id].status = "failed"
+        jobs_db[job_id].error = str(e)
+
+@app.get("/api/v1/jobs/{job_id}", response_model=QueryJob)
+async def get_job_status(job_id: str):
+    """Get job status"""
+    if job_id not in jobs_db:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return jobs_db[job_id]
+```
+
+**Consequences**:
+- **Benefits**: Developer-friendly REST/GraphQL APIs; <100ms response with caching; fine-grained authentication and rate limiting; versioning decouples from schema changes
+- **Drawbacks**: Infrastructure complexity (API gateway, cache, query engine); staleness from caching; cost (API infrastructure + query execution); limited expressiveness vs. SQL
+
+**Known Uses**: E-commerce product API (mobile app): REST API with Redis cache achieved 50ms p95 latency, 95% cache hit rate, supporting 1000 RPS.
+
+---
+
+### 7.6 Serving Patterns Summary
+
+1. **Dimensional marts** optimize for BI tools with star schemas and pre-aggregated metrics
+2. **Feature stores** centralize ML features, ensuring training/serving consistency and <10ms online serving
+3. **Search index sync** enables full-text search on lakehouse data with near real-time CDC updates
+4. **Real-time aggregates** provide sub-second dashboard queries with streaming materialization
+5. **API facades** expose lakehouse data through REST/GraphQL with caching and authentication
+
+Choose serving patterns based on consumption requirements:
+- **BI dashboards** → Dimensional marts + real-time aggregates
+- **ML models** → Feature stores (offline + online)
+- **Search applications** → Elasticsearch sync
+- **Mobile/web apps** → REST APIs with caching
+- **Partner integrations** → Async query APIs with rate limiting
+
+---
+
+**End of Part 2: Data Lifecycle Patterns**
+
+Part 2 has explored the complete data lifecycle—from ingestion through transformation, storage optimization, and serving. These patterns form the operational backbone of production data platforms, enabling scalable, cost-efficient, and reliable data products.
+
+**Part 3** will cover Operational Excellence (monitoring, data quality, orchestration, security, and platform governance).
