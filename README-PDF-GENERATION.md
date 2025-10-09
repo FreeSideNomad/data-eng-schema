@@ -5,32 +5,49 @@ Generate a professionally formatted PDF from the data engineering guide with aut
 ## Quick Start
 
 ```bash
+# First, check if all dependencies are installed
+./scripts/check-dependencies.sh
+
+# Then generate the PDF
 ./generate-pdf.sh
 ```
 
 The script will:
-1. Set up a Python virtual environment
-2. Install dependencies
-3. Preprocess the markdown
-4. Generate LaTeX with custom styling
-5. Compile to PDF with TOC and index
+1. Check all required dependencies
+2. Set up a Python virtual environment
+3. Install Python packages
+4. Preprocess the markdown
+5. Generate LaTeX with custom styling
+6. Compile to PDF with TOC and index
 
 ## Requirements
 
-### macOS
+### macOS (using MacPorts)
 
 ```bash
-# Install Homebrew if not already installed
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+# Check if pandoc is already installed
+which pandoc
 
-# Install pandoc
-brew install pandoc
+# Check if LaTeX is already installed
+which pdflatex
+
+# If not installed, install MacPorts first (if not already installed)
+# Download from: https://www.macports.org/install.php
+# Or check if already installed:
+which port
+
+# Install pandoc (if not already installed)
+sudo port install pandoc
 
 # Install LaTeX (choose one)
-brew install --cask mactex-no-gui  # Smaller (2GB) - recommended
-brew install --cask mactex          # Full (4GB) - all packages
+sudo port install texlive                    # Minimal (~500MB) - recommended
+# or
+sudo port install texlive-latex-extra \
+                  texlive-fonts-extra        # More complete (~1.5GB)
 
 # Python 3.8+ should already be installed on macOS
+# Verify:
+python3 --version
 ```
 
 ### Linux (Ubuntu/Debian)
@@ -155,10 +172,15 @@ key_terms = [
 
 ### "pandoc: command not found"
 
+**Check first**:
+```bash
+which pandoc
+```
+
 **Solution**: Install pandoc
 ```bash
-# macOS
-brew install pandoc
+# macOS with MacPorts
+sudo port install pandoc
 
 # Linux
 sudo apt-get install pandoc
@@ -166,10 +188,15 @@ sudo apt-get install pandoc
 
 ### "pdflatex: command not found"
 
+**Check first**:
+```bash
+which pdflatex
+```
+
 **Solution**: Install LaTeX distribution
 ```bash
-# macOS
-brew install --cask mactex-no-gui
+# macOS with MacPorts
+sudo port install texlive
 
 # Linux
 sudo apt-get install texlive-latex-base
@@ -186,8 +213,8 @@ cat build/pdflatex-pass1.log | tail -100
 
 1. **Missing LaTeX packages**
    ```bash
-   # macOS - install full MacTeX
-   brew install --cask mactex
+   # macOS with MacPorts - install additional packages
+   sudo port install texlive-latex-extra texlive-fonts-extra
 
    # Linux - install full texlive
    sudo apt-get install texlive-full

@@ -80,7 +80,15 @@ if ! command -v pandoc &> /dev/null; then
     echo ""
     echo "Install pandoc:"
     if [[ "$OS" == "macos" ]]; then
-        echo "  brew install pandoc"
+        # Check if MacPorts is installed
+        if command -v port &> /dev/null; then
+            echo "  sudo port install pandoc"
+        else
+            echo "  MacPorts not found. Install MacPorts first from:"
+            echo "  https://www.macports.org/install.php"
+            echo ""
+            echo "  Then run: sudo port install pandoc"
+        fi
     else
         echo "  sudo apt-get install pandoc"
     fi
@@ -95,9 +103,17 @@ if ! command -v pdflatex &> /dev/null; then
     echo ""
     echo "Install LaTeX:"
     if [[ "$OS" == "macos" ]]; then
-        echo "  brew install --cask mactex-no-gui  # Smaller (2GB)"
-        echo "  # or"
-        echo "  brew install --cask mactex          # Full (4GB)"
+        # Check if MacPorts is installed
+        if command -v port &> /dev/null; then
+            echo "  sudo port install texlive           # Minimal (~500MB)"
+            echo "  # or"
+            echo "  sudo port install texlive-latex-extra texlive-fonts-extra  # More complete"
+        else
+            echo "  MacPorts not found. Install MacPorts first from:"
+            echo "  https://www.macports.org/install.php"
+            echo ""
+            echo "  Then run: sudo port install texlive"
+        fi
     else
         echo "  sudo apt-get install texlive-full"
     fi
