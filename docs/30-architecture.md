@@ -1,6 +1,6 @@
 ---
-version: 0.1.0
-status: draft
+version: 0.2.0
+status: review
 owners: [data-platform-team]
 last_updated: 2025-10-08
 source_of_truth: /docs/30-architecture.md
@@ -349,6 +349,309 @@ lint:
 check-links:
   python tools/scripts/check_links.py
 ```
+
+---
+
+## Validator Flow: Taxonomy → Model → Rules → Validation
+
+### Overview
+
+The validator provides automated quality gates for model instances, ensuring they conform to:
+1. **Structural correctness** (JSON Schema)
+2. **Naming conventions** (UID format)
+3. **Reference integrity** (cross-references)
+4. **Best practices** (conformance rules)
+
+### Validation Flow Diagram
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                     VALIDATION PIPELINE                          │
+└─────────────────────────────────────────────────────────────────┘
+
+INPUT: model.yaml
+    │
+    ├─► [1] Load & Parse YAML
+    │       └─► Syntax validation
+    │
+    ├─► [2] JSON Schema Validation
+    │       ├─► Load /model/model.schema.yaml
+    │       ├─► Validate structure, types, required fields
+    │       └─► Validate enum values, patterns
+    │
+    ├─► [3] UID Format Validation
+    │       ├─► Extract all entity UIDs (sys-, dom-, pip-, ds-, etc.)
+    │       ├─► Validate format: ^{type-code}-[a-z0-9-]+$
+    │       └─► Check uniqueness (no duplicates)
+    │
+    ├─► [4] Cross-Reference Resolution
+    │       ├─► Build UID registry (all entities)
+    │       ├─► Resolve stage.inputs → dataset UIDs
+    │       ├─► Resolve stage.outputs → dataset UIDs
+    │       ├─► Resolve lineage.upstream/downstream → dataset UIDs
+    │       ├─► Resolve contract.dataset → dataset UID
+    │       └─► Resolve check.dataset → dataset UID
+    │
+    ├─► [5] Load Conformance Rules
+    │       ├─► Scan /model/checks/rules/*.yaml
+    │       ├─► Load all rule packs (reliability, governance, etc.)
+    │       └─► Filter enabled rules
+    │
+    ├─► [6] Evaluate Conformance Rules
+    │       │
+    │       ├─► FOR EACH RULE:
+    │       │       ├─► Apply selector (JSONPath) → find matching entities
+    │       │       ├─► FOR EACH MATCHED ENTITY:
+    │       │       │       ├─► Evaluate conditions
+    │       │       │       ├─► If condition fails → record violation
+    │       │       │       └─► Severity: ERROR | WARNING | SUGGESTION
+    │       │       └─► Collect all violations
+    │       │
+    │       └─► Examples:
+    │           ├─► rul-retention-required:
+    │           │       Selector: $.datasets[?(@.classification == 'pii')]
+    │           │       Condition: required_field(governance.retention_policy)
+    │           │       Message: "PII dataset {id} missing retention policy"
+    │           │
+    │           └─► rul-streaming-dlq-required:
+    │                   Selector: $.stages[?(@.mode == 'streaming')]
+    │                   Condition: required_field(dlq_config)
+    │                   Message: "Streaming stage {id} missing DLQ config"
+    │
+    ├─► [7] Aggregate Results
+    │       ├─► Count: errors, warnings, suggestions, passes
+    │       ├─► Determine exit code:
+    │       │       └─► 0=success, 1=errors, 2=warnings (non-strict)
+    │       └─► Format output: text | json | junit
+    │
+    └─► [8] Output Results
+            ├─► Text: Human-readable report
+            ├─► JSON: Machine-parseable for CI
+            └─► JUnit XML: Test result format
+
+EXIT CODE: 0 (pass) | 1 (fail) | 2 (warnings)
+```
+
+### How Rules Reference Taxonomy by UID
+
+Conformance rules enforce pattern-specific requirements by referencing pattern UIDs from the taxonomy:
+
+**Example 1: Pattern-Specific Rule**
+
+```yaml
+# /model/checks/rules/patterns.yaml
+- rule_id: rul-cdc-requires-idempotent
+  description: CDC patterns require idempotent transformations
+  severity: ERROR
+  enabled: true
+  selector: $.stages[?(@.uses_patterns contains 'pat-cdc-outbox')]
+  conditions:
+    - type: array_contains
+      field: uses_patterns
+      value: pat-idempotent
+  message: |
+    Stage '{id}' uses CDC pattern but is missing pat-idempotent.
+    CDC ingestion must be idempotent to handle replay safely.
+    Add 'pat-idempotent' to uses_patterns.
+```
+
+**Flow:**
+1. Taxonomy defines `pat-cdc-outbox` with metadata: `requires: [pat-idempotent]`
+2. Rule references pattern UID `pat-cdc-outbox` in selector
+3. Validator finds all stages using this pattern
+4. Rule checks if `pat-idempotent` is also present
+5. If not → ERROR with actionable message
+
+**Example 2: Multi-Pattern Dependency**
+
+```yaml
+# /model/checks/rules/patterns.yaml
+- rule_id: rul-exactly-once-requires-checkpoint
+  description: Exactly-once patterns require checkpoint configuration
+  severity: ERROR
+  selector: $.stages[?(@.uses_patterns contains 'pat-exactly-once')]
+  conditions:
+    - type: required_field
+      field: checkpoint_config
+  message: |
+    Stage '{id}' claims exactly-once guarantee but has no checkpoint_config.
+    Add checkpoint_config with location and interval.
+```
+
+**UID Cross-Reference Map:**
+
+```
+Taxonomy UIDs              Model Instance UIDs          Conformance Rules
+─────────────────────────  ───────────────────────────  ──────────────────────
+pat-cdc-outbox        ───► stage.uses_patterns    ◄─── rul-cdc-requires-idempotent
+pat-idempotent        ───► stage.uses_patterns    ◄─── (required by above rule)
+pat-exactly-once      ───► stage.uses_patterns    ◄─── rul-exactly-once-requires-checkpoint
+pat-dlq               ───► stage.uses_patterns    ◄─── rul-streaming-dlq-required
+pat-freshness-check   ───► check.type             ◄─── rul-freshness-required
+```
+
+### Validation in CI/CD Pipeline
+
+#### GitHub Actions Example
+
+```yaml
+name: Validate Data Models
+on:
+  pull_request:
+    paths:
+      - 'model/**/*.yaml'
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+
+      - name: Install validator dependencies
+        run: |
+          cd model/validators
+          pip install -r requirements.txt
+
+      - name: Validate all models (strict mode)
+        run: |
+          python model/validators/validate.py \
+            --model model/examples/retail/model.example.yaml \
+            --strict \
+            --output json > validation-report.json
+
+      - name: Check validation result
+        run: |
+          exit_code=$?
+          if [ $exit_code -eq 0 ]; then
+            echo "✅ Validation passed"
+          else
+            echo "❌ Validation failed with exit code $exit_code"
+            cat validation-report.json | jq .
+            exit 1
+          fi
+
+      - name: Upload validation report
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: validation-report
+          path: validation-report.json
+```
+
+#### Pre-Commit Hook
+
+```bash
+#!/bin/bash
+# .git/hooks/pre-commit
+
+# Find changed model files
+MODELS=$(git diff --cached --name-only --diff-filter=ACM | grep 'model/.*\.yaml$')
+
+if [ -z "$MODELS" ]; then
+  echo "No model files changed, skipping validation"
+  exit 0
+fi
+
+echo "Validating changed model files..."
+
+for model in $MODELS; do
+  echo "Validating: $model"
+  python model/validators/validate.py --model "$model" --strict --output text
+
+  if [ $? -ne 0 ]; then
+    echo "❌ Validation failed for $model"
+    echo "Fix errors or use 'git commit --no-verify' to bypass (not recommended)"
+    exit 1
+  fi
+done
+
+echo "✅ All models validated successfully"
+exit 0
+```
+
+#### Makefile Integration
+
+```makefile
+# /tools/makefile.md (pseudo-code)
+
+.PHONY: validate validate-strict validate-all
+
+validate:
+	@echo "Validating models..."
+	@python model/validators/validate.py \
+		--model model/examples/retail/model.example.yaml
+
+validate-strict:
+	@echo "Validating models (strict mode)..."
+	@python model/validators/validate.py \
+		--model model/examples/retail/model.example.yaml \
+		--strict
+
+validate-all:
+	@echo "Validating all model files..."
+	@find model/examples -name "*.yaml" -exec \
+		python model/validators/validate.py --model {} --strict \;
+
+ci: validate-strict
+	@echo "Running full CI validation suite..."
+	@python tools/scripts/run_all_validations.py --strict
+```
+
+### Validator Architecture
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    validate.py                               │
+│                                                              │
+│  ┌────────────────┐  ┌─────────────────┐  ┌──────────────┐ │
+│  │ Schema         │  │ UID             │  │ Cross-Ref    │ │
+│  │ Validator      │  │ Validator       │  │ Validator    │ │
+│  └────────┬───────┘  └────────┬────────┘  └──────┬───────┘ │
+│           │                   │                    │         │
+│           └───────────────────┼────────────────────┘         │
+│                               │                              │
+│  ┌────────────────────────────▼──────────────────────────┐  │
+│  │         Conformance Rules Engine                      │  │
+│  │                                                        │  │
+│  │  ┌──────────────┐  ┌──────────────┐  ┌────────────┐ │  │
+│  │  │ Rule Loader  │  │ JSONPath     │  │ Condition  │ │  │
+│  │  │              │  │ Evaluator    │  │ Checker    │ │  │
+│  │  └──────────────┘  └──────────────┘  └────────────┘ │  │
+│  │                                                        │  │
+│  │  Inputs:                                               │  │
+│  │    - /model/checks/rules/*.yaml (rule packs)          │  │
+│  │    - Model instance (parsed YAML)                     │  │
+│  │    - Taxonomy UIDs (for pattern-specific rules)       │  │
+│  │                                                        │  │
+│  │  Outputs:                                              │  │
+│  │    - Violations (ERROR | WARNING | SUGGESTION)        │  │
+│  │    - Messages with entity context                     │  │
+│  └────────────────────────────────────────────────────────┘  │
+│                               │                              │
+│  ┌────────────────────────────▼──────────────────────────┐  │
+│  │         Report Generator                              │  │
+│  │                                                        │  │
+│  │  ┌──────────┐  ┌──────────┐  ┌──────────────────┐   │  │
+│  │  │   Text   │  │   JSON   │  │   JUnit XML      │   │  │
+│  │  │ Formatter│  │ Formatter│  │   Formatter      │   │  │
+│  │  └──────────┘  └──────────┘  └──────────────────┘   │  │
+│  └────────────────────────────────────────────────────────┘  │
+│                                                              │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Key Features
+
+1. **Taxonomy-Driven Validation**: Rules reference pattern UIDs from taxonomy
+2. **Extensible**: Add new rule packs without modifying validator code
+3. **Actionable Feedback**: Each violation includes remediation guidance
+4. **CI-Ready**: Multiple output formats and proper exit codes
+5. **Incremental Adoption**: Severity levels allow gradual enforcement
 
 ---
 

@@ -1,0 +1,311 @@
+---
+uid: ant-silent-drift
+name: Silent Schema and Quality Drift (Anti-Pattern)
+category: anti-patterns
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team, data-governance-team]
+last_updated: 2025-10-08
+tags: [anti-pattern, schema-evolution, data-quality, drift-detection, observability]
+---
+
+# Silent Schema and Quality Drift (Anti-Pattern)
+
+## Intent
+**WARNING: This is an ANTI-PATTERN.** Describes the dangerous practice of allowing schema changes, data quality degradation, and semantic drift to occur without detection, alerting, or governance.
+
+## Problem (Why This Is Bad)
+Failing to detect and alert on schema/quality changes leads to:
+
+- **Breaking Downstream**: Consumers break when schemas change unexpectedly
+- **Quality Erosion**: Gradual degradation goes unnoticed until crisis
+- **Unknown Semantics**: Column meanings drift from documentation
+- **Cannot Debug**: No history of when/why data changed
+- **Compliance Risk**: Regulatory violations due to unmonitored changes
+
+## Anti-Pattern Indicators
+
+```yaml
+warning_signs:
+  - schema_monitoring: none
+  - quality_checks: none
+  - breaking_changes: undetected
+  - downstream_failures: first_sign_of_schema_change
+  - data_drift_tracking: false
+
+  example_symptoms:
+    - Dashboard breaks on Monday (schema changed Friday)
+    - NULL rate increases from 1% to 30% unnoticed
+    - New column appears with different semantics
+    - Data types change (string → int) without warning
+```
+
+## Why This Fails
+
+**Example 1: Silent Schema Change**
+```python
+# Week 1: Schema v1
+df.schema = {
+  'user_id': 'string',
+  'age': 'int',
+  'email': 'string'
+}
+
+# Week 2: Upstream adds column (unannounced)
+df.schema = {
+  'user_id': 'string',
+  'age': 'string',  # CHANGED TYPE!
+  'email': 'string',
+  'phone': 'string'  # NEW COLUMN
+}
+
+# Result: Downstream aggregations break
+# SUM(age) fails because age is now string
+# No one noticed until production dashboard failed
+```
+
+**Example 2: Silent Quality Drift**
+```
+Month 1: NULL rate for email = 2%
+Month 2: NULL rate for email = 5%
+Month 3: NULL rate for email = 15%  # Gradual degradation
+Month 4: NULL rate for email = 40%  # Crisis, but too late!
+
+No one noticed because no monitoring
+```
+
+## Consequences
+
+**Real Incident Timeline:**
+```
+Friday 5 PM: Upstream team deploys schema change (no announcement)
+Saturday-Sunday: Silent failures accumulating
+Monday 8 AM: Dashboard users report broken charts
+Monday 9 AM: On-call paged for "data issue"
+Monday 10 AM: Root cause identified (schema change)
+Monday 12 PM: Fix deployed
+Impact: 3 days of bad data, lost business decisions, eroded trust
+```
+
+## Correct Approach (Continuous Drift Detection)
+
+### 1. Schema Monitoring
+```yaml
+schema_monitoring:
+  - check: detect_schema_changes
+    frequency: every_pipeline_run
+    actions:
+      - log_change
+      - alert_on_breaking_change
+      - block_if_critical_column_removed
+
+  - check: validate_data_types
+    condition: |
+      current_schema.data_types == expected_schema.data_types
+    on_failure: alert_and_block
+```
+
+### 2. Quality Monitoring
+```yaml
+quality_monitoring:
+  - metric: null_rate
+    threshold: 5%  # Alert if > 5%
+    trend_detection: true  # Alert on upward trend
+
+  - metric: uniqueness_violation
+    key_columns: [user_id]
+    threshold: 0  # Zero tolerance for duplicates
+
+  - metric: referential_integrity
+    foreign_keys:
+      - orders.customer_id → customers.customer_id
+    threshold: 100%  # All foreign keys must resolve
+```
+
+### 3. Semantic Drift Detection
+```yaml
+semantic_monitoring:
+  - check: value_distribution_shift
+    column: age
+    baseline: histogram_week1
+    current: histogram_week2
+    alert_if_shift: true
+
+  - check: cardinality_change
+    column: product_category
+    baseline_cardinality: 50
+    alert_if_change_percent: 20  # Alert if +/- 20%
+```
+
+## Implementation
+
+**Schema Change Detection**
+```python
+from pyspark.sql import DataFrame
+
+class SchemaMonitor:
+    def __init__(self, table_name, schema_registry):
+        self.table_name = table_name
+        self.registry = schema_registry
+
+    def check_schema_drift(self, df: DataFrame):
+        """Detect schema changes and alert"""
+
+        current_schema = df.schema
+        expected_schema = self.registry.get_schema(self.table_name)
+
+        # Detect new columns
+        new_columns = set(current_schema.fieldNames()) - set(expected_schema.fieldNames())
+        if new_columns:
+            self.alert(f"New columns detected: {new_columns}")
+
+        # Detect removed columns
+        removed_columns = set(expected_schema.fieldNames()) - set(current_schema.fieldNames())
+        if removed_columns:
+            self.alert(f"CRITICAL: Columns removed: {removed_columns}")
+            raise Exception("Breaking schema change detected")
+
+        # Detect type changes
+        for field in current_schema.fields:
+            expected_field = expected_schema[field.name]
+            if field.dataType != expected_field.dataType:
+                self.alert(f"Type change: {field.name} from {expected_field.dataType} to {field.dataType}")
+
+        # Update registry if non-breaking
+        if not removed_columns:
+            self.registry.update_schema(self.table_name, current_schema)
+
+# Usage in pipeline
+monitor = SchemaMonitor('gold.orders', schema_registry)
+monitor.check_schema_drift(orders_df)
+```
+
+**Quality Drift Detection**
+```python
+class QualityMonitor:
+    def __init__(self, table_name):
+        self.table_name = table_name
+        self.metrics_store = MetricsStore()
+
+    def check_quality_drift(self, df: DataFrame):
+        """Detect quality degradation"""
+
+        # Calculate current metrics
+        null_rate = df.select('email').where('email IS NULL').count() / df.count()
+
+        # Compare to baseline
+        baseline_null_rate = self.metrics_store.get_metric(
+            self.table_name, 'email', 'null_rate', days_ago=7
+        )
+
+        # Alert if degraded
+        if null_rate > baseline_null_rate * 1.5:  # 50% increase
+            self.alert(f"Quality degradation: email null rate {null_rate} vs baseline {baseline_null_rate}")
+
+        # Store current metric
+        self.metrics_store.store_metric(self.table_name, 'email', 'null_rate', null_rate)
+
+# Usage
+quality_monitor = QualityMonitor('gold.customers')
+quality_monitor.check_quality_drift(customers_df)
+```
+
+## Migration Path
+
+**Phase 1: Add Monitoring (No Blocking)**
+```python
+# Add monitoring to existing pipelines
+@with_schema_monitoring
+@with_quality_monitoring
+def existing_pipeline(df):
+    # Existing logic unchanged
+    return df
+```
+
+**Phase 2: Alert on Drift**
+```yaml
+alerts:
+  - alert: schema_drift_detected
+    severity: warning
+    channels: [slack]
+
+  - alert: quality_degradation
+    severity: medium
+    channels: [slack, email]
+```
+
+**Phase 3: Block on Critical Changes**
+```python
+@with_schema_monitoring(block_on_breaking_changes=True)
+def critical_pipeline(df):
+    # Pipeline blocks if breaking schema change detected
+    pass
+```
+
+## Consequences of Ignoring
+
+- **Cascading Failures**: One schema change breaks 10 downstream pipelines
+- **Data Distrust**: Users stop trusting data after repeated incidents
+- **Debug Hell**: Spend days finding when/why data changed
+- **Compliance Violations**: Undetected PII leaks or quality issues
+
+## Related Patterns
+
+**Must Implement:**
+- `pat-drift-detection` - Automated drift detection
+- `pat-schema-enforcement` - Enforce expected schemas
+- `pat-data-contract` - Define and monitor contracts
+
+**Prevents:**
+- Breaking downstream consumers
+- Quality erosion
+- Compliance violations
+
+## Real-World Example
+
+**Case Study: Healthcare Analytics**
+- Patient data pipeline had no drift detection
+- Upstream EHR system changed date format (MM/DD/YYYY → YYYY-MM-DD)
+- Change went unnoticed for 2 weeks
+- **Impact**: 10,000 patient records with incorrect dates
+- Regulatory violation (data integrity)
+- **Solution**: Implemented schema and quality monitoring, caught future issues in minutes
+
+## Checks
+
+```yaml
+anti_drift_checks:
+  - id: chk-schema-monitoring-enabled
+    description: All production tables must have schema monitoring
+    severity: error
+    condition: |
+      table.environment == 'production' IMPLIES
+      table.monitoring.schema_drift == true
+
+  - id: chk-quality-monitoring-enabled
+    description: Critical tables must have quality monitoring
+    severity: error
+    condition: |
+      table.criticality == 'high' IMPLIES
+      table.monitoring.quality_drift == true
+```
+
+## Key Takeaways
+
+1. **Monitor Everything**: Schema, quality, semantics
+2. **Alert Early**: Detect drift before it breaks downstream
+3. **Baseline Metrics**: Track trends, not just point-in-time
+4. **Block Breaking Changes**: Prevent production incidents
+5. **Automate Detection**: Human checks don't scale
+
+## References
+
+- title: "Data Observability"
+  author: "Monte Carlo Data"
+  url: "https://www.montecarlodata.com/blog-what-is-data-observability/"
+  relevance: "Drift detection and data observability"
+
+- title: "Great Expectations"
+  url: "https://greatexpectations.io/"
+  relevance: "Open-source quality and drift monitoring"

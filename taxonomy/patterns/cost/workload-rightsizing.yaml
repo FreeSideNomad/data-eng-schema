@@ -1,0 +1,181 @@
+---
+uid: pat-workload-rightsizing
+name: Workload Rightsizing and Auto-Scaling
+category: cost
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team, finops-team]
+last_updated: 2025-10-08
+tags: [cost, optimization, auto-scaling, rightsizing, resource-management, efficiency]
+---
+
+# Workload Rightsizing and Auto-Scaling
+
+## Intent
+Automatically adjust compute resources (cluster size, instance types) to match workload demands, minimizing cost while maintaining SLA performance.
+
+## Context
+- Data workloads have variable resource needs (daily batch spikes, hourly streaming)
+- Over-provisioned clusters waste money during idle periods
+- Under-provisioned clusters cause SLA violations
+- Cloud costs scale linearly with compute hours
+- Spot instances offer 60-90% savings but require fault tolerance
+- Different workloads need different instance types (compute vs. memory optimized)
+
+## Problem
+How do we continuously optimize compute resources to minimize cost while meeting performance SLAs across diverse workloads?
+
+## Forces
+- **Cost vs. Performance**: Smaller clusters cheaper but may miss SLAs
+- **Scaling Speed**: Auto-scaling has lag; over-provision for safety
+- **Spot vs. On-Demand**: Spot cheaper but may be terminated
+- **Complexity**: Auto-scaling adds operational complexity
+
+## Solution
+Implement auto-scaling policies based on workload metrics, use spot instances for fault-tolerant workloads, and continuously analyze resource utilization to rightsize clusters.
+
+### Rightsizing Strategies
+
+**1. Auto-Scaling Configuration**
+```yaml
+cluster_auto_scaling:
+  - cluster: streaming-cluster
+    min_workers: 2
+    max_workers: 20
+
+    scale_up:
+      metric: cpu_utilization
+      threshold: 70
+      cooldown: 60_seconds
+      increment: 2_workers
+
+    scale_down:
+      metric: cpu_utilization
+      threshold: 30
+      cooldown: 300_seconds
+      decrement: 1_worker
+
+    instance_type: i3.xlarge  # Compute-optimized
+    spot_instances: true
+    spot_max_price: 0.10  # USD/hour
+
+  - cluster: batch-cluster
+    schedule_based: true
+    schedules:
+      - time: "08:00"
+        workers: 20  # Scale up for morning batch
+      - time: "18:00"
+        workers: 2   # Scale down after batch complete
+```
+
+**2. Workload Profiling**
+```yaml
+workload_profiles:
+  - workload: daily_aggregation
+    resource_requirements:
+      cpu_cores: 64
+      memory_gb: 256
+      duration_minutes: 30
+      frequency: daily
+
+    optimized_cluster:
+      instance_type: c5.4xlarge  # Compute-optimized
+      worker_count: 4
+      estimated_cost_per_run: 2.00  # USD
+
+  - workload: ml_training
+    resource_requirements:
+      cpu_cores: 96
+      memory_gb: 768
+      gpu: true
+      duration_hours: 4
+      frequency: weekly
+
+    optimized_cluster:
+      instance_type: p3.8xlarge  # GPU instance
+      worker_count: 1
+      spot_instance: false  # Critical workload
+      estimated_cost_per_run: 120.00  # USD
+```
+
+**3. Cost Monitoring**
+```python
+from prometheus_client import Gauge
+
+cluster_cost_gauge = Gauge('cluster_cost_usd_per_hour', 'Cluster hourly cost', ['cluster'])
+utilization_gauge = Gauge('cluster_cpu_utilization', 'CPU utilization', ['cluster'])
+
+def monitor_cluster_efficiency(cluster_name):
+    """Track cost and utilization for rightsizing decisions"""
+
+    metrics = get_cluster_metrics(cluster_name)
+
+    cost_per_hour = metrics['instance_count'] * metrics['instance_price']
+    cpu_util = metrics['avg_cpu_utilization']
+
+    cluster_cost_gauge.labels(cluster=cluster_name).set(cost_per_hour)
+    utilization_gauge.labels(cluster=cluster_name).set(cpu_util)
+
+    # Alert if under-utilized
+    if cpu_util < 30 and cost_per_hour > 10:
+        alert_rightsizing_opportunity(cluster_name, cpu_util, cost_per_hour)
+```
+
+## Consequences
+
+### Benefits
+- **Cost Reduction**: 40-70% savings through auto-scaling and spot instances
+- **SLA Compliance**: Scale up during high demand
+- **Resource Efficiency**: Match resources to workload needs
+- **Spot Savings**: 60-90% discount on interruptible workloads
+
+### Drawbacks
+- **Scaling Lag**: Auto-scaling takes 1-5 minutes
+- **Spot Interruptions**: Spot instances may be terminated
+- **Complexity**: Requires monitoring and tuning
+
+## Applicability
+
+### Use When
+- Variable workload patterns (batch spikes, idle periods)
+- Cost optimization is priority
+- Workloads tolerate brief scaling delays
+- Fault-tolerant workloads can use spot instances
+
+### Avoid When
+- Ultra-low latency requirements (<1s)
+- Workloads cannot tolerate spot interruptions
+- Constant high utilization (no savings from scaling)
+
+## Metrics to Watch
+- `cluster_cost_usd_per_hour` (gauge)
+- `cluster_cpu_utilization_percent` (gauge)
+- `cluster_memory_utilization_percent` (gauge)
+- `auto_scaling_events_total` (counter)
+- `spot_instance_interruptions_total` (counter)
+
+## Related Patterns
+- uid: pat-auto-stop-resume
+  relationship: complements
+- uid: pat-spot-fleet
+  relationship: complements
+
+## Implementation Examples
+
+```yaml
+# Databricks auto-scaling
+databricks:
+  cluster:
+    autoscale:
+      min_workers: 2
+      max_workers: 10
+    aws_attributes:
+      spot_bid_price_percent: 100
+      instance_profile_arn: arn:aws:iam::account:instance-profile/databricks
+```
+
+## References
+- title: "AWS Auto Scaling Best Practices"
+  url: "https://docs.aws.amazon.com/autoscaling/ec2/userguide/as-scaling-best-practices.html"
+  relevance: "Auto-scaling strategies"

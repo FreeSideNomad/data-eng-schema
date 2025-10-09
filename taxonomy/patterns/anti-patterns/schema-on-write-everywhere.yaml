@@ -1,0 +1,113 @@
+---
+uid: ant-schema-on-write-everywhere
+name: Schema-on-Write Everywhere (Anti-Pattern)
+category: anti-patterns
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [anti-pattern, schema, flexibility, agility, over-engineering]
+---
+
+# Schema-on-Write Everywhere (Anti-Pattern)
+
+## Intent
+**WARNING: This is an ANTI-PATTERN.** Describes the problematic practice of enforcing strict, predefined schemas at every stage of data ingestion and transformation, killing exploratory analytics and data lake agility.
+
+## Problem (Why This Is Bad)
+Requiring fully-defined, strict schemas for all data ingestion (even Bronze/landing zones) leads to:
+
+- **Blocked Ingestion**: New data sources rejected until schema defined
+- **Lost Agility**: Cannot rapidly prototype with new data
+- **Data Loss**: Schema mismatches cause silent data drops
+- **Innovation Killer**: Data scientists cannot explore raw data
+- **Over-Engineering**: Premature schema design before understanding data
+
+## Anti-Pattern Indicators
+
+```yaml
+warning_signs:
+  - bronze_layer_requires_strict_schema: true
+  - ingestion_fails_on_schema_mismatch: true
+  - new_data_source_onboarding_time: weeks
+  - exploratory_analysis: blocked_until_schema_defined
+  - schema_evolution: requires_architecture_review_board
+```
+
+## Forces (Why People Do This)
+
+- **Data Quality Fear**: "Schema validation prevents bad data"
+- **Database Mindset**: "All data needs defined schemas"
+- **Governance Overreach**: "Control everything from the start"
+
+## Why This Fails
+
+1. **Kills Data Lake Value**: Data lakes allow schema-on-read exploration
+2. **Slows Innovation**: Analysts cannot experiment with new data sources
+3. **False Quality**: Schema enforcement at Bronze doesn't guarantee quality
+4. **Data Loss**: Strict schemas drop unexpected but valuable data
+
+## Correct Approach (Graduated Schema Enforcement)
+
+```yaml
+schema_strategy:
+  bronze_landing:
+    schema_enforcement: none  # Schema-on-read
+    format: json, parquet, avro
+    purpose: Land data as-is for exploration
+
+  silver_cleansed:
+    schema_enforcement: loose  # Define common fields, allow extras
+    schema_evolution: automatic_expansion
+    purpose: Cleaned, usable data
+
+  gold_curated:
+    schema_enforcement: strict  # Enforce contracts
+    schema_evolution: controlled
+    purpose: Trusted, governed data products
+```
+
+## Migration Path
+
+**Instead of:**
+```python
+# ANTI-PATTERN: Strict schema at Bronze
+bronze_df = spark.read \
+    .schema(predefined_strict_schema) \  # Rejects unexpected fields!
+    .json("s3://landing/events/")
+```
+
+**Do This:**
+```python
+# CORRECT: Schema-on-read at Bronze, strict at Gold
+# Bronze: Ingest raw
+bronze_df = spark.read.json("s3://landing/events/")  # No schema enforcement
+
+# Silver: Infer and evolve
+silver_df = bronze_df.select("event_id", "user_id", "timestamp", ...)
+
+# Gold: Enforce contract
+gold_df = silver_df.transform(enforce_schema_contract)
+```
+
+## Related Patterns
+
+**Instead, Use:**
+- `pat-schema-enforcement` - Apply at right layer (Gold, not Bronze)
+- `pat-schema-evolution-policy` - Allow controlled evolution
+
+**Opposite Extreme:**
+- No schema enforcement anywhere (also bad!)
+
+## Key Takeaways
+
+- **Bronze = Flexible**: Schema-on-read for raw data ingestion
+- **Silver = Balanced**: Known fields enforced, extras allowed
+- **Gold = Strict**: Data contracts enforced
+- **Right Tool, Right Layer**: Schema enforcement where it adds value
+
+## References
+- title: "Schema-on-Read vs Schema-on-Write"
+  url: "https://www.jamesserra.com/archive/2020/03/schema-on-read-vs-schema-on-write/"
+  relevance: "When to apply schema enforcement"

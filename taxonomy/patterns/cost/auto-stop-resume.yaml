@@ -1,0 +1,157 @@
+---
+uid: pat-auto-stop-resume
+name: Auto-Stop and Resume for Idle Clusters
+category: cost
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team, finops-team]
+last_updated: 2025-10-08
+tags: [cost, optimization, auto-stop, idle-detection, resource-management]
+---
+
+# Auto-Stop and Resume for Idle Clusters
+
+## Intent
+Automatically terminate idle compute clusters to eliminate waste and resume them on-demand, reducing costs for intermittent workloads.
+
+## Context
+- Interactive clusters (notebooks, ad-hoc queries) often left running idle
+- Cloud billing continues during idle time
+- Developers forget to manually stop clusters
+- Starting clusters takes 2-5 minutes, discouraging manual stop/start
+- Some workloads run sporadically (hourly, daily) with long idle periods
+
+## Problem
+How do we eliminate costs from idle clusters while maintaining developer productivity and supporting on-demand workloads?
+
+## Forces
+- **Cost vs. Convenience**: Stopping saves money but adds startup delay
+- **Idle Detection**: Distinguish idle from legitimately waiting
+- **State Preservation**: Notebooks, variables lost on termination
+- **Wake-Up Latency**: Cold start takes minutes
+
+## Solution
+Implement auto-stop policies based on idle time detection, with automatic resume on new requests and state preservation where possible.
+
+### Auto-Stop Patterns
+
+**1. Idle Detection**
+```yaml
+auto_stop_policies:
+  - cluster_type: interactive_notebook
+    idle_timeout: 30_minutes
+    detection:
+      - no_active_queries
+      - no_notebook_executions
+      - cpu_utilization < 5%
+
+  - cluster_type: streaming_job
+    auto_stop: false  # Never stop streaming
+
+  - cluster_type: scheduled_batch
+    auto_stop_after_completion: true
+    terminate_delay: 5_minutes  # Grace period
+```
+
+**2. Auto-Resume on Access**
+```yaml
+auto_resume:
+  enabled: true
+  triggers:
+    - notebook_open
+    - query_submitted
+    - api_request
+
+  startup_time_sla: 3_minutes
+  warm_pool: 2_clusters  # Pre-warmed clusters
+```
+
+**3. Implementation**
+```python
+import time
+from datetime import datetime, timedelta
+
+class ClusterManager:
+    def __init__(self, idle_timeout_minutes=30):
+        self.idle_timeout = timedelta(minutes=idle_timeout_minutes)
+        self.clusters = {}
+
+    def check_idle_clusters(self):
+        """Check and stop idle clusters"""
+
+        for cluster_id, cluster in self.clusters.items():
+            if cluster['state'] != 'running':
+                continue
+
+            last_activity = cluster['last_activity_time']
+            idle_duration = datetime.utcnow() - last_activity
+
+            if idle_duration > self.idle_timeout:
+                self.stop_cluster(cluster_id)
+                logger.info(f"Auto-stopped idle cluster {cluster_id} after {idle_duration}")
+
+    def stop_cluster(self, cluster_id):
+        """Terminate cluster"""
+        api.terminate_cluster(cluster_id)
+        self.clusters[cluster_id]['state'] = 'terminated'
+
+    def resume_cluster(self, cluster_id):
+        """Start cluster on-demand"""
+        if self.clusters[cluster_id]['state'] == 'terminated':
+            api.start_cluster(cluster_id)
+            logger.info(f"Auto-resumed cluster {cluster_id}")
+
+# Scheduled job to check idle clusters
+schedule.every(5).minutes.do(cluster_mgr.check_idle_clusters)
+```
+
+## Consequences
+
+### Benefits
+- **Cost Savings**: 50-80% reduction in idle cluster costs
+- **Zero Waste**: Only pay for active usage
+- **Automatic**: No manual intervention required
+
+### Drawbacks
+- **Startup Delay**: 2-5 minute cold start on resume
+- **State Loss**: Variables, cached data lost on stop
+- **False Positives**: Long-running jobs may be stopped
+
+## Applicability
+
+### Use When
+- Interactive/exploratory workloads (notebooks, ad-hoc queries)
+- Scheduled jobs with predictable idle periods
+- Development/testing environments
+- Cost optimization is priority
+
+### Avoid When
+- Always-on streaming jobs
+- Sub-minute latency requirements
+- State preservation critical
+
+## Metrics to Watch
+- `auto_stop_events_total` (counter)
+- `idle_cluster_hours_saved` (counter)
+- `cluster_startup_duration_seconds` (histogram)
+- `cost_saved_usd_monthly` (gauge)
+
+## Related Patterns
+- uid: pat-workload-rightsizing
+  relationship: complements
+
+## Implementation Examples
+
+```python
+# Databricks auto-termination
+cluster_config = {
+    "autotermination_minutes": 30,
+    "cluster_name": "interactive-cluster"
+}
+```
+
+## References
+- title: "AWS EC2 Auto Scaling"
+  url: "https://aws.amazon.com/ec2/autoscaling/"
+  relevance: "Auto-stop strategies"

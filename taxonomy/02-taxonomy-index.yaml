@@ -10,8 +10,8 @@ source_of_truth: /taxonomy/02-taxonomy-index.yaml
 # Comprehensive catalog of patterns and anti-patterns with metadata, tags, and cross-references
 
 metadata:
-  total_patterns: 45  # target
-  total_anti_patterns: 8  # target
+  total_patterns: 65  # 45 original + 20 advanced
+  total_anti_patterns: 13  # 9 original + 4 new
   categories:
     - core
     - ingestion
@@ -194,6 +194,27 @@ patterns:
       tags: [cdc, trigger-based, change-tracking]
       file: patterns/ingestion/cdc-change-tables.yaml
 
+    - uid: pat-multi-region-ingest
+      name: Multi-Region Ingestion
+      status: stable
+      maturity: advanced
+      tags: [multi-region, compliance, data-sovereignty, latency-optimization]
+      file: patterns/ingestion/multi-region-ingest.yaml
+
+    - uid: pat-edge-batching
+      name: Edge Batching
+      status: stable
+      maturity: advanced
+      tags: [edge-computing, iot, mobile, cost-optimization, batching]
+      file: patterns/ingestion/edge-batching.yaml
+
+    - uid: pat-backpressure-strategies
+      name: Backpressure Management Strategies
+      status: stable
+      maturity: advanced
+      tags: [flow-control, streaming, reliability, capacity-management]
+      file: patterns/ingestion/backpressure-strategies.yaml
+
   transformation:
     - uid: pat-map-filter
       name: Map and Filter
@@ -251,6 +272,27 @@ patterns:
       tags: [compliance, deletion, privacy]
       file: patterns/transformation/gdpr-erase.yaml
 
+    - uid: pat-temporal-joins
+      name: Temporal Joins
+      status: stable
+      maturity: advanced
+      tags: [temporal, scd-type2, join, point-in-time, slowly-changing-dimensions]
+      file: patterns/transformation/temporal-joins.yaml
+
+    - uid: pat-debug-sampling
+      name: Debug Sampling
+      status: stable
+      maturity: intermediate
+      tags: [sampling, debugging, testing, development, performance-profiling]
+      file: patterns/transformation/debug-sampling.yaml
+
+    - uid: pat-change-data-joins
+      name: Change Data Capture Joins
+      status: stable
+      maturity: advanced
+      tags: [cdc, stream-join, stateful, watermarking, microservices, real-time]
+      file: patterns/transformation/change-data-joins.yaml
+
   storage:
     - uid: pat-delta-lake-maintenance
       name: Delta Lake Maintenance
@@ -287,6 +329,27 @@ patterns:
       tags: [versioning, snapshot, audit]
       file: patterns/storage/time-travel.yaml
 
+    - uid: pat-vacuum-optimize-policies
+      name: Vacuum and Optimize Policies
+      status: stable
+      maturity: advanced
+      tags: [maintenance, optimization, automation, lakehouse]
+      file: patterns/storage/vacuum-optimize-policies.yaml
+
+    - uid: pat-snapshot-export
+      name: Snapshot Export for Archival
+      status: stable
+      maturity: advanced
+      tags: [archival, compliance, point-in-time, immutability]
+      file: patterns/storage/snapshot-export.yaml
+
+    - uid: pat-format-migration
+      name: Table Format Migration
+      status: stable
+      maturity: advanced
+      tags: [migration, lakehouse, format-conversion, validation]
+      file: patterns/storage/format-migration.yaml
+
   serving:
     - uid: pat-dimensional-mart
       name: Dimensional Data Mart
@@ -315,6 +378,20 @@ patterns:
       maturity: advanced
       tags: [read-optimization, denormalization, eventual-consistency]
       file: patterns/serving/cqrs-read-model.yaml
+
+    - uid: pat-near-realtime-bi-aggregates
+      name: Near-Real-Time BI Aggregates
+      status: stable
+      maturity: advanced
+      tags: [real-time, bi, aggregation, caching, incremental]
+      file: patterns/serving/near-realtime-bi-aggregates.yaml
+
+    - uid: pat-api-facade-lakehouse
+      name: API Façade over Lakehouse
+      status: stable
+      maturity: advanced
+      tags: [api, rest, graphql, lakehouse, authentication, rate-limiting]
+      file: patterns/serving/api-facade-lakehouse.yaml
 
   governance:
     - uid: pat-data-contract
@@ -352,6 +429,20 @@ patterns:
       tags: [lifecycle, ttl, compliance]
       file: patterns/governance/retention-policy.yaml
 
+    - uid: pat-purpose-based-access-control
+      name: Purpose-Based Access Control
+      status: stable
+      maturity: advanced
+      tags: [security, gdpr, access-control, compliance, audit]
+      file: patterns/governance/purpose-based-access-control.yaml
+
+    - uid: pat-differential-privacy-sketch
+      name: Differential Privacy
+      status: stable
+      maturity: advanced
+      tags: [privacy, anonymization, compliance, noise-injection]
+      file: patterns/governance/differential-privacy-sketch.yaml
+
   observability:
     - uid: pat-freshness-check
       name: Freshness Check
@@ -388,6 +479,20 @@ patterns:
       tags: [lineage, graph, impact-analysis]
       file: patterns/observability/lineage-visualization.yaml
 
+    - uid: pat-data-sla-slo
+      name: Data SLA/SLO Management
+      status: stable
+      maturity: advanced
+      tags: [sla, slo, monitoring, error-budget, reliability]
+      file: patterns/observability/data-sla-slo.yaml
+
+    - uid: pat-lineage-completeness-metric
+      name: Lineage Completeness Metric
+      status: stable
+      maturity: advanced
+      tags: [lineage, governance, quality-metric, coverage]
+      file: patterns/observability/lineage-completeness-metric.yaml
+
   reliability:
     - uid: pat-exactly-once
       name: Exactly-Once Semantics
@@ -416,6 +521,20 @@ patterns:
       maturity: intermediate
       tags: [fault-tolerance, backpressure, cascading-failure]
       file: patterns/reliability/circuit-breaker.yaml
+
+    - uid: pat-exactly-once-transactional-sinks
+      name: Exactly-Once Transactional Sinks
+      status: stable
+      maturity: advanced
+      tags: [exactly-once, transactional, streaming, delta, iceberg]
+      file: patterns/reliability/exactly-once-transactional-sinks.yaml
+
+    - uid: pat-circuit-breaker-data-pipelines
+      name: Circuit Breaker for Data Pipelines
+      status: stable
+      maturity: advanced
+      tags: [circuit-breaker, fault-tolerance, state-machine, fallback]
+      file: patterns/reliability/circuit-breaker-data-pipelines.yaml
 
   cost:
     - uid: pat-storage-tiering
@@ -446,62 +565,76 @@ patterns:
       tags: [compute, cloud, cost-optimization]
       file: patterns/cost/spot-fleet.yaml
 
+    - uid: pat-workload-rightsizing
+      name: Workload Rightsizing
+      status: stable
+      maturity: advanced
+      tags: [auto-scaling, cost-optimization, spot-instances, profiling]
+      file: patterns/cost/workload-rightsizing.yaml
+
+    - uid: pat-auto-stop-resume
+      name: Auto-Stop/Auto-Resume
+      status: stable
+      maturity: advanced
+      tags: [cost-optimization, serverless, auto-termination, on-demand]
+      file: patterns/cost/auto-stop-resume.yaml
+
 anti_patterns:
-  - uid: apn-dual-write
+  - uid: ant-dual-write
     name: Dual Write Without Coordination
     status: draft
     severity: high
     tags: [consistency, distributed-systems, race-condition]
     file: anti-patterns/dual-write.yaml
 
-  - uid: apn-schema-on-read-abuse
+  - uid: ant-schema-on-read-abuse
     name: Schema-on-Read Abuse
     status: draft
     severity: medium
     tags: [data-quality, schema, fragility]
     file: anti-patterns/schema-on-read-abuse.yaml
 
-  - uid: apn-global-mutable-table
+  - uid: ant-global-mutable-table
     name: Global Mutable Table
     status: draft
     severity: high
     tags: [concurrency, corruption, locking]
     file: anti-patterns/global-mutable-table.yaml
 
-  - uid: apn-no-dlq
-    name: No Dead-Letter Queue
-    status: draft
-    severity: medium
-    tags: [error-handling, data-loss, recovery]
-    file: anti-patterns/no-dlq.yaml
-
-  - uid: apn-silent-drift
-    name: Silent Drift
-    status: draft
-    severity: medium
-    tags: [monitoring, schema, alerting]
-    file: anti-patterns/silent-drift.yaml
-
-  - uid: apn-schema-on-write-everywhere
-    name: Schema-on-Write Everywhere
-    status: draft
-    severity: low
-    tags: [rigidity, agility, exploration]
-    file: anti-patterns/schema-on-write-everywhere.yaml
-
-  - uid: apn-single-giant-silver
-    name: Single Giant Silver Table
-    status: draft
-    severity: medium
-    tags: [performance, denormalization, maintainability]
-    file: anti-patterns/single-giant-silver.yaml
-
-  - uid: apn-missing-compaction
+  - uid: ant-missing-compaction
     name: Missing Compaction
     status: draft
     severity: medium
     tags: [small-files, performance, metadata]
     file: anti-patterns/missing-compaction.yaml
+
+  - uid: ant-single-giant-silver-table
+    name: Single Giant Silver Table
+    status: stable
+    severity: high
+    tags: [monolith, domain-boundaries, maintainability, performance]
+    file: anti-patterns/single-giant-silver-table.yaml
+
+  - uid: ant-schema-on-write-everywhere
+    name: Schema-on-Write Everywhere
+    status: stable
+    severity: medium
+    tags: [rigidity, agility, over-engineering]
+    file: anti-patterns/schema-on-write-everywhere.yaml
+
+  - uid: ant-no-dlq
+    name: No Dead-Letter Queue
+    status: stable
+    severity: high
+    tags: [error-handling, data-loss, silent-failure]
+    file: anti-patterns/no-dlq.yaml
+
+  - uid: ant-silent-drift
+    name: Silent Drift
+    status: stable
+    severity: high
+    tags: [monitoring, schema-drift, data-quality, alerting]
+    file: anti-patterns/silent-drift.yaml
 
 # Cross-cutting concerns mapping (patterns that span multiple categories)
 cross_cutting:

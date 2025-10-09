@@ -1,0 +1,177 @@
+---
+uid: ant-no-dlq
+name: Missing Dead Letter Queue (Anti-Pattern)
+category: anti-patterns
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team]
+last_updated: 2025-10-08
+tags: [anti-pattern, reliability, error-handling, data-loss, dead-letter-queue]
+---
+
+# Missing Dead Letter Queue (Anti-Pattern)
+
+## Intent
+**WARNING: This is an ANTI-PATTERN.** Describes the dangerous practice of discarding or ignoring failed records in data pipelines without preserving them for analysis, recovery, or debugging.
+
+## Problem (Why This Is Bad)
+Failing to implement Dead Letter Queues (DLQ) for failed records leads to:
+
+- **Silent Data Loss**: Failed records disappear without trace
+- **Unknown Failures**: No visibility into what's failing or why
+- **Cannot Recover**: Lost records cannot be reprocessed after bug fixes
+- **Quality Blind Spots**: Don't know data quality issues exist
+- **Compliance Risk**: Audit trails incomplete
+
+## Anti-Pattern Indicators
+
+```yaml
+warning_signs:
+  - error_handling: try_catch_and_ignore
+  - failed_records_logged: false
+  - failed_records_stored: false
+  - pipeline_code: |
+      try:
+          process_record(record)
+      except Exception:
+          pass  # ANTI-PATTERN: Silent failure!
+```
+
+## Why This Fails
+
+**Example: Silent Data Loss**
+```python
+# ANTI-PATTERN: Failed records lost forever
+for record in records:
+    try:
+        validate_and_insert(record)
+    except Exception as e:
+        logger.error(f"Failed: {e}")  # Logged but data lost!
+        continue  # Move on, data gone forever
+```
+
+**Impact:**
+- 1000 records ingested daily
+- 50 fail validation (5%)
+- After 1 month: 1500 records silently lost
+- Business decisions made on incomplete data
+
+## Correct Approach (Dead Letter Queue)
+
+```python
+# CORRECT: Preserve failed records in DLQ
+for record in records:
+    try:
+        validate_and_insert(record)
+    except Exception as e:
+        # Write to DLQ with error context
+        dlq_writer.write({
+            'record': record,
+            'error': str(e),
+            'timestamp': datetime.utcnow(),
+            'pipeline': 'orders-ingestion'
+        })
+        logger.error(f"Record sent to DLQ: {e}")
+```
+
+### DLQ Implementation
+
+```yaml
+dlq_configuration:
+  location: s3://dlq/pipeline-name/
+  format: parquet
+  partitioning: [date, error_type]
+
+  schema:
+    - original_record: struct
+    - error_message: string
+    - error_type: string
+    - stack_trace: string
+    - timestamp: timestamp
+    - pipeline_name: string
+    - attempt_count: int
+
+  monitoring:
+    - alert_threshold: 100_records_per_hour
+    - dashboard: dlq_metrics_dashboard
+```
+
+## Migration Path
+
+**Step 1: Add DLQ to Critical Pipelines**
+```python
+# Wrap existing pipeline
+from dlq_handler import DLQWriter
+
+dlq = DLQWriter('s3://dlq/orders/')
+
+@with_dlq(dlq)
+def process_orders(orders_batch):
+    # Existing logic
+    pass
+```
+
+**Step 2: Monitor and Alert**
+```python
+# Alert on DLQ volume
+if dlq_count_today > 100:
+    alert("High DLQ volume detected")
+```
+
+**Step 3: Reprocess After Fixes**
+```python
+# Replay DLQ records after bug fix
+dlq_records = spark.read.parquet('s3://dlq/orders/date=2025-10-08/')
+reprocess_pipeline(dlq_records)
+```
+
+## Consequences of Ignoring
+
+- **Data Loss**: Critical business data lost permanently
+- **Blind Spots**: Unknown quality issues
+- **Cannot Debug**: No evidence of failures
+- **Regulatory Risk**: Incomplete audit trails
+
+## Related Patterns
+
+**Must Use:**
+- `pat-dlq` - Dead letter queue pattern
+- `pat-poison-pill-handling` - Handle stuck messages
+
+**Prevents:**
+- Silent data loss
+- Unknown failure modes
+
+## Real-World Example
+
+**Case Study: Payment Processing**
+- Pipeline processed 100K payments/day
+- No DLQ implemented
+- Schema change caused 5% payment failures
+- **Impact**: $50K in lost revenue before discovered
+- **Solution**: Added DLQ, recovered lost payments, fixed schema
+
+## Checks
+
+```yaml
+checks:
+  - id: chk-dlq-required
+    description: Critical pipelines must have DLQ
+    severity: error
+    condition: |
+      pipeline.criticality == 'high' IMPLIES
+      pipeline.dlq.configured == true
+```
+
+## Key Takeaways
+
+1. **Never Silently Fail**: Every failure must be visible
+2. **DLQ is Not Optional**: Required for production pipelines
+3. **Monitor DLQ**: Alert on unusual volumes
+4. **Reprocess DLQ**: Fix bugs and replay failed records
+
+## References
+- title: "AWS DLQ Best Practices"
+  url: "https://docs.aws.amazon.com/lambda/latest/dg/invocation-async.html#dlq"
+  relevance: "DLQ implementation patterns"

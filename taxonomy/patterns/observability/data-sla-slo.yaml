@@ -1,0 +1,188 @@
+---
+uid: pat-data-sla-slo
+name: Data SLA and SLO Management
+category: observability
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team, sre-team]
+last_updated: 2025-10-08
+tags: [observability, sla, slo, sli, monitoring, reliability, data-quality]
+---
+
+# Data SLA and SLO Management
+
+## Intent
+Define, measure, and enforce Service Level Agreements (SLAs) and Service Level Objectives (SLOs) for data pipelines and datasets, treating data as a product with reliability guarantees.
+
+## Context
+- Data consumers need predictable data freshness, quality, and availability
+- No SLAs leads to unclear expectations and disputes between producers and consumers
+- Data teams lack visibility into whether pipelines meet business requirements
+- Incidents go undetected until consumers complain
+- Organizations adopting data mesh require SLAs for data products
+- SRE practices (error budgets, SLOs) can apply to data pipelines
+
+## Problem
+How do we define measurable service levels for data pipelines, track compliance, and establish accountability for data reliability?
+
+## Forces
+- **Strictness vs. Achievability**: Tight SLAs improve user experience but are harder to meet
+- **Cost vs. Reliability**: Higher SLOs require more resources
+- **Observability Overhead**: Measuring SLIs adds complexity
+- **Blame vs. Collaboration**: SLAs should drive improvement, not punishment
+
+## Solution
+Implement data SLAs and SLOs with well-defined Service Level Indicators (SLIs), automated measurement, alerting on violations, and error budget tracking.
+
+### SLA/SLO Framework
+
+**1. Data Pipeline SLAs**
+```yaml
+data_slas:
+  - dataset: gold.orders
+    owner: orders-team@company.com
+
+    slos:
+      - name: freshness
+        sli: time_since_last_update_minutes
+        target: 95  # 95th percentile
+        threshold: 15  # minutes
+        measurement_window: 7_days
+
+      - name: availability
+        sli: successful_pipeline_runs / total_pipeline_runs
+        target: 99.9  # %
+        measurement_window: 30_days
+
+      - name: completeness
+        sli: rows_ingested / rows_expected
+        target: 99.5  # %
+        measurement_window: 24_hours
+
+      - name: quality
+        sli: rows_passing_checks / total_rows
+        target: 99.9  # %
+        measurement_window: 24_hours
+
+    error_budget:
+      allowed_failures_per_month: 43  # 99.9% uptime = 43 min downtime/month
+      consumed_this_month: 12
+      remaining: 31
+```
+
+**2. SLI Measurement**
+```yaml
+sli_definitions:
+  - sli_name: freshness
+    metric: data_freshness_seconds
+    query: |
+      SELECT
+        table_name,
+        EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - MAX(updated_at))) as freshness_seconds
+      FROM gold.orders
+      GROUP BY table_name
+
+  - sli_name: availability
+    metric: pipeline_success_rate
+    query: |
+      SELECT
+        pipeline_name,
+        COUNT(*) FILTER (WHERE status = 'success') * 100.0 / COUNT(*) as success_rate
+      FROM pipeline_runs
+      WHERE run_time >= NOW() - INTERVAL '7 days'
+      GROUP BY pipeline_name
+```
+
+**3. Alerting on SLO Violations**
+```yaml
+alerts:
+  - alert_name: SLO_Freshness_Violation
+    condition: data_freshness_seconds > 900  # 15 minutes
+    severity: high
+    notification: [pagerduty, slack]
+
+  - alert_name: SLO_Quality_Degradation
+    condition: data_quality_percent < 99.9
+    severity: medium
+    notification: [slack]
+
+  - alert_name: Error_Budget_Exhausted
+    condition: error_budget_remaining < 10
+    severity: critical
+    notification: [pagerduty, email]
+```
+
+## Consequences
+
+### Benefits
+- **Clear Expectations**: Producers and consumers align on service levels
+- **Proactive Monitoring**: Violations detected before user impact
+- **Accountability**: Ownership and responsibility for reliability
+- **Continuous Improvement**: Error budgets drive investment in reliability
+
+### Drawbacks
+- **Measurement Overhead**: SLI tracking adds complexity
+- **Alert Fatigue**: Overly strict SLOs generate false alarms
+- **Rigidity**: SLAs may discourage experimentation
+
+## Applicability
+
+### Use When
+- Data consumers require predictable reliability
+- Disputes about data quality/freshness occur frequently
+- Implementing data mesh with data products
+- Need to prioritize reliability investments
+
+### Avoid When
+- Exploratory or experimental datasets
+- No consumer SLA requirements
+- Cost of measurement exceeds benefits
+
+## Must-Have Checks
+```yaml
+checks:
+  - id: chk-slo-defined
+    description: Production datasets must have SLOs
+    severity: warning
+    condition: table.environment == 'production' IMPLIES table.slo IS NOT NULL
+```
+
+## Metrics to Watch
+- `sli_freshness_seconds` (gauge)
+- `sli_availability_percent` (gauge)
+- `sli_quality_percent` (gauge)
+- `slo_violation_count` (counter)
+- `error_budget_remaining_percent` (gauge)
+
+## Related Patterns
+- uid: pat-freshness-check
+  relationship: complements
+- uid: pat-data-contract
+  relationship: complements
+
+## Implementation Examples
+
+```python
+from prometheus_client import Gauge
+
+freshness_gauge = Gauge('data_freshness_seconds', 'Data freshness in seconds', ['table'])
+
+def measure_freshness(table_name):
+    last_update = spark.sql(f"SELECT MAX(updated_at) FROM {table_name}").collect()[0][0]
+    freshness = (datetime.utcnow() - last_update).total_seconds()
+    freshness_gauge.labels(table=table_name).set(freshness)
+    return freshness
+
+# Check SLO
+freshness = measure_freshness('gold.orders')
+if freshness > 900:  # 15 min SLO
+    alert_slo_violation('freshness', 'gold.orders', freshness)
+```
+
+## References
+- title: "Site Reliability Engineering"
+  author: "Google"
+  year: 2016
+  url: "https://sre.google/sre-book/service-level-objectives/"
+  relevance: "SLO/SLA framework for data pipelines"

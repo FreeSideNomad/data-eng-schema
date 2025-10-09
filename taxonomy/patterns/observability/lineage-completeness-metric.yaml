@@ -1,0 +1,158 @@
+---
+uid: pat-lineage-completeness-metric
+name: Lineage Completeness Metric
+category: observability
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team, data-governance-team]
+last_updated: 2025-10-08
+tags: [observability, lineage, metadata, data-catalog, governance, completeness]
+---
+
+# Lineage Completeness Metric
+
+## Intent
+Track and measure the completeness of data lineage metadata across the organization to ensure comprehensive understanding of data flows for governance, debugging, and impact analysis.
+
+## Context
+- Data lineage is critical for compliance, root cause analysis, and impact assessment
+- Incomplete lineage creates blind spots in understanding data dependencies
+- Manual lineage documentation drifts from reality
+- Organizations need to quantify lineage coverage for governance maturity
+- Automated lineage capture may miss certain transformation logic
+- Lineage gaps prevent effective impact analysis for schema changes
+
+## Problem
+How do we measure and improve data lineage completeness across all datasets and pipelines to ensure comprehensive visibility into data flows?
+
+## Forces
+- **Automation vs. Accuracy**: Automated lineage may miss context; manual is accurate but incomplete
+- **Coverage vs. Cost**: 100% lineage is expensive to achieve and maintain
+- **Granularity**: Table-level vs. column-level vs. transformation-level lineage
+
+## Solution
+Define lineage completeness metrics, automate measurement, visualize gaps, and track improvement over time with targets for different data tiers.
+
+### Lineage Completeness Metrics
+
+**1. Coverage Metrics**
+```yaml
+lineage_metrics:
+  - metric: table_lineage_coverage
+    definition: tables_with_lineage / total_tables
+    target_gold: 100%
+    target_silver: 95%
+    target_bronze: 80%
+
+  - metric: column_lineage_coverage
+    definition: columns_with_lineage / total_columns
+    target_gold: 90%
+    target_silver: 70%
+    target_bronze: 50%
+
+  - metric: transformation_lineage_coverage
+    definition: transformations_documented / total_transformations
+    target: 80%
+
+  - metric: lineage_depth_completeness
+    definition: avg(lineage_depth) where full_path_captured
+    target: 100%  # All paths from source to sink
+```
+
+**2. Lineage Quality Dimensions**
+```yaml
+lineage_quality:
+  - dimension: freshness
+    metric: hours_since_last_lineage_update
+    target: 24  # Updated daily
+
+  - dimension: accuracy
+    metric: lineage_validation_pass_rate
+    target: 95%  # Validated against actual queries
+
+  - dimension: granularity
+    metric: column_level_lineage_percent
+    target: 80%  # Column-level, not just table-level
+```
+
+**3. Measurement Implementation**
+```python
+def calculate_lineage_completeness(catalog):
+    """Calculate lineage coverage metrics"""
+
+    total_tables = catalog.count_tables()
+    tables_with_lineage = catalog.count_tables(has_lineage=True)
+
+    table_coverage = tables_with_lineage / total_tables * 100
+
+    # Column-level coverage
+    total_columns = catalog.count_columns()
+    columns_with_lineage = catalog.count_columns(has_lineage=True)
+    column_coverage = columns_with_lineage / total_columns * 100
+
+    # Lineage depth
+    avg_depth = catalog.calculate_avg_lineage_depth()
+
+    return {
+        'table_coverage_percent': table_coverage,
+        'column_coverage_percent': column_coverage,
+        'avg_lineage_depth': avg_depth,
+        'gaps': catalog.find_lineage_gaps()
+    }
+```
+
+## Consequences
+
+### Benefits
+- **Visibility**: Know where lineage gaps exist
+- **Prioritization**: Focus efforts on high-value datasets
+- **Governance**: Demonstrate lineage maturity for audits
+- **Continuous Improvement**: Track progress over time
+
+### Drawbacks
+- **Measurement Overhead**: Requires lineage infrastructure
+- **False Sense of Security**: High coverage doesn't guarantee accuracy
+
+## Applicability
+
+### Use When
+- Implementing data governance program
+- Need to demonstrate lineage completeness for audits
+- Frequent incidents due to unknown data dependencies
+
+### Avoid When
+- Lineage infrastructure not yet in place
+- Data landscape too small to justify metrics
+
+## Metrics to Watch
+- `lineage_table_coverage_percent` (gauge)
+- `lineage_column_coverage_percent` (gauge)
+- `lineage_gaps_count` (gauge)
+- `lineage_freshness_hours` (gauge)
+
+## Related Patterns
+- uid: pat-lineage-capture
+  relationship: solves
+- uid: pat-lineage-visualization
+  relationship: complements
+
+## Implementation Examples
+
+```sql
+-- Find tables without lineage
+SELECT table_name
+FROM catalog.tables
+WHERE table_id NOT IN (SELECT target_table_id FROM catalog.lineage)
+  AND environment = 'production';
+
+-- Calculate coverage
+SELECT
+  COUNT(*) FILTER (WHERE lineage_exists) * 100.0 / COUNT(*) as coverage_percent
+FROM catalog.tables;
+```
+
+## References
+- title: "Data Lineage Best Practices"
+  url: "https://www.dataversioncontrol.com/doc/user-guide/data-pipelines/lineage"
+  relevance: "Lineage tracking strategies"

@@ -1,0 +1,179 @@
+---
+uid: pat-differential-privacy-sketch
+name: Differential Privacy for Aggregates
+category: governance
+version: 0.1.0
+status: draft
+maturity: experimental
+owners: [data-governance-team, privacy-team]
+last_updated: 2025-10-08
+tags: [governance, privacy, differential-privacy, anonymization, aggregates, noise-injection]
+---
+
+# Differential Privacy for Aggregates
+
+## Intent
+Add calibrated statistical noise to aggregate queries to prevent re-identification of individuals while maintaining statistical utility for analytics.
+
+## Context
+- Aggregate statistics can leak information about individuals (e.g., comparing SUM with/without a person)
+- GDPR and privacy regulations require protecting against re-identification
+- Publishing aggregates for external partners or public datasets carries privacy risks
+- Traditional anonymization (k-anonymity) can be defeated with auxiliary data
+- Data scientists need accurate statistics but individual privacy must be protected
+- Census bureaus and healthcare analytics use differential privacy for public data release
+
+## Problem
+How do we publish aggregate statistics that provide strong mathematical privacy guarantees against re-identification while preserving statistical accuracy for decision-making?
+
+## Forces
+- **Privacy vs. Accuracy**: More noise improves privacy but degrades utility
+- **Query Complexity**: Simple counts vs. complex multi-dimensional aggregates
+- **Privacy Budget**: Each query consumes privacy budget (epsilon)
+- **Composition**: Multiple queries on same data deplete privacy budget
+- **Usability**: Data scientists may not understand differential privacy mechanisms
+
+## Solution
+Implement differential privacy mechanisms (Laplace, Gaussian noise) on aggregate queries with privacy budget tracking and enforcement, calibrated to provide (ε, δ)-differential privacy guarantees.
+
+### Differential Privacy Implementation
+
+**1. Basic Noise Injection**
+```yaml
+differential_privacy_config:
+  global_epsilon: 1.0  # Privacy budget
+  delta: 1e-5  # Failure probability
+
+  query_types:
+    - type: count
+      mechanism: laplace
+      sensitivity: 1  # Adding/removing one person changes count by 1
+      noise_scale: sensitivity / epsilon
+
+    - type: sum
+      mechanism: laplace
+      sensitivity: max_value  # Bounded contribution per person
+      clipping: true
+      clip_bound: 1000
+
+    - type: mean
+      mechanism: gaussian
+      sensitivity: (max_value - min_value) / n
+      noise_stddev: sensitivity * sqrt(2 * log(1.25/delta)) / epsilon
+```
+
+**2. Privacy Budget Management**
+```yaml
+privacy_budget:
+  total_epsilon: 10.0
+  allocation:
+    - query_id: monthly_revenue_report
+      epsilon: 0.5
+      consumed: 0.3
+      remaining: 0.2
+
+    - query_id: user_count_by_region
+      epsilon: 0.2
+      consumed: 0.2
+      remaining: 0.0  # Budget exhausted
+
+  enforcement:
+    reject_query_if_budget_exceeded: true
+    budget_reset: monthly
+    per_user_budget: 1.0
+```
+
+**3. Example: Differentially Private COUNT**
+```python
+import numpy as np
+
+def dp_count(data, epsilon=1.0):
+    """Count with Laplace noise for ε-differential privacy"""
+    true_count = len(data)
+    sensitivity = 1  # Removing one person changes count by 1
+    noise_scale = sensitivity / epsilon
+    noise = np.random.laplace(0, noise_scale)
+    return max(0, int(true_count + noise))  # Ensure non-negative
+
+# Example
+customer_count = dp_count(customers, epsilon=0.5)
+# True: 10000, Returned: 10012 (with noise)
+```
+
+## Consequences
+
+### Benefits
+- **Provable Privacy**: Mathematical guarantee against re-identification
+- **Regulatory Compliance**: Meets GDPR anonymization standards
+- **Safe Data Sharing**: Publish aggregates without revealing individuals
+- **Composition**: Privacy guarantees hold even with multiple queries
+
+### Drawbacks
+- **Accuracy Loss**: Noise reduces precision of statistics
+- **Complexity**: Requires expertise to configure epsilon/delta
+- **Limited Queries**: Privacy budget restricts number of queries
+- **Not Foolproof**: Poorly configured DP can leak information
+
+## Applicability
+
+### Use When
+- Publishing aggregate statistics publicly or to external partners
+- Census data, healthcare research, or other sensitive aggregates
+- Regulatory requirements for anonymization
+- Risk of re-identification attacks via differencing attacks
+
+### Avoid When
+- Individual-level access is required (DP only works for aggregates)
+- Extremely high accuracy required (e.g., financial reporting)
+- Data is already fully anonymized
+- Audience lacks understanding of DP (may misinterpret noisy results)
+
+## Implementation Examples
+
+### Spark SQL with Differential Privacy
+```python
+from pyspark.sql.functions import col, count, sum as _sum, lit
+import numpy as np
+
+def dp_aggregate(df, group_cols, agg_col, agg_func='count', epsilon=1.0, clip_bound=None):
+    """Apply differential privacy to Spark aggregation"""
+
+    # Compute true aggregate
+    if agg_func == 'count':
+        result = df.groupBy(*group_cols).agg(count(agg_col).alias('value'))
+        sensitivity = 1
+    elif agg_func == 'sum':
+        # Clip individual contributions
+        if clip_bound:
+            df = df.withColumn(agg_col, when(col(agg_col) > clip_bound, clip_bound).otherwise(col(agg_col)))
+        result = df.groupBy(*group_cols).agg(_sum(agg_col).alias('value'))
+        sensitivity = clip_bound or df.select(max(agg_col)).collect()[0][0]
+
+    # Add noise
+    noise_scale = sensitivity / epsilon
+    result = result.withColumn('noise', lit(np.random.laplace(0, noise_scale)))
+    result = result.withColumn('dp_value', col('value') + col('noise'))
+
+    return result.select(*group_cols, 'dp_value')
+
+# Usage
+dp_revenue_by_region = dp_aggregate(
+    transactions,
+    group_cols=['region'],
+    agg_col='revenue',
+    agg_func='sum',
+    epsilon=0.5,
+    clip_bound=10000
+)
+```
+
+## References
+- title: "The Algorithmic Foundations of Differential Privacy"
+  author: "Dwork & Roth"
+  year: 2014
+  url: "https://www.cis.upenn.edu/~aaroth/Papers/privacybook.pdf"
+  relevance: "Foundational text on differential privacy"
+
+- title: "Differential Privacy in Practice (Google)"
+  url: "https://developers.google.com/privacy/dp"
+  relevance: "Practical implementation guide"

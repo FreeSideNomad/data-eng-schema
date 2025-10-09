@@ -1,0 +1,184 @@
+---
+uid: pat-circuit-breaker-data-pipelines
+name: Circuit Breaker for Data Pipelines
+category: reliability
+version: 0.1.0
+status: draft
+maturity: advanced
+owners: [data-platform-team, sre-team]
+last_updated: 2025-10-08
+tags: [reliability, circuit-breaker, fault-tolerance, resilience, failure-handling]
+---
+
+# Circuit Breaker for Data Pipelines
+
+## Intent
+Prevent cascading failures in data pipelines by automatically detecting unhealthy downstream systems and temporarily halting data flow until recovery, rather than overwhelming failed systems with retries.
+
+## Context
+- Data pipelines depend on downstream systems (databases, APIs, storage)
+- Failures in downstream systems can cause pipeline backpressure and crashes
+- Unlimited retries can overwhelm recovering systems
+- Partial failures (e.g., API rate limits) require backoff
+- Need fast failure detection to prevent data loss or corruption
+
+## Problem
+How do we prevent data pipelines from overwhelming failed downstream systems while maintaining reliability and enabling automatic recovery?
+
+## Forces
+- **Fail Fast vs. Resilience**: Stop immediately vs. keep retrying
+- **Detection Speed**: Quickly detect failures without false positives
+- **Recovery**: Automatically resume when downstream recovers
+- **Data Loss**: Circuit open may drop data if not buffered
+
+## Solution
+Implement circuit breaker pattern that monitors downstream health, opens circuit on repeated failures, allows periodic health checks, and closes circuit when downstream recovers.
+
+### Circuit Breaker States
+
+**1. Circuit Breaker State Machine**
+```yaml
+circuit_breaker:
+  states:
+    - state: CLOSED
+      description: Normal operation, requests flowing
+      transition_to_open: failure_rate > 50% AND request_count > 10
+
+    - state: OPEN
+      description: Circuit open, requests blocked
+      duration: 30_seconds
+      transition_to_half_open: timeout_elapsed
+
+    - state: HALF_OPEN
+      description: Test recovery with limited requests
+      test_requests: 3
+      transition_to_closed: all_test_requests_succeed
+      transition_to_open: any_test_request_fails
+```
+
+**2. Implementation**
+```python
+from enum import Enum
+import time
+
+class CircuitState(Enum):
+    CLOSED = "closed"
+    OPEN = "open"
+    HALF_OPEN = "half_open"
+
+class CircuitBreaker:
+    def __init__(self, failure_threshold=5, timeout=30, half_open_max_calls=3):
+        self.state = CircuitState.CLOSED
+        self.failure_count = 0
+        self.failure_threshold = failure_threshold
+        self.timeout = timeout
+        self.last_failure_time = None
+        self.half_open_calls = 0
+        self.half_open_max_calls = half_open_max_calls
+
+    def call(self, func, *args, **kwargs):
+        """Execute function with circuit breaker protection"""
+
+        if self.state == CircuitState.OPEN:
+            if time.time() - self.last_failure_time > self.timeout:
+                self.state = CircuitState.HALF_OPEN
+                self.half_open_calls = 0
+            else:
+                raise Exception("Circuit breaker is OPEN")
+
+        try:
+            result = func(*args, **kwargs)
+            self._on_success()
+            return result
+        except Exception as e:
+            self._on_failure()
+            raise e
+
+    def _on_success(self):
+        if self.state == CircuitState.HALF_OPEN:
+            self.half_open_calls += 1
+            if self.half_open_calls >= self.half_open_max_calls:
+                self.state = CircuitState.CLOSED
+                self.failure_count = 0
+        elif self.state == CircuitState.CLOSED:
+            self.failure_count = 0
+
+    def _on_failure(self):
+        self.failure_count += 1
+        self.last_failure_time = time.time()
+
+        if self.state == CircuitState.HALF_OPEN:
+            self.state = CircuitState.OPEN
+        elif self.failure_count >= self.failure_threshold:
+            self.state = CircuitState.OPEN
+
+# Usage in streaming pipeline
+breaker = CircuitBreaker(failure_threshold=5, timeout=30)
+
+def write_to_api(batch_df):
+    breaker.call(lambda: batch_df.write.format('api').save())
+```
+
+**3. Integration with Streaming**
+```python
+def resilient_write(batch_df, batch_id):
+    """Write with circuit breaker"""
+
+    try:
+        circuit_breaker.call(write_to_downstream, batch_df)
+    except Exception as e:
+        if circuit_breaker.state == CircuitState.OPEN:
+            # Circuit open: write to backup location
+            batch_df.write.parquet(f's3://backup/batch-{batch_id}/')
+            logger.warning("Circuit OPEN: wrote to backup")
+        else:
+            raise e
+
+query = stream.writeStream.foreachBatch(resilient_write).start()
+```
+
+## Consequences
+
+### Benefits
+- **Prevent Cascading Failures**: Protect downstream systems from overload
+- **Fast Failure Detection**: Stop sending requests to failed systems
+- **Automatic Recovery**: Resume when downstream recovers
+- **Graceful Degradation**: Fall back to backup systems
+
+### Drawbacks
+- **Data Buffering Required**: Need backup storage when circuit opens
+- **False Positives**: Transient failures may open circuit unnecessarily
+- **Complexity**: Additional state management
+
+## Applicability
+
+### Use When
+- Pipelines depend on external APIs or databases
+- Downstream systems prone to failures or rate limits
+- Need to prevent retry storms
+- Backup/fallback systems available
+
+### Avoid When
+- Downstream highly reliable (e.g., S3, Kafka)
+- No fallback/backup option available
+- Simplicity more important than resilience
+
+## Metrics to Watch
+- `circuit_breaker_state` (gauge)
+- `circuit_breaker_opens_total` (counter)
+- `circuit_breaker_failures_total` (counter)
+- `circuit_breaker_fallback_activations_total` (counter)
+
+## Related Patterns
+- uid: pat-circuit-breaker
+  relationship: solves
+- uid: pat-dlq
+  relationship: complements
+- uid: pat-retryable
+  relationship: complements
+
+## References
+- title: "Release It! Design and Deploy Production-Ready Software"
+  author: "Michael Nygard"
+  year: 2018
+  relevance: "Circuit breaker pattern for resilience"

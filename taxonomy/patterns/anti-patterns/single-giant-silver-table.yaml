@@ -1,0 +1,275 @@
+---
+uid: ant-single-giant-silver-table
+name: Single Giant Silver Table (Anti-Pattern)
+category: anti-patterns
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team, architecture-team]
+last_updated: 2025-10-08
+tags: [anti-pattern, modeling, schema-design, domain-boundaries, data-mesh]
+---
+
+# Single Giant Silver Table (Anti-Pattern)
+
+## Intent
+**WARNING: This is an ANTI-PATTERN.** Describes the problematic practice of consolidating all enterprise data into a single, monolithic "silver" table that violates domain boundaries and creates operational nightmares.
+
+## Context (Where This Anti-Pattern Appears)
+- Teams attempt to simplify data architecture by creating "one table to rule them all"
+- Belief that fewer tables = simpler architecture
+- Trying to avoid joins by denormalizing everything into one table
+- Misunderstanding of medallion architecture (Bronze → Silver → Gold)
+- Pressure to deliver quickly without proper data modeling
+
+## Problem (Why This Is Bad)
+Creating a single massive table that combines unrelated business domains (customers, orders, products, transactions, etc.) leads to:
+
+- **Schema Chaos**: Hundreds of columns with unclear relationships and semantics
+- **Domain Coupling**: Changes for one domain break consumers in another domain
+- **Performance Degradation**: Queries scan irrelevant columns; partitioning ineffective
+- **Ownership Ambiguity**: No clear owner; everyone and no one responsible
+- **Quality Degradation**: No domain-specific quality rules; inconsistent data
+- **Security Nightmare**: Cannot apply fine-grained access control by domain
+- **Impossible Lineage**: Data lineage becomes incomprehensible
+- **Testing Hell**: Cannot test domains independently
+
+## Anti-Pattern Indicators
+
+### Symptoms
+```yaml
+warning_signs:
+  - table_column_count > 500
+  - table_contains_unrelated_domains: true
+  - table_name: "all_data", "enterprise_master_table", "silver_everything"
+  - update_frequency: multiple_teams_writing_simultaneously
+  - schema_changes: breaking_changes_weekly
+  - query_patterns: most_queries_select_small_column_subset
+  - ownership: "data-platform-team" (no domain owner)
+```
+
+### Example of the Anti-Pattern
+```sql
+-- ANTI-PATTERN: Single giant silver table
+CREATE TABLE silver.enterprise_data (
+  -- Customer fields (500 columns)
+  customer_id STRING,
+  customer_name STRING,
+  customer_email STRING,
+  ...
+  -- Order fields (300 columns)
+  order_id STRING,
+  order_date TIMESTAMP,
+  order_total DECIMAL,
+  ...
+  -- Product fields (200 columns)
+  product_id STRING,
+  product_name STRING,
+  product_category STRING,
+  ...
+  -- Transaction fields (400 columns)
+  transaction_id STRING,
+  payment_method STRING,
+  ...
+  -- Inventory fields (150 columns)
+  warehouse_id STRING,
+  stock_quantity INT,
+  ...
+  -- Total: 1550+ columns!
+);
+
+-- Result: Massive performance issues, unclear semantics, ownership chaos
+```
+
+## Forces (Why People Do This)
+
+- **Perceived Simplicity**: "One table is simpler than many"
+- **Avoiding Joins**: "Denormalization improves performance"
+- **Quick Delivery**: "We'll refactor later" (they never do)
+- **Misunderstanding**: "Silver = one cleaned-up version of all data"
+
+## Why This Fails
+
+**1. Performance Degradation**
+- Queries scan hundreds of irrelevant columns
+- Partitioning strategies conflict across domains
+- Index strategies cannot optimize for all use cases
+- File sizes become enormous
+
+**2. Organizational Dysfunction**
+- No clear ownership or accountability
+- Domain teams cannot evolve schemas independently
+- Coordination overhead explodes
+
+**3. Data Quality Issues**
+- Domain-specific quality rules cannot be enforced
+- Validation logic becomes unmaintainable
+- Data integrity constraints impossible to express
+
+**4. Security and Compliance**
+- Cannot apply row/column-level security by domain
+- GDPR/compliance requirements differ by domain
+- Audit trails become meaningless
+
+## Correct Approach (Domain-Aligned Tables)
+
+### Instead, Do This
+```yaml
+# CORRECT: Domain-aligned silver tables
+silver_layer:
+  # Customer domain
+  - table: silver.customers
+    owner: customer-data-team
+    columns: [customer_id, name, email, ...]
+    domain: customer
+    bounded_context: identity
+
+  # Order domain
+  - table: silver.orders
+    owner: orders-platform-team
+    columns: [order_id, customer_id, order_date, total, ...]
+    domain: commerce
+    bounded_context: ordering
+
+  # Product domain
+  - table: silver.products
+    owner: product-catalog-team
+    columns: [product_id, name, category, price, ...]
+    domain: commerce
+    bounded_context: catalog
+
+  # Join in Gold layer when needed
+  - table: gold.customer_orders
+    description: "Denormalized for analytics (Gold layer)"
+    source_tables: [silver.customers, silver.orders, silver.products]
+    owner: analytics-platform-team
+```
+
+## Migration Path
+
+**Step 1: Identify Domains**
+```yaml
+domain_analysis:
+  - domain: customer
+    tables_to_extract: [customers, customer_addresses, customer_preferences]
+    owner: customer-data-team
+
+  - domain: commerce
+    tables_to_extract: [orders, order_items, products, inventory]
+    owner: commerce-platform-team
+
+  - domain: finance
+    tables_to_extract: [transactions, payments, invoices]
+    owner: finance-data-team
+```
+
+**Step 2: Decompose Incrementally**
+```python
+# Extract customer domain
+CREATE TABLE silver.customers AS
+SELECT
+  customer_id,
+  customer_name,
+  customer_email,
+  ...  -- Customer columns only
+FROM silver.enterprise_data
+GROUP BY customer_id;  -- Deduplicate if needed
+
+# Extract orders domain
+CREATE TABLE silver.orders AS
+SELECT
+  order_id,
+  customer_id,  -- Foreign key to customers
+  order_date,
+  order_total,
+  ...  -- Order columns only
+FROM silver.enterprise_data;
+```
+
+**Step 3: Migrate Consumers**
+- Rewrite queries to join domain tables
+- Create Gold layer views for compatibility
+- Deprecate giant table after migration
+
+## Consequences of Ignoring This Anti-Pattern
+
+- **Technical Debt**: Exponentially growing maintenance burden
+- **Team Friction**: Coordination overhead kills productivity
+- **Incident Frequency**: Schema changes cause cascading failures
+- **Talent Loss**: Engineers leave rather than maintain the mess
+- **Business Impact**: Cannot deliver new features due to brittleness
+
+## Related Patterns
+
+**Instead, Use:**
+- `pat-medallion-lakehouse` - Proper Bronze/Silver/Gold layering
+- `pat-dimensional-modeling` - Domain-aligned data models
+- `pat-data-contract` - Clear ownership and interfaces between domains
+
+**Leads To:**
+- `ant-schema-on-write-everywhere` - Over-correction in opposite direction
+- `ant-silent-drift` - Quality issues go undetected
+
+## Real-World Examples
+
+**Case Study: E-commerce Platform (What NOT to Do)**
+- Single "silver_data" table with 2000+ columns
+- 15 teams writing to same table
+- Schema changes required 3-week coordination
+- Query performance degraded 10x over 6 months
+- **Solution**: Decomposed into 12 domain tables, performance recovered, teams autonomous
+
+## Checks to Prevent This Anti-Pattern
+
+```yaml
+anti_pattern_checks:
+  - id: chk-silver-table-column-limit
+    type: linter
+    description: Silver tables should not exceed 100 columns
+    severity: error
+    threshold:
+      max_columns: 100
+
+  - id: chk-domain-alignment
+    type: validation
+    description: Silver tables must align to single bounded context
+    severity: error
+    condition: |
+      table.tier == 'silver' IMPLIES
+      COUNT(DISTINCT table.columns.domain) == 1
+
+  - id: chk-clear-ownership
+    type: governance
+    description: Every silver table must have domain team owner
+    severity: error
+    condition: |
+      table.tier == 'silver' IMPLIES
+      table.owner IS NOT NULL AND
+      table.owner != 'data-platform-team'
+```
+
+## Key Takeaways
+
+1. **Separate by Domain**: Each domain gets its own tables
+2. **Clear Ownership**: Every table has a domain team owner
+3. **Join in Gold**: Denormalize for analytics in Gold layer, not Silver
+4. **Bounded Contexts**: Respect business domain boundaries
+5. **Independent Evolution**: Teams evolve their domains autonomously
+
+## References
+
+- title: "Domain-Driven Design"
+  author: "Eric Evans"
+  year: 2003
+  relevance: "Bounded contexts prevent monolithic data models"
+
+- title: "Data Mesh"
+  author: "Zhamak Dehghani"
+  year: 2022
+  relevance: "Domain-oriented data ownership"
+
+- title: "The Big Ball of Mud (Anti-Pattern)"
+  author: "Brian Foote & Joseph Yoder"
+  year: 1999
+  url: "http://www.laputan.org/mud/"
+  relevance: "Software architecture anti-pattern analogous to giant table"

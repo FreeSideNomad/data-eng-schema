@@ -1,0 +1,165 @@
+---
+uid: pat-exactly-once-transactional-sinks
+name: Exactly-Once Delivery via Transactional Sinks
+category: reliability
+version: 0.1.0
+status: draft
+maturity: foundational
+owners: [data-platform-team, streaming-team]
+last_updated: 2025-10-08
+tags: [reliability, exactly-once, transactions, streaming, idempotency, acid]
+---
+
+# Exactly-Once Delivery via Transactional Sinks
+
+## Intent
+Achieve exactly-once processing semantics in streaming pipelines by leveraging transactional sinks (Delta Lake, Iceberg, databases) that support atomic commits coordinated with stream checkpoints.
+
+## Context
+- Streaming pipelines must avoid duplicate or lost records
+- Network failures, retries, and restarts can cause duplicates
+- At-least-once delivery is easier but creates duplicates
+- Downstream analytics require accurate counts and aggregates
+- Financial, billing, and compliance use cases cannot tolerate duplicates
+- Kafka provides exactly-once producer semantics but not end-to-end
+
+## Problem
+How do we guarantee exactly-once delivery in streaming pipelines from source to sink, even in the face of failures and retries?
+
+## Forces
+- **Reliability vs. Complexity**: Exactly-once is harder than at-least-once
+- **Performance**: Transactions add overhead
+- **Sink Support**: Not all sinks support transactions
+- **Idempotency**: Alternative to transactions but requires unique keys
+
+## Solution
+Use transactional sinks (Delta Lake, Iceberg, PostgreSQL) with coordinated checkpointing to ensure atomic writes, or implement idempotent writes with deduplication.
+
+### Transactional Sink Patterns
+
+**1. Delta Lake Transactional Sink**
+```python
+from pyspark.sql.streaming import StreamingQuery
+
+# Exactly-once with Delta Lake
+query = (events_stream
+    .writeStream
+    .format('delta')
+    .outputMode('append')
+    .option('checkpointLocation', 's3://checkpoints/events/')
+    .option('txnAppId', 'events-pipeline')  # Unique app ID for idempotency
+    .option('txnVersion', '1')
+    .table('gold.events'))
+
+# Delta ensures: checkpoint offset + data write are atomic
+# On retry, same offset is skipped (idempotent)
+```
+
+**2. Idempotent Upsert Pattern**
+```python
+from delta.tables import DeltaTable
+
+def idempotent_upsert_batch(batch_df, batch_id):
+    """Upsert with unique keys for idempotency"""
+
+    target = DeltaTable.forName(spark, 'gold.orders')
+
+    target.alias('t').merge(
+        batch_df.alias('s'),
+        't.order_id = s.order_id'  # Unique key
+    ).whenMatchedUpdateAll() \
+     .whenNotMatchedInsertAll() \
+     .execute()
+
+    # If batch is retried, same order_ids are upserted (no duplicates)
+
+query = (orders_stream
+    .writeStream
+    .foreachBatch(idempotent_upsert_batch)
+    .option('checkpointLocation', 's3://checkpoints/orders/')
+    .start())
+```
+
+**3. Database Transaction Coordination**
+```python
+def transactional_write(batch_df, batch_id):
+    """Write to database with transaction coordinated with checkpoint"""
+
+    connection = get_db_connection()
+    try:
+        connection.begin()
+
+        # Write batch to database
+        batch_df.write.jdbc(url=jdbc_url, table='orders', mode='append')
+
+        # Commit checkpoint offset (application-level tracking)
+        update_checkpoint(batch_id, connection)
+
+        connection.commit()
+    except Exception as e:
+        connection.rollback()
+        raise e
+```
+
+## Consequences
+
+### Benefits
+- **Data Accuracy**: No duplicates in analytics
+- **Compliance**: Meet audit requirements for accurate counts
+- **Simplified Downstream**: Consumers don't need deduplication logic
+
+### Drawbacks
+- **Performance Overhead**: Transactions slower than at-least-once
+- **Sink Limitations**: Requires transactional sink support
+- **Complexity**: Harder to debug than simple appends
+
+## Applicability
+
+### Use When
+- Financial transactions, billing, or compliance use cases
+- Duplicate records violate business logic
+- Downstream analytics require accurate counts/sums
+- Transactional sink (Delta, Iceberg, Postgres) available
+
+### Avoid When
+- Duplicates are acceptable (e.g., logging, monitoring)
+- Sink doesn't support transactions
+- Performance more critical than accuracy
+
+## Must-Have Checks
+```yaml
+checks:
+  - id: chk-exactly-once-critical-pipelines
+    description: Critical pipelines must use exactly-once semantics
+    severity: error
+    condition: pipeline.criticality == 'high' IMPLIES pipeline.delivery_guarantee == 'exactly-once'
+```
+
+## Metrics to Watch
+- `duplicate_records_detected` (counter)
+- `checkpoint_commits_total` (counter)
+- `transaction_failures_total` (counter)
+
+## Related Patterns
+- uid: pat-exactly-once
+  relationship: alternative
+- uid: pat-idempotent
+  relationship: complements
+- uid: pat-merge-upsert
+  relationship: complements
+
+## Implementation Examples
+
+```python
+# Spark Structured Streaming with Delta
+events_stream.writeStream \
+    .format('delta') \
+    .outputMode('append') \
+    .option('checkpointLocation', 's3://checkpoints/') \
+    .table('gold.events')  # Atomic: checkpoint + data write
+```
+
+## References
+- title: "Exactly-Once Semantics in Kafka Streams"
+  url: "https://kafka.apache.org/documentation/streams/core-concepts#exactly-once"
+  relevance: "Exactly-once guarantees in streaming"
