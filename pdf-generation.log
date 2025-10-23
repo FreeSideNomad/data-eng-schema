@@ -1,0 +1,108 @@
+[0;34m==>[0m [0;32mData Engineering Guide - PDF Generator[0m
+
+[0;34m==>[0m [0;32mChecking dependencies...[0m
+  ✓ Python 3.13.7
+  ✓ pandoc 3.8.1
+  ✓ LaTeX (pdfTeX 3.141592653-2.6-1.40.27 (TeX Live 2025))
+  ✓ makeindex
+
+[0;34m==>[0m [0;32mSetting up directories...[0m
+  ✓ Build directory: /Users/igor/code/data-eng-schema/build
+  ✓ Output directory: /Users/igor/code/data-eng-schema/output
+
+[0;34m==>[0m [0;32mSetting up Python virtual environment...[0m
+  ✓ Using existing virtual environment
+  ✓ Activated virtual environment
+
+[0;34m==>[0m [0;32mInstalling Python dependencies...[0m
+  ✓ Installed Python packages
+
+[0;34m==>[0m [0;32mStep 1/6: Preprocessing markdown...[0m
+Reading /Users/igor/code/data-eng-schema/guide-to-data-engineering.md...
+Extracting frontmatter...
+Adding index entries...
+Improving code blocks...
+Adding page breaks...
+Formatting title page...
+Writing to /Users/igor/code/data-eng-schema/build/guide-preprocessed.md...
+✓ Preprocessing complete!
+  - Extracted metadata: 6 fields
+  - Added index entries for patterns
+  - Improved code formatting
+  - Added strategic page breaks
+
+[0;34m==>[0m [0;32mStep 2/6: Creating LaTeX header...[0m
+Creating LaTeX header file...
+✓ Created /Users/igor/code/data-eng-schema/build/header.tex
+  - Professional fonts (Libertine, DejaVu Sans Mono)
+  - Syntax-highlighted code blocks
+  - Clickable TOC and index
+  - Custom formatting for technical content
+
+[0;34m==>[0m [0;32mStep 3/6: Converting markdown to LaTeX (this may take a minute)...[0m
+[WARNING] Deprecated: --highlight-style. Use --syntax-highlighting instead.
+  ✓ Converted to LaTeX
+
+[0;34m==>[0m [0;32mStep 4/6: Post-processing LaTeX...[0m
+Reading /Users/igor/code/data-eng-schema/build/guide.tex...
+Adding index...
+Improving TOC...
+Adding chapter labels...
+Improving spacing...
+Writing to /Users/igor/code/data-eng-schema/build/guide-final.tex...
+✓ Post-processing complete!
+
+[0;34m==>[0m [0;32mStep 5/6: Compiling PDF (pass 1/3 - generating TOC)...[0m
+[0;31mERROR:[0m First LaTeX compilation failed
+Check log file: /Users/igor/code/data-eng-schema/build/pdflatex-pass1.log
+(/usr/local/texlive/2025/texmf-dist/tex/latex/hyperref/pd1enc.def)
+(/usr/local/texlive/2025/texmf-dist/tex/generic/intcalc/intcalc.sty)
+(/usr/local/texlive/2025/texmf-dist/tex/latex/hyperref/puenc.def)
+(/usr/local/texlive/2025/texmf-dist/tex/latex/url/url.sty)
+(/usr/local/texlive/2025/texmf-dist/tex/generic/bitset/bitset.sty
+(/usr/local/texlive/2025/texmf-dist/tex/generic/bigintcalc/bigintcalc.sty))
+(/usr/local/texlive/2025/texmf-dist/tex/latex/base/atbegshi-ltx.sty))
+(/usr/local/texlive/2025/texmf-dist/tex/latex/hyperref/hpdftex.def
+(/usr/local/texlive/2025/texmf-dist/tex/latex/base/atveryend-ltx.sty)
+(/usr/local/texlive/2025/texmf-dist/tex/latex/rerunfilecheck/rerunfilecheck.sty
+
+(/usr/local/texlive/2025/texmf-dist/tex/generic/uniquecounter/uniquecounter.sty
+)))
+
+Package hyperref Warning: Option `bookmarks' has already been used,
+(hyperref)                setting the option has no effect on input line 182.
+
+(/usr/local/texlive/2025/texmf-dist/tex/latex/base/makeidx.sty)
+Writing index file guide-final.idx
+(/usr/local/texlive/2025/texmf-dist/tex/latex/titlesec/titlesec.sty)
+(/usr/local/texlive/2025/texmf-dist/tex/latex/fancyhdr/fancyhdr.sty)
+(/usr/local/texlive/2025/texmf-dist/tex/latex/enumitem/enumitem.sty)
+(/usr/local/texlive/2025/texmf-dist/tex/latex/graphics/graphicx.sty
+(/usr/local/texlive/2025/texmf-dist/tex/latex/graphics/graphics.sty
+(/usr/local/texlive/2025/texmf-dist/tex/latex/graphics/trig.sty)
+(/usr/local/texlive/2025/texmf-dist/tex/latex/graphics-cfg/graphics.cfg)))
+(/usr/local/texlive/2025/texmf-dist/tex/latex/float/float.sty)
+(/usr/local/texlive/2025/texmf-dist/tex/latex/caption/caption.sty
+(/usr/local/texlive/2025/texmf-dist/tex/latex/caption/caption3.sty)
+(/usr/local/texlive/2025/texmf-dist/tex/latex/caption/ltcaption.sty))
+(/usr/local/texlive/2025/texmf-dist/tex/latex/quoting/quoting.sty)
+(/usr/local/texlive/2025/texmf-dist/tex/latex/mdwtools/footnote.sty)
+(/usr/local/texlive/2025/texmf-dist/tex/latex/setspace/setspace.sty)
+(/usr/local/texlive/2025/texmf-dist/tex/latex/tocloft/tocloft.sty
+
+Package tocloft Warning: \@starttoc has already been redefined; tocloft bailing
+ out. on input line 1156.
+
+)
+
+! LaTeX Error: Option clash for package microtype.
+
+See the LaTeX manual or LaTeX Companion for explanation.
+Type  H <return>  for immediate help.
+ ...                                              
+                                                  
+l.254 
+      
+!  ==> Fatal error occurred, no output PDF file produced!
+Transcript written on guide-final.log.
+(eval):1: command not found: timeout
